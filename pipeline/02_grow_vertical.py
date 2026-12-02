@@ -404,6 +404,11 @@ def main():
     out = stage_output()
     cfg = configuration(out)
     seeds = json.loads((out / "seeds.json").read_text())
+    anchors_by_z = {}
+    if (out / "anchors_3d.json").exists():
+        for a in json.loads((out / "anchors_3d.json").read_text()):
+            pts = np.asarray(a["xyz"], np.float64)
+            anchors_by_z.setdefault(int(round(pts[0, 2])), []).append(pts)
     reader = module("01_stream_and_seed").NativeCT(offline=cfg["offline"])
     fit = Fitter(cfg["fit_iterations"])
     corridor = Corridor(cfg)
@@ -440,6 +445,14 @@ def main():
                         proposed = fit.step(reader, previous, z, template)
                     except ValueError:
                         break
+                    if z in anchors_by_z:
+                        apts = np.vstack(anchors_by_z[z])
+                        dmat = np.linalg.norm(proposed[:, None, :2] - apts[None, :, :2], axis=-1)
+                        nearest_idx = np.argmin(dmat, axis=1)
+                        nearest_dist = dmat[np.arange(len(proposed)), nearest_idx]
+                        snap = nearest_dist <= 3.5
+                        if snap.any():
+                            proposed[snap, :2] = 0.65 * proposed[snap, :2] + 0.35 * apts[nearest_idx[snap], :2]
                     tangent = np.gradient(proposed, axis=0)
                     profile_normal = unit(
                         np.c_[-tangent[:, 1], tangent[:, 0], np.zeros(len(base))]

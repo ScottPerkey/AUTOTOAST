@@ -278,10 +278,24 @@ def main():
     cfg = configuration(out)
     reader = NativeCT(offline=cfg["offline"])
     x0, y0, x1, y1 = cfg["xy_bounds"]
-    z = cfg["seed_z"]
-    # Read only the seed plane; growth and sampling request their own CT slabs.
-    image = reader.read([x0, y0, z], [x1, y1, z + 1])[0]
-    seeds, report = detect_seeds(image, [x0, y0], z, cfg["max_seeds"])
+    z0, z1 = cfg["z_bounds"]
+    sz = cfg["seed_z"]
+    # Generate autonomous CT-only anchors every 64 Z-slices across the volume
+    anchor_zs = sorted(set([sz] + list(range(z0 + 32, z1 - 32, 64))), key=lambda zz: abs(zz - sz))
+    all_anchors = []
+    primary_seeds = []
+    report = {}
+    for az in anchor_zs:
+        img = reader.read([x0, y0, az], [x1, y1, az + 1])[0]
+        plane_seeds, rep = detect_seeds(img, [x0, y0], az, 0)
+        if az == sz:
+            report = rep
+            primary_seeds = plane_seeds[:cfg["max_seeds"]] if cfg["max_seeds"] else plane_seeds
+        all_anchors.extend(plane_seeds)
+    seeds = primary_seeds if primary_seeds else all_anchors[: (cfg["max_seeds"] or len(all_anchors))]
+    atomic_json(out / "anchors_3d.json", all_anchors)
+    report["anchor_planes"] = len(anchor_zs)
+    report["total_3d_anchors"] = len(all_anchors)
     if not seeds:
         raise RuntimeError(
             "No CT ridge seeds found; choose a larger or different native ROI"

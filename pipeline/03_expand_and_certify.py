@@ -161,7 +161,7 @@ def expand(reader, corridor, xyz, valid, owner, cfg):
                     nt, ncov = G.sample_points(reader, base[:, None], normal[:, None], live[:, None], range(-6, 7))
                     upd = live & ncov[:, 0]
                     if upd.any():
-                        template[:, upd] = np.ascontiguousarray(0.85 * template[:, upd] + 0.15 * nt[:, upd, 0], np.float32)
+                        template[upd] = np.ascontiguousarray(0.85 * template[upd] + 0.15 * nt[:, upd, 0].T, np.float32)
     finally:
         engine.close()
     return xyz, valid

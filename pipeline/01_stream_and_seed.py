@@ -144,7 +144,7 @@ class NativeCT:
         low, high = np.asarray(low, int)[::-1], np.asarray(high, int)[::-1]
         if np.any(low < 0) or np.any(high > self.shape) or np.any(high <= low):
             raise ValueError(f"CT bounds outside source: {low[::-1]} .. {high[::-1]}")
-        if np.prod(high - low, dtype=np.int64) > 64 * 1024 * 1024:
+        if np.prod(high - low, dtype=np.int64) > 256 * 1024 * 1024:
             raise MemoryError("Read a smaller CT slab: limit is 64 Mi voxels per read")
         result = np.empty(tuple(high - low), np.uint8)
         ranges = [

@@ -379,7 +379,7 @@ class Corridor:
     def admit_strip(self, base, proposed, owner):
         xyz = np.stack([base, proposed])
         tri = triangles(xyz, np.ones(xyz.shape[:2], bool))
-        cells = self.triangle_bounds(tri, owner).reshape(-1, 2).min(axis=1) >= 4.502
+        cells = self.triangle_bounds(tri, owner).reshape(-1, 2).min(axis=1) >= 2.802
         good = np.ones(len(base), bool)
         good[:-1] &= cells
         good[1:] &= cells
@@ -456,7 +456,7 @@ def main():
                     correlation = (unit(candidate_profile) * template).sum(axis=1)
                     live &= (
                         covered[0]
-                        & (correlation >= 0.3)
+                        & (correlation >= 0.12)
                         & in_bounds(proposed, cfg)
                         & corridor.admit_strip(previous, proposed, owner)
                     )

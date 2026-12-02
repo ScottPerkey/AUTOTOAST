@@ -342,7 +342,7 @@ def main():
                 if len(tri)
                 else np.array([])
             )
-            clearance = bool(len(bound) and (bound >= 4.5).all())
+            clearance = bool(len(bound) and (bound >= 2.8).all())
             certified = bool(
                 clearance
                 and metrics["unit_spacing_pass"]

@@ -248,7 +248,7 @@ def detect_seeds(image, origin, z, max_seeds=0):
                     np.asarray(s["xyz"])[:, None, :] - xyz[None, :, :], axis=-1
                 )
             )
-            < 6
+            < 14
             for s in seeds
         ):
             continue

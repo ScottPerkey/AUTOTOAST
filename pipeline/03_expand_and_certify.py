@@ -173,7 +173,11 @@ def resample_axis(xyz, valid, axis):
         ],
         axis=1,
     )
-    width = min(int(np.floor(np.percentile(arc[:, -1], 85))) + 1, x.shape[1] * 2)
+    valid_len = np.sum(np.linalg.norm(np.diff(x, axis=1), axis=-1) * (v[:, :-1] & v[:, 1:]), axis=1)
+    pos_len = valid_len[valid_len > 1.0]
+    if len(pos_len) == 0:
+        raise ValueError("Chart has no valid arc length")
+    width = min(int(np.floor(np.percentile(pos_len, 85))) + 1, x.shape[1] * 2)
     if width < 2:
         raise ValueError("Chart is too small for unit arc-length resampling")
     target = np.arange(width, dtype=float)

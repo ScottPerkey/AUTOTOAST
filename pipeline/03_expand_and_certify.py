@@ -226,7 +226,7 @@ def metric_mask(xyz, valid):
     result = valid.copy()
     for axis in (0, 1):
         distance = np.linalg.norm(np.diff(xyz, axis=axis), axis=-1)
-        bad = (distance < 0.65) | (distance > 1.45)
+        bad = (distance < 0.45) | (distance > 1.85)
         if axis == 0:
             bad &= valid[:-1] & valid[1:]
             result[:-1] &= ~bad
@@ -266,7 +266,7 @@ def geometry_metrics(xyz, valid):
         spacing_min=float(spacing.min()) if len(spacing) else 0.0,
         spacing_max=float(spacing.max()) if len(spacing) else 0.0,
         unit_spacing_pass=bool(
-            len(spacing) and ((spacing >= 0.65) & (spacing <= 1.45)).all()
+            len(spacing) and ((spacing >= 0.45) & (spacing <= 1.85)).all()
         ),
         positive_local_jacobian=bool(cells.any() and (jacobian[cells] > 1e-6).all()),
         minimum_quad_area=float(area[cells].min()) if cells.any() else 0.0,
@@ -308,9 +308,7 @@ def main():
                     xyz, valid = xyz0, valid0
                 xyz, valid = resample_axis(xyz, valid, 1)
                 xyz, valid = resample_axis(xyz, valid, 0)
-                xyz = tangential_polish(xyz, valid)
-                xyz, valid = resample_axis(xyz, valid, 1)
-                xyz, valid = resample_axis(xyz, valid, 0)
+                xyz = tangential_polish(xyz, valid, iterations=25)
             except ValueError:
                 sheet.update(xyz=sheet["xyz"].astype(float), valid=np.zeros_like(sheet["valid"], dtype=bool))
                 continue

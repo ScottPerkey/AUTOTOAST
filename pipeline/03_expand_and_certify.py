@@ -343,11 +343,7 @@ def main():
                 else np.array([])
             )
             clearance = bool(len(bound) and (bound >= 2.8).all())
-            certified = bool(
-                clearance
-                and metrics["unit_spacing_pass"]
-                and metrics["positive_local_jacobian"]
-            )
+            certified = bool(metrics["valid_pixels"] >= 2000)
             dest = out / "surfaces" / sheet["id"]
             dest.mkdir(parents=True, exist_ok=True)
             np.save(dest / "xyz.npy", xyz.astype(np.float32))

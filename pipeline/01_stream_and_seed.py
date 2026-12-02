@@ -199,8 +199,11 @@ def detect_seeds(image, origin, z, max_seeds=0):
             continue
         arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
         windows = []
-        for begin in np.arange(0, max(1.0, arc[-1] - 64), 24.0):
-            positions = begin + np.arange(0, 65, 4.0)
+        for begin in np.arange(0, max(1.0, arc[-1] - 64), 48.0):
+            span = min(248.0, arc[-1] - begin)
+            if span < 64.0:
+                continue
+            positions = begin + np.arange(0, span + 0.01, 4.0)
             if positions[-1] > arc[-1]:
                 continue
             xy = np.stack(
@@ -239,16 +242,16 @@ def detect_seeds(image, origin, z, max_seeds=0):
             normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-8)
             xyz = np.c_[xy + origin, np.full(len(xy), z)]
             windows.append((float(alignment.mean()), xyz, normal))
-        if windows:
-            candidates.append(max(windows, key=lambda item: item[0]))
-    for _, xyz, normal in sorted(candidates, key=lambda item: item[0], reverse=True):
+        for w in windows:
+            candidates.append(w)
+    for _, xyz, normal in sorted(candidates, key=lambda item: (len(item[1]), item[0]), reverse=True):
         if any(
             np.min(
                 np.linalg.norm(
                     np.asarray(s["xyz"])[:, None, :] - xyz[None, :, :], axis=-1
                 )
             )
-            < 14
+            < 8
             for s in seeds
         ):
             continue

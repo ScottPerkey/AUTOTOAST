@@ -53,7 +53,7 @@ class Expander:
         ct = np.zeros((self.rows, 24, 32, 32), np.uint8)
         mask = np.zeros_like(ct)
         active = np.ones(self.rows, dtype=bool) if live is None else live
-        in_rng = active & (origins >= 0).all(axis=1) & ((origins +) <= reader.shape[::-1]).all(axis=1)
+        in_rng = active & (origins >= 0).all(axis=1) & ((origins + np.array([32, 32, 24])) <= reader.shape[::-1]).all(axis=1)
         if in_rng.any():
             lo = origins[in_rng].min(axis=0)
             hi = (origins[in_rng] + [32, 32, 24]).max(axis=0)

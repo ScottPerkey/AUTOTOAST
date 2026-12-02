@@ -83,6 +83,130 @@ The four sources have matching headers in `include/`:
 | `src/hip_circumferential_expand.hip` | `build/libhip_circumferential_expand.so` |
 | `src/hip_surface_sampler.hip` | `build/libhip_surface_sampler.so` |
 
+## Theory & Mathematical Formulation
+
+The geometry pipeline is CT-only: it detects, fits and certifies papyrus
+surfaces from the native volume. The equations below describe the implemented
+discrete operations; they are not claims of a global isometry certificate.
+
+### CT-only ridge detection and seed arcs
+
+`01_stream_and_seed.py` forms a single-scale difference-of-Gaussians response
+from the CT plane, followed by gradient-normal non-maximum suppression. In
+general, a multi-scale DoG is
+
+$$
+\operatorname{DoG}_{\sigma_1,\sigma_2} = G_{\sigma_1} * I - G_{\sigma_2} * I,
+$$
+
+while this implementation uses the concrete response
+$$D = I-G_4*I$$
+and smooths it at $\sigma=0.7$ for the ridge-gradient estimate. Contour arcs
+are snapped to detected crests using the Euclidean distance transform; seed
+points are resampled at four-voxel intervals. Additional autonomous CT anchor
+planes are sampled every 64 Z slices (with the configured seed plane included).
+
+### Two-phase profile-matched ridge tracking
+
+`src/hip_fused_fitter.hip` and `02_grow_vertical.py` use a GPU Adam fit to
+profile templates, followed by validation and geometric correction as growth
+advances. The profile term is normalized correlation between a mean-centered
+sampled normal profile and its template, combined in the fitter with signed
+gradient, proximity, metric and orientation terms. The follow-up per-column
+support check also uses normalized profile correlation. Tangential polishing
+projects each displacement into the local tangent plane:
+
+$$
+\Delta \mathbf{P}_{\perp} = \Delta \mathbf{P} -
+(\Delta \mathbf{P} \cdot \hat{\mathbf{n}})\hat{\mathbf{n}}.
+$$
+
+Failed interior columns are interpolated between supported columns; failed
+boundary columns are extrapolated along the local boundary tangent. This keeps
+the chart from collapsing at its ends while its validity mask records support.
+
+```cpp
+double sim = 0.0;
+for (int k = 0; k < NUM_OFFSETS; ++k) {
+  sim += (profile[i * NUM_OFFSETS + k] - mean_p) * inv_pnorm *
+         tmpl_b[i * NUM_OFFSETS + k];
+}
+```
+
+### GPU trilinear normal-stack sampling
+
+`src/hip_surface_sampler.hip` samples the CT at sub-voxel locations along the
+surface normal:
+
+$$
+I_d(u,v) = I\!\left(\mathbf{P}(u,v)+d\,\hat{\mathbf{n}}(u,v)\right),
+\qquad d\in[-31,30],
+$$
+
+using trilinear interpolation of the eight surrounding voxels. Stage 4 retains
+all 62 model-input offsets; its seven-layer fiber view is the subset
+$d\in\{-3,-2,-1,0,1,2,3\}$. The code does not reduce this stack with a maximum
+intensity projection (MIP).
+
+```cpp
+double wx = pts[3 * pix + 0] + off * norms[3 * pix + 0];
+double wy = pts[3 * pix + 1] + off * norms[3 * pix + 1];
+double wz = pts[3 * pix + 2] + off * norms[3 * pix + 2];
+```
+
+### Spatial-hash triangle clearance
+
+`src/hip_corridor_grid.hip` bins each triangle by its full AABB in a GPU spatial
+grid and evaluates point-to-triangle distances in visited cells. In
+`03_expand_and_certify.py`, a barycentric net samples each candidate triangle;
+subtracting the net's covering radius yields a conservative continuous-triangle
+lower bound:
+
+$$
+d_{\mathrm{lower}} = d_{\mathrm{grid}} - r_{\mathrm{cover}}.
+$$
+
+The implementation subtracts `edges / count + 0.002` from the minimum sampled
+grid bound. It uses these bounds for foreign-sheet clearance; same-sheet
+self-contact and undiscovered CT layers are outside the certificate scope.
+
+```python
+result[start : start + len(part)] = (
+    self.distances(points, owner).min(axis=1) - edges / count - 0.002
+)
+```
+
+### Metric and orthogonality certification
+
+For each valid quad, the audit forms discrete $u$ and $v$ edges and two
+oriented triangle Jacobians. Both must have positive orientation against a
+smoothed local reference normal. Retained edge lengths must be in
+$[0.45,1.85]$ native voxels. The reported UV shear is
+
+$$
+|\cos\theta_{uv}| =
+\frac{|\partial_u\mathbf{P}\cdot\partial_v\mathbf{P}|}
+{\|\partial_u\mathbf{P}\|\,\|\partial_v\mathbf{P}\|}.
+$$
+
+This cosine is reported as a metric; the certificate's pass conditions are
+positive local oriented Jacobians, retained-spacing bounds and foreign-triangle
+clearance.
+
+## References
+
+- Seales, W. B., Parker, C. S., Segal, M., Tov, E., Shor, P., and Porath, Y.
+  “From damage to discovery via virtual unwrapping: Reading the scroll from
+  En-Gedi.” *Science Advances* 2(9), e1601247 (2016).
+  [doi:10.1126/sciadv.1601247](https://doi.org/10.1126/sciadv.1601247).
+- [EduceLab-Scrolls: Verifiable Recovery of Text from Herculaneum Papyri using
+  X-ray CT](https://arxiv.org/abs/2304.02084) (project paper/preprint).
+- [Vesuvius Challenge Open Data](https://github.com/ScrollPrize/open-data) and
+  the official [Ink Detection tutorial](https://scrollprize.org/open_problems/ink_detection).
+- [ThaumatoAnakalyptor](https://github.com/schillij95/ThaumatoAnakalyptor) and
+  [Volume Cartographer](https://github.com/ScrollPrize/villa/tree/main/volume-cartographer),
+  related open-source surface segmentation and virtual-unwrapping tools.
+
 ## Inputs, outputs and certification
 
 `ct_cache/chunks/` retains **13,284 raw chunks, 27,858,567,168 bytes** (25.95 GiB).

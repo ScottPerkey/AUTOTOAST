@@ -1,0 +1,64 @@
+CURRENT REPOSITORY CONTEXT — 2026-12-01
+
+Purpose: reconstruct and render native PHerc1667 CT sheets with four procedural
+HIP sources, four C ABI headers, and exactly five Python files in pipeline/.
+The immutable checkpoint contains its own two required Python model files.
+
+Runtime:
+  /home/arch/.conda/envs/vesuvius-rocm/bin/python
+  LD_PRELOAD=/opt/rocm/lib/libhsa-runtime64.so
+  HIP_VISIBLE_DEVICES=0
+Build: make clean && make
+Syntax check: python -m py_compile pipeline/*.py (use the interpreter above).
+Master help: python pipeline/run_pipeline.py --help
+See README.md for the complete tested invocation and dependency versions.
+
+Only retained inputs:
+  ct_cache/: 13,284 SHA-256-verified native uint8 chunks, 27,858,567,168 bytes.
+  ct_cache/cached_native_chunks.json: relative paths, source identity, hashes.
+  ct_cache/preservation.json: consolidation counts and verification result.
+  checkpoints/1667_iter5/: unchanged independent copy, all 19 files verified.
+  checkpoints/SHA256SUMS: immutable checkpoint integrity manifest.
+
+Source is the public native level-0 Zarr:
+  s3://vesuvius-challenge-open-data/PHerc1667/volumes/
+  20251217075048-2.399um-0.2m-78keV-masked.zarr/0
+Shape ZYX: 37076 x 15229 x 15229; chunks: 128 cubed; raw uint8, no codec.
+Do not substitute lower resolution CT, labels, community meshes, manual geometry,
+or prior experiment surfaces. No such input assets remain. The pretrained ink
+checkpoint retains its original training metadata; CT-only describes runtime
+inputs, reconstruction and certification, not label-free model training.
+
+Coordinates: public bounds XYZ, half-open; NumPy CT ZYX. Unit is one native voxel.
+Stage 1 reads only the requested seed plane. Later stages fetch CT as needed.
+Offline mode refuses misses. Existing raw chunks are never evicted or redownloaded.
+Keep records and source identity with the cache. Never place outputs inside inputs.
+
+Stage flow:
+  1 DoG sigma=4 + gradient-normal NMS -> seeds.json.
+  2 profile6 GPU fitting in both Z directions -> vertical/ solid-sheet arrays.
+  3 coupled GPU columns -> unit arc resampling -> tangent-plane polish -> reject
+    bad metric vertices -> 15x15 elliptical opening only -> final GPU certificate
+    -> surfaces/ and tifxyz coordinate exports. No closing or hole filling.
+  4 fresh HIP sampler worker -> 62-depth and 7-depth stacks -> fresh Torch runtime
+    -> local checkpoint tiled Reverse/Forward inference -> three-panel RAW PNG.
+  run_pipeline.py orchestrates fresh processes and saves run_config.json.
+
+Texture offsets: -3..+3 (seven native layers); CLAHE displays offset -2.
+Model offsets: -31..+30 (62 native layers, retained checkpoint input convention).
+Inference: 256x256, stride128, Hann, clip(CT,0,200)/255, BF16 autocast.
+Panels: CLAHE | RAW Reverse p2..p98 | RAW Forward p2..p98; no high-pass filter.
+All invalid output probabilities/pixels are zero. Surface sampling is GPU only.
+
+Certificates are fail-closed: all retained neighbor spacings [0.85,1.18], positive
+local oriented Jacobians, conservative >=4.5 continuous-triangle clearance from
+other exported owners. No global isometry, same-sheet self-contact, or unobserved
+CT-layer certificate is claimed. Bounds are capped at 8; grid exhaustion fails.
+
+Verified: clean four-library build, five-module compilation, intact checkpoint,
+analytic GPU sampler/grid tests and cached-CT stages 1..4 at XY [9600,6400,9856,6656),
+Z [8000,8032), seed8012, one seed, eight expansion steps/side, ten fit iterations.
+Result: 30 grown rows, 1,570 certified inference pixels, both orientation tiles and
+RAW PNG panels verified. No post-consolidation full-scroll run has been performed.
+Old data/, scripts/, CMake artifacts, native helper headers and handoff dumps were
+removed. Do not revive the old cross-experiment imports or saved-geometry defaults.

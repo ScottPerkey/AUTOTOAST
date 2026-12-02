@@ -1,0 +1,119 @@
+ARCHITECTURE AND DEPENDENCY TRACE — 2026-12-01
+
+The dependency audit found the old stages were not self-contained: preparation
+opened an experiment CT NPY; growth imported Gate 2/harvest helpers and cached seed
+checkpoints; stitching imported preparation plus a monolithic shared library;
+inference pointed to a sibling checkpoint. Native cache manifests also referenced
+raw chunks across several experiment folders. Those script/data dependencies were
+replaced before deleting the experiments. All referenced raw native chunks and the
+intact model were independently preserved and hash-verified first.
+
+FINAL APPLICATION DEPENDENCY GRAPH
+
+run_pipeline.py
+  Python stdlib + NumPy; owns root paths, process environment, configuration,
+  dynamic numbered-module imports, JSON writes and ctypes pointer contracts.
+  Spawns numbered stages separately; no custom HIP/Torch runtime sharing.
+
+01_stream_and_seed.py
+  run_pipeline; NumPy, SciPy ndimage, OpenCV; stdlib urllib/hashlib/JSON/LRU.
+  NativeCT pins Zarr v2 level 0, validates cache source and per-chunk SHA-256,
+  streams <=64 Mi-voxel ROIs with a 32-chunk LRU. Network metadata must match.
+  Only explicit HTTP404 becomes the source fill. All other failures propagate.
+  DoG = CT - Gaussian(CT,sigma4); directional NMS; smooth ordered crest windows
+  snapped to NMS, spaced at four voxels. Selection has no absolute CT threshold.
+
+02_grow_vertical.py
+  run_pipeline + 01 NativeCT; NumPy/SciPy; ctypes.
+  build/libfused_branch_adam_profile6.so
+    <- src/hip_fused_fitter.hip + include/hip_fused_fitter.h
+    Two-phase, three-start Adam; normalized normal profiles; reusable GPU buffers.
+    FusedConfig ctypes layout matches the header exactly. Two rows per objective;
+    an anchored row and one free target row; seed arcs are <=17 columns.
+  build/libhip_corridor_grid.so
+    <- src/hip_corridor_grid.hip + include/hip_corridor_grid.h
+    Owns GPU triangles, owners and spatial bins. Each triangle is inserted into
+    every bin intersecting its AABB. GPU point-to-triangle distances exclude the
+    caller's sheet owner. owner<0 queries all triangles. Distances are conservative
+    lower bounds capped at one cell (8), not unbounded nearest-distance estimates.
+  build/libhip_surface_sampler.so
+    <- src/hip_surface_sampler.hip + include/hip_surface_sampler.h
+    Host-buffer C ABI; uint8 ZYX CT, float64 XYZ points/normals/offsets, uint8 masks.
+    Every trilinear sample executes on GPU; invalid/nonfinite queries produce
+    zero sample and zero coverage. No CPU sampling fallback exists.
+  Grows independently in both Z directions with GPU profile support checks.
+  Failed columns cannot reappear. Chart relaxation projects delta onto the local
+  tangent plane, satisfying delta P dot n = 0 to numerical precision.
+
+03_expand_and_certify.py
+  run_pipeline + 01 NativeCT + 02 geometry/grid/sampler utilities;
+  NumPy, SciPy, OpenCV, tifffile, ctypes.
+  build/libhip_circumferential_expand.so
+    <- src/hip_circumferential_expand.hip + include/hip_circumferential_expand.h
+    Searches normal corrections +/-0.75 at 0.125 increments against a 13-sample
+    CT profile, requires correlation support and Gaussian-couples frontier rows.
+  Subsequent geometry operations use shared GPU clearance utilities.
+  Each candidate/edited triangle is covered by barycentric sample points. Their
+  GPU foreign-triangle distances minus max_edge/subdivisions bound clearance
+  everywhere on that triangle by the 1-Lipschitz distance property.
+  Resamples both chart axes at unit arc intervals. Bounded tangent-plane polish
+  reduces shear. Bad-spacing endpoints are invalidated; invalid interpolation
+  intervals stay invalid. Applies a 15x15 elliptical opening, intersected with
+  the original validity. Never closes or fills holes.
+  Rebuilds the foreign-triangle grid from final dense surfaces and certifies
+  clearance, spacing and local oriented quad Jacobians after every geometry edit.
+  Emits xyz.npy, normals.npy, valid.npy and a tifxyz/ coordinate-TIFF directory.
+  No certificate means no inference. Actual measurements are in each certificate.
+
+04_infer_and_render.py
+  run_pipeline, NumPy, OpenCV, SciPy, tifffile; sampler subprocess dynamically
+  imports 01 and 02, loads the GPU sampler, writes sampled stacks, and exits.
+  Parent subsequently imports Torch/transformers and loads only local
+  checkpoints/1667_iter5/{config.json,configuration_inkdetection.py,
+                        modeling_inkdetection.py,model.safetensors}.
+  The model's two Python files are the only Python files outside pipeline/.
+  Checkpoint is self-contained: no external training implementation is imported.
+  Native depths -31..+30 preserve the original 62-depth model convention;
+  depths -3..+3 are also saved as fibers7.tif. CLAHE uses depth -2 only.
+  Invalid texture context is nearest-filled for the model only; geometry and
+  exported probabilities remain invalid/zero. Tiles are 256 square, stride128,
+  with final-edge coverage and floored Hann weights. Runs Reverse then Forward.
+  Saves raw float probabilities and a native-size three-panel PNG. Only display
+  percentile mapping is applied; no Gaussian/high-pass probability processing.
+
+SOURCE STYLE AND BUILD
+
+Exactly four .hip files and four application .h files remain. Their own code uses
+C11-style procedural syntax without C++ classes, namespaces, templates, references,
+new/delete, nullptr or constructor calls. HIP qualifiers, HIP runtime types and
+C linkage guards are the necessary compiler-specific interface. hipcc uses its
+C++ frontend; claiming these are plain ISO C11 source files would be incorrect.
+The Makefile tracks each matching header and emits only four requested libraries.
+
+PRESERVATION AND LIMITS
+
+Cache paths are relative, avoiding any dependency on deleted experiment folders.
+13,284 raw chunks (27,858,567,168 bytes) include all manifest references, exceeding
+the original estimate because the old run inherited other caches. Hard links
+preserved verified bytes before experiment unlinking; none point through symlinks.
+The 19-file model directory was copied independently and checked byte-for-byte.
+checkpoints/SHA256SUMS permits later verification. No geometry or label raster is
+retained; original checkpoint training metadata is unchanged.
+
+Grid capacities: 2,000,000 triangles, 16,000,000 bin nodes, 4,096 query points/call.
+An exhausted grid fails instead of silently dropping geometry. Query batches and
+CT tiles bound sampler memory; output arrays/model inference still scale with
+chart size. Dense charts are held in host memory. A full-scroll resource/performance
+qualification has not been run. Unit-arc targets and local positive Jacobians
+are not proofs of global flattening isometry or absence of self intersections.
+Clearance covers exported foreign owners only, not undiscovered CT layers.
+
+VALIDATION
+
+Clean rebuild and all five module syntax checks passed. Real cached CT at the
+README example bounds passed stages1..4 with no downloads. One seed produced
+30 rows and 1,570 certified inference pixels, one 256-square tile/orientation.
+Analytic linear-ramp GPU interpolation, offsets/coverage, known triangle distances,
+foreign-owner exclusion, NaN rejection, continuous-triangle bound conservatism,
+all checkpoint SHA-256 hashes, and pixel-exact RAW panel mappings were checked.
+Generated validation products live outside this repository.

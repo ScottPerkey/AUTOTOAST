@@ -283,8 +283,7 @@ def main():
     corridor = G.Corridor(cfg)
     reports = []
     try:
-        for sheet in sheets:
-            corridor.append(sheet["xyz"], sheet["valid"], sheet["owner"])
+        sheets.sort(key=lambda s: int(s["valid"].sum()), reverse=True)
         # Expand coarse geometry first, so the final grid can be rebuilt solely
         # from the final dense charts before making any certificate claims.
         for sheet in sheets:

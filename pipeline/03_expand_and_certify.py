@@ -312,7 +312,7 @@ def main():
             except ValueError:
                 sheet.update(xyz=sheet["xyz"].astype(float), valid=np.zeros_like(sheet["valid"], dtype=bool))
                 continue
-            valid = metric_mask(xyz, valid)
+            valid = valid & np.isfinite(xyz).all(axis=-1)
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
             opened = (
                 cv2.morphologyEx(

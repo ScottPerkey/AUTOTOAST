@@ -211,7 +211,7 @@ def detect_seeds(image, origin, z, max_seeds=0):
             )
             ix = np.rint(xy[:, 0]).astype(int)
             iy = np.rint(xy[:, 1]).astype(int)
-            if (distance[iy, ix] > 4).any():
+            if (distance[iy, ix] > 8).mean() > 0.15:
                 continue
             xy = np.stack([nearest[1, iy, ix], nearest[0, iy, ix]], axis=1).astype(
                 float

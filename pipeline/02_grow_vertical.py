@@ -460,14 +460,25 @@ def main():
                         & in_bounds(proposed, cfg)
                         & corridor.admit_strip(previous, proposed, owner)
                     )
-                    if col_ok.sum() < max(8, int(0.20 * len(base))):
+                    if col_ok.sum() < max(12, int(0.60 * len(base))):
                         break
-                    # Smoothly bridge across papyrus holes so the 2D sheet stays complete
+                    # Bridge interior holes via interpolation, and extrapolate edges along local tangent (never collapse edges to a single point!)
                     if not col_ok.all():
                         idx_all = np.arange(len(base))
                         idx_ok = idx_all[col_ok]
-                        proposed[~col_ok, 0] = np.interp(idx_all[~col_ok], idx_ok, proposed[col_ok, 0])
-                        proposed[~col_ok, 1] = np.interp(idx_all[~col_ok], idx_ok, proposed[col_ok, 1])
+                        i0, i1 = int(idx_ok[0]), int(idx_ok[-1])
+                        interior = (~col_ok) & (idx_all > i0) & (idx_all < i1)
+                        if interior.any():
+                            proposed[interior, 0] = np.interp(idx_all[interior], idx_ok, proposed[col_ok, 0])
+                            proposed[interior, 1] = np.interp(idx_all[interior], idx_ok, proposed[col_ok, 1])
+                        if i0 > 0:
+                            t_left = unit(proposed[i0 + 1] - proposed[i0]) if i0 + 1 <= i1 else unit(previous[i0 + 1] - previous[i0])
+                            step_l = np.linalg.norm(previous[1:i0+1] - previous[:i0], axis=1)[::-1]
+                            proposed[:i0, :2] = proposed[i0, :2] - np.cumsum(step_l)[:, None][::-1] * t_left[:2]
+                        if i1 < len(base) - 1:
+                            t_right = unit(proposed[i1] - proposed[i1 - 1]) if i1 - 1 >= i0 else unit(previous[i1] - previous[i1 - 1])
+                            step_r = np.linalg.norm(previous[i1+1:] - previous[i1:-1], axis=1)
+                            proposed[i1+1:, :2] = proposed[i1, :2] + np.cumsum(step_r)[:, None] * t_right[:2]
                     live = in_bounds(proposed, cfg)
                     rows[z] = proposed
                     masks[z] = live.copy()

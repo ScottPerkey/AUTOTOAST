@@ -208,7 +208,7 @@ def tangential_polish(xyz, valid, iterations=40):
         normal = n[1:-1, 1:-1]
         delta -= (delta * normal).sum(axis=-1, keepdims=True) * normal
         delta *= np.minimum(
-            1.0, 0.15 / np.maximum(np.linalg.norm(delta, axis=-1, keepdims=True), 1e-8)
+            1.0, 0.35 / np.maximum(np.linalg.norm(delta, axis=-1, keepdims=True), 1e-8)
         )
         eligible = (
             valid[1:-1, 1:-1]
@@ -308,7 +308,7 @@ def main():
                     xyz, valid = xyz0, valid0
                 xyz, valid = resample_axis(xyz, valid, 1)
                 xyz, valid = resample_axis(xyz, valid, 0)
-                xyz = tangential_polish(xyz, valid, iterations=25)
+                xyz = tangential_polish(xyz, valid, iterations=250)
             except ValueError:
                 sheet.update(xyz=sheet["xyz"].astype(float), valid=np.zeros_like(sheet["valid"], dtype=bool))
                 continue

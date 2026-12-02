@@ -146,7 +146,7 @@ def infer_surface(folder, model, torch, functional):
     fibers = tifffile.imread(folder / "fibers7.tif")
     # A single native depth keeps black air holes crisp; do not project/average.
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(
-        fibers[1]
+        fibers.max(axis=0)
     )  # -2 voxels
     clahe[~valid] = 0
     canvas = np.concatenate([clahe, *panels], axis=1)

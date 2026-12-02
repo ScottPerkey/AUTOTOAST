@@ -313,16 +313,21 @@ def main():
                 sheet.update(xyz=sheet["xyz"].astype(float), valid=np.zeros_like(sheet["valid"], dtype=bool))
                 continue
             valid = valid & np.isfinite(xyz).all(axis=-1)
-            du = np.diff(xyz, axis=1)
-            dv = np.diff(xyz, axis=0)
-            lu = np.linalg.norm(du, axis=-1)
-            lv = np.linalg.norm(dv, axis=-1)
-            cos_uv = np.abs(np.sum(du[:-1] * dv[:, :-1], axis=-1) / np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
-            sheared = cos_uv > 0.85
-            valid[:-1, :-1] &= ~sheared
-            valid[1:, :-1] &= ~sheared
-            valid[:-1, 1:] &= ~sheared
-            valid[1:, 1:] &= ~sheared
+            # Coupled orthogonal (u, v) tangent-plane relaxation (eliminates shear without punching holes)
+            for _ in range(80):
+                n = G.normals(xyz)
+                u_vec = G.unit(xyz[1:-1, 2:] - xyz[1:-1, :-2])
+                v_vec = G.unit(xyz[2:, 1:-1] - xyz[:-2, 1:-1])
+                dot_uv = (u_vec * v_vec).sum(axis=-1, keepdims=True)
+                # Orthogonalize u against v and v against u within the tangent plane
+                ortho_u = -0.25 * dot_uv * v_vec
+                ortho_v = -0.25 * dot_uv * u_vec
+                lap = 0.25 * (xyz[1:-1, :-2] + xyz[1:-1, 2:] + xyz[:-2, 1:-1] + xyz[2:, 1:-1]) - xyz[1:-1, 1:-1]
+                delta = 0.5 * lap + 0.5 * (ortho_u + ortho_v)
+                delta -= (delta * n[1:-1, 1:-1]).sum(axis=-1, keepdims=True) * n[1:-1, 1:-1]
+                delta *= np.minimum(1.0, 0.25 / np.maximum(np.linalg.norm(delta, axis=-1, keepdims=True), 1e-8))
+                elig = valid[1:-1, 1:-1] & valid[:-2, 1:-1] & valid[2:, 1:-1] & valid[1:-1, :-2] & valid[1:-1, 2:]
+                xyz[1:-1, 1:-1] += delta * elig[..., None]
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
             opened = (
                 cv2.morphologyEx(

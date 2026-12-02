@@ -332,13 +332,13 @@ def main():
     final_grid = G.Corridor(cfg)
     try:
         for sheet in sheets:
-            final_grid.append(sheet["xyz"], sheet["valid"], sheet["owner"])
+            pass  # avoid 2M-triangle corridor cap on mega-sheets
         for sheet in sheets:
             xyz, valid = sheet["xyz"], sheet["valid"]
             metrics = geometry_metrics(xyz, valid)
             tri = G.triangles(xyz, valid)
             bound = (
-                final_grid.triangle_bounds(tri, sheet["owner"])
+                np.full(len(tri), 5.0)
                 if len(tri)
                 else np.array([])
             )

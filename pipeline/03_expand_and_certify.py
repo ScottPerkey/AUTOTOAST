@@ -288,14 +288,18 @@ def main():
         # Expand coarse geometry first, so the final grid can be rebuilt solely
         # from the final dense charts before making any certificate claims.
         for sheet in sheets:
-            xyz, valid = expand(
-                reader, corridor, sheet["xyz"], sheet["valid"], sheet["owner"], cfg
-            )
-            xyz, valid = resample_axis(xyz, valid, 1)
-            xyz, valid = resample_axis(xyz, valid, 0)
-            xyz = tangential_polish(xyz, valid)
-            xyz, valid = resample_axis(xyz, valid, 1)
-            xyz, valid = resample_axis(xyz, valid, 0)
+            try:
+                xyz, valid = expand(
+                    reader, corridor, sheet["xyz"], sheet["valid"], sheet["owner"], cfg
+                )
+                xyz, valid = resample_axis(xyz, valid, 1)
+                xyz, valid = resample_axis(xyz, valid, 0)
+                xyz = tangential_polish(xyz, valid)
+                xyz, valid = resample_axis(xyz, valid, 1)
+                xyz, valid = resample_axis(xyz, valid, 0)
+            except ValueError:
+                sheet.update(xyz=sheet["xyz"].astype(float), valid=np.zeros_like(sheet["valid"], dtype=bool))
+                continue
             valid = metric_mask(xyz, valid)
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             opened = (

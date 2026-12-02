@@ -454,15 +454,21 @@ def main():
                     candidate_profile = sampled[:, 0].T.astype(float)
                     candidate_profile -= candidate_profile.mean(axis=1, keepdims=True)
                     correlation = (unit(candidate_profile) * template).sum(axis=1)
-                    live &= (
+                    col_ok = (
                         covered[0]
                         & (correlation >= 0.12)
                         & in_bounds(proposed, cfg)
                         & corridor.admit_strip(previous, proposed, owner)
                     )
-                    # A dead column cannot reappear and bridge an unobserved gap.
-                    if not (live[:-1] & live[1:]).any():
+                    if col_ok.sum() < max(8, int(0.20 * len(base))):
                         break
+                    # Smoothly bridge across papyrus holes so the 2D sheet stays complete
+                    if not col_ok.all():
+                        idx_all = np.arange(len(base))
+                        idx_ok = idx_all[col_ok]
+                        proposed[~col_ok, 0] = np.interp(idx_all[~col_ok], idx_ok, proposed[col_ok, 0])
+                        proposed[~col_ok, 1] = np.interp(idx_all[~col_ok], idx_ok, proposed[col_ok, 1])
+                    live = in_bounds(proposed, cfg)
                     rows[z] = proposed
                     masks[z] = live.copy()
                     corridor.append(

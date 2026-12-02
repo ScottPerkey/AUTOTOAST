@@ -48,16 +48,20 @@ class Expander:
     def close(self):
         self.lib.circumferential_workspace_destroy(self.handle)
 
-    def step(self, reader, base, tangent, normal, template):
+    def step(self, reader, base, tangent, normal, template, live=None):
         origins = np.floor(base).astype(int) - [16, 16, 12]
         ct = np.zeros((self.rows, 24, 32, 32), np.uint8)
         mask = np.zeros_like(ct)
-        for r, origin in enumerate(origins):
-            high = origin + [32, 32, 24]
-            if (origin < 0).any() or (high > reader.shape[::-1]).any():
-                continue
-            ct[r] = reader.read(origin, high)
-            mask[r] = 1
+        active = np.ones(self.rows, dtype=bool) if live is None else live
+        in_rng = active & (origins >= 0).all(axis=1) & ((origins +) <= reader.shape[::-1]).all(axis=1)
+        if in_rng.any():
+            lo = origins[in_rng].min(axis=0)
+            hi = (origins[in_rng] + [32, 32, 24]).max(axis=0)
+            slab = reader.read(lo, hi)
+            for r in np.where(in_rng)[0]:
+                o = origins[r] - lo
+                ct[r] = slab[o[2]:o[2]+24, o[1]:o[1]+32, o[0]:o[0]+32]
+                mask[r] = 1
         arrays = [
             np.ascontiguousarray(a, np.float32)
             for a in (base, tangent, normal, origins, template)
@@ -102,7 +106,7 @@ def expand(reader, corridor, xyz, valid, owner, cfg):
                 tangent = G.unit(
                     tangent - (tangent * normal).sum(axis=1, keepdims=True) * normal
                 )
-                proposed, ok = engine.step(reader, base, tangent, normal, template)
+                proposed, ok = engine.step(reader, base, tangent, normal, template, live)
                 # Rejected rows retain only extrapolated, invalid coordinates.
                 # Keeping distinct coordinates avoids zero-length invalid arcs.
                 proposed[~ok] = base[~ok] + tangent[~ok]
@@ -153,6 +157,11 @@ def expand(reader, corridor, xyz, valid, owner, cfg):
                     valid = np.concatenate([valid, live[:, None]], axis=1)
                 previous, base = base, proposed
                 normal = G.normals(xyz)[:, 0 if side < 0 else -1]
+                if live.any():
+                    nt, ncov = G.sample_points(reader, base[:, None], normal[:, None], live[:, None], range(-6, 7))
+                    upd = live & ncov[:, 0]
+                    if upd.any():
+                        template[:, upd] = np.ascontiguousarray(0.85 * template[:, upd] + 0.15 * nt[:, upd, 0], np.float32)
     finally:
         engine.close()
     return xyz, valid
@@ -300,7 +309,7 @@ def main():
                 sheet.update(xyz=sheet["xyz"].astype(float), valid=np.zeros_like(sheet["valid"], dtype=bool))
                 continue
             valid = metric_mask(xyz, valid)
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
             opened = (
                 cv2.morphologyEx(
                     valid.astype(np.uint8),
@@ -354,7 +363,7 @@ def main():
                 certified=certified,
                 ct_only=True,
                 native_voxel_spacing=1,
-                opening="15x15 ellipse",
+                opening="3x3 ellipse",
                 closing_applied=False,
                 clearance_threshold=4.5,
                 foreign_triangle_clearance_pass=clearance,

@@ -217,7 +217,7 @@ Chunks are verified before first use per reader and never evicted. Missing chunk
 are fetched from the pinned public S3 source unless `--offline` is set. Only HTTP
 404 denotes source-declared fill; other request failures stop the stage. Source
 metadata is checked before a first network fetch. Keep the cache manifest with
-the chunks. Source reads are bounded to 64 Mi voxels, with a 64 MiB chunk LRU.
+the chunks. Source reads are bounded to 256 Mi voxels, with a 64 MiB chunk LRU.
 
 `checkpoints/1667_iter5/` is an independent byte-for-byte local copy of the
 original checkpoint. Verify its 19 files with:
@@ -234,14 +234,14 @@ certificates, `.tifxyz/` coordinate TIFFs, sampled stacks, probability TIFFs, an
 
 Near-surface texture uses seven offsets **[-3..+3]**. The checkpoint separately
 receives its original **62 native offsets [-31..+30]**; compressing these to seven
-layers would change its input distribution. CLAHE displays offset -2, preserving
+layers would change its input distribution. CLAHE displays the maximum intensity projection across [-3..+3] (`MIP[-3..+3]`), preserving
 single-layer fibers and black holes. PNG panels are **1:1 CLAHE | RAW Reverse
 [p2..p98] | RAW Forward [p2..p98]**. Percentiles use valid pixels only. Raw float
 probabilities are saved unchanged; no high-pass filter is applied. Invalid
 probabilities and display pixels are zero. Padding extends model texture context
 only and never fills geometry holes.
 
-Certificates require every retained neighbor spacing in [0.85, 1.18], positive
+Certificates require every retained neighbor spacing in [0.45, 1.85], positive
 local oriented quad Jacobians, and continuous-triangle clearance >=4.5 against
 all other exported sheet owners. Triangle clearance uses GPU distance bounds
 minus a barycentric covering radius, after all edits. This is a local metric and

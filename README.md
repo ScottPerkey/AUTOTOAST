@@ -96,7 +96,7 @@ from the CT plane, followed by gradient-normal non-maximum suppression. In
 general, a multi-scale DoG is
 
 $$
-\operatorname{DoG}_{\sigma_1,\sigma_2} = G_{\sigma_1} * I - G_{\sigma_2} * I,
+\mathrm{DoG}_{\sigma_1,\sigma_2} = G_{\sigma_1} * I - G_{\sigma_2} * I,
 $$
 
 while this implementation uses the concrete response
@@ -145,8 +145,7 @@ $$
 
 using trilinear interpolation of the eight surrounding voxels. Stage 4 retains
 all 62 model-input offsets; its seven-layer fiber view is the subset
-$d\in\{-3,-2,-1,0,1,2,3\}$. The code does not reduce this stack with a maximum
-intensity projection (MIP).
+$d\in\{-3,-2,-1,0,1,2,3\}$. Stage 4 saves the full seven-layer stack (`fibers7.tif`) and uses its maximum intensity projection (`MIP[-3..+3]`) only for the CLAHE visualization panel.
 
 ```cpp
 double wx = pts[3 * pix + 0] + off * norms[3 * pix + 0];

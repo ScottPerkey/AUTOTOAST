@@ -453,6 +453,13 @@ def main():
                         snap = nearest_dist <= 3.5
                         if snap.any():
                             proposed[snap, :2] = 0.65 * proposed[snap, :2] + 0.35 * apts[nearest_idx[snap], :2]
+                            # Re-parameterize columns to equal arc length so anchor snaps never bunch or shear the grid
+                            seg = np.linalg.norm(np.diff(proposed[:, :2], axis=0), axis=1)
+                            arc_row = np.r_[0.0, np.cumsum(seg)]
+                            if arc_row[-1] > 1e-6:
+                                u_tgt = np.linspace(0.0, arc_row[-1], len(proposed))
+                                proposed[:, 0] = np.interp(u_tgt, arc_row, proposed[:, 0])
+                                proposed[:, 1] = np.interp(u_tgt, arc_row, proposed[:, 1])
                     tangent = np.gradient(proposed, axis=0)
                     profile_normal = unit(
                         np.c_[-tangent[:, 1], tangent[:, 0], np.zeros(len(base))]

@@ -313,6 +313,16 @@ def main():
                 sheet.update(xyz=sheet["xyz"].astype(float), valid=np.zeros_like(sheet["valid"], dtype=bool))
                 continue
             valid = valid & np.isfinite(xyz).all(axis=-1)
+            du = np.diff(xyz, axis=1)
+            dv = np.diff(xyz, axis=0)
+            lu = np.linalg.norm(du, axis=-1)
+            lv = np.linalg.norm(dv, axis=-1)
+            cos_uv = np.abs(np.sum(du[:-1] * dv[:, :-1], axis=-1) / np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
+            sheared = cos_uv > 0.85
+            valid[:-1, :-1] &= ~sheared
+            valid[1:, :-1] &= ~sheared
+            valid[:-1, 1:] &= ~sheared
+            valid[1:, 1:] &= ~sheared
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
             opened = (
                 cv2.morphologyEx(

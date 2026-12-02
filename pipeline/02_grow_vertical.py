@@ -436,7 +436,10 @@ def main():
                     cfg["z_bounds"][0] - 1 if direction < 0 else cfg["z_bounds"][1],
                     direction,
                 ):
-                    proposed = fit.step(reader, previous, z, template)
+                    try:
+                        proposed = fit.step(reader, previous, z, template)
+                    except ValueError:
+                        break
                     tangent = np.gradient(proposed, axis=0)
                     profile_normal = unit(
                         np.c_[-tangent[:, 1], tangent[:, 0], np.zeros(len(base))]

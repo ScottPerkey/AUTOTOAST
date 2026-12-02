@@ -199,8 +199,8 @@ def detect_seeds(image, origin, z, max_seeds=0):
             continue
         arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
         windows = []
-        for begin in np.arange(0, max(1.0, arc[-1] - 64), 48.0):
-            span = min(248.0, arc[-1] - begin)
+        for begin in np.arange(0, max(1.0, arc[-1] - 64), 128.0):
+            span = min(1020.0, arc[-1] - begin)
             if span < 64.0:
                 continue
             positions = begin + np.arange(0, span + 0.01, 4.0)

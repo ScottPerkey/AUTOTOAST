@@ -1,4 +1,4 @@
-# Native CT papyrus pipeline
+# AUTOTOAST — Autonomous Tensor-Oriented Ash Sheet Tracer
 
 Four HIP translation units and five Python modules reconstruct and render sheets
 from PHerc1667 native level-0 CT. Geometry, seeds, masks and validation use CT

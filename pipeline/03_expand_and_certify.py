@@ -159,42 +159,31 @@ def expand(reader, corridor, xyz, valid, owner, cfg):
 
 
 def resample_axis(xyz, valid, axis):
-    """Sample consecutive row/column arcs every native voxel.
-
-    A sample is valid only when both endpoints of its interpolation interval
-    are valid. Invalid spans remain invalid even though coordinates are stored.
-    """
+    """Vectorized unit arc-length resampling along row/column arcs."""
     x = np.moveaxis(xyz, axis, 1)
     v = np.moveaxis(valid, axis, 1)
-    arc = np.concatenate(
-        [
-            np.zeros((len(x), 1)),
-            np.cumsum(np.linalg.norm(np.diff(x, axis=1), axis=-1), axis=1),
-        ],
-        axis=1,
-    )
-    valid_len = np.sum(np.linalg.norm(np.diff(x, axis=1), axis=-1) * (v[:, :-1] & v[:, 1:]), axis=1)
+    step = np.linalg.norm(np.diff(x, axis=1), axis=-1)
+    valid_step = v[:, :-1] & v[:, 1:]
+    valid_len = np.sum(step * valid_step, axis=1)
     pos_len = valid_len[valid_len > 1.0]
     if len(pos_len) == 0:
         raise ValueError("Chart has no valid arc length")
     width = min(int(np.floor(np.percentile(pos_len, 85))) + 1, x.shape[1] * 2)
     if width < 2:
         raise ValueError("Chart is too small for unit arc-length resampling")
-    target = np.arange(width, dtype=float)
-    result = np.empty((len(x), width, 3), float)
-    good = np.empty((len(x), width), bool)
-    for r in range(len(x)):
-        if (np.diff(arc[r]) <= 1e-8).any():
-            arc[r] = np.concatenate([[0.0], np.cumsum(np.maximum(np.diff(arc[r]), 1e-6))])
-        in_range = target <= arc[r, -1]
-        index = np.clip(
-            np.searchsorted(arc[r], target, side="right") - 1, 0, len(x[r]) - 2
-        )
-        fraction = np.clip((target - arc[r, index]) / (arc[r, index + 1] - arc[r, index]), 0.0, 1.0)
-        result[r] = (
-            x[r, index] * (1 - fraction[:, None]) + x[r, index + 1] * fraction[:, None]
-        )
-        good[r] = in_range & v[r, index] & v[r, index + 1]
+    safe_step = np.maximum(step, 1e-6)
+    arc = np.concatenate([np.zeros((len(x), 1), dtype=x.dtype), np.cumsum(safe_step, axis=1)], axis=1)
+    target = np.arange(width, dtype=x.dtype)[None, :]
+    in_range = target <= arc[:, -1:]
+    idx = np.clip(np.sum(arc[:, :, None] <= target[:, None, :], axis=1) - 1, 0, x.shape[1] - 2)
+    a0 = np.take_along_axis(arc, idx, axis=1)
+    a1 = np.take_along_axis(arc, idx + 1, axis=1)
+    frac = np.clip((target - a0) / np.maximum(a1 - a0, 1e-6), 0.0, 1.0)[..., None]
+    idx3 = idx[..., None]
+    p0 = np.take_along_axis(x, idx3, axis=1)
+    p1 = np.take_along_axis(x, idx3 + 1, axis=1)
+    result = p0 * (1.0 - frac) + p1 * frac
+    good = in_range & np.take_along_axis(v, idx, axis=1) & np.take_along_axis(v, idx + 1, axis=1)
     return np.moveaxis(result, 1, axis), np.moveaxis(good, 1, axis)
 
 

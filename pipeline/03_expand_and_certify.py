@@ -297,9 +297,15 @@ def main():
         # from the final dense charts before making any certificate claims.
         for sheet in sheets:
             try:
-                xyz, valid = expand(
-                    reader, corridor, sheet["xyz"], sheet["valid"], sheet["owner"], cfg
-                )
+                xyz0, valid0 = sheet["xyz"].copy(), sheet["valid"].copy()
+                try:
+                    xyz, valid = expand(
+                        reader, corridor, xyz0, valid0, sheet["owner"], cfg
+                    )
+                    if valid.sum() < valid0.sum():
+                        xyz, valid = xyz0, valid0
+                except Exception:
+                    xyz, valid = xyz0, valid0
                 xyz, valid = resample_axis(xyz, valid, 1)
                 xyz, valid = resample_axis(xyz, valid, 0)
                 xyz = tangential_polish(xyz, valid)

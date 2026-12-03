@@ -72,28 +72,45 @@ class Relaxer:
         return G.unit(chart + 0.35 * tensor_normals)
 
     def relax(self, xyz, normals, valid, spacing):
-        # Coarse-grid correction gives long-wavelength shear a path through
-        # the whole chart before the unit-spacing solve.
         alignment = (G.normals(xyz) * normals).sum(axis=-1)
         if np.median(alignment[valid]) < 0:
             normals = -normals
-        coarse_rows = np.arange(0, len(xyz), spacing)
-        if spacing > 1 and len(coarse_rows) >= 2:
-            for _ in range(4):
-                coarse = xyz[coarse_rows]
-                delta = self.step(coarse, self.tangent_normals(coarse, normals[coarse_rows]),
-                                  valid[coarse_rows], spacing, 4) - coarse
-                ix = np.minimum(np.arange(len(xyz)) // spacing, len(coarse_rows) - 1)
-                fraction = (np.arange(len(xyz)) % spacing / spacing)[:, None, None]
-                shift = (1 - fraction) * delta[ix] + fraction * delta[np.minimum(ix + 1, len(delta) - 1)]
-                xyz = xyz + G.S.tangent_part(shift, normals) * valid[..., None]
-                xyz, normals = self.snap(xyz, normals, valid, 1)
         xyz, normals, valid = subdivide(xyz, normals, valid, spacing)
-        xyz, normals = self.snap(xyz, normals, valid, 1)
-        for _ in range(12):
-            tangent = self.tangent_normals(xyz, normals)
-            proposed = self.step(xyz, tangent, valid, 1, 1.25)
-            xyz, normals = self.snap(proposed, normals, valid, 0.5)
+        for factor in (8, 4, 2, 1):
+            rows = np.arange(0, xyz.shape[0], factor)
+            cols = np.arange(0, xyz.shape[1], factor)
+            if rows[-1] != xyz.shape[0] - 1:
+                rows = np.r_[rows, xyz.shape[0] - 1]
+            if cols[-1] != xyz.shape[1] - 1:
+                cols = np.r_[cols, xyz.shape[1] - 1]
+            coarse_valid = valid[np.ix_(rows, cols)].copy()
+            if factor > 1:
+                # A decimated edge may not bridge across an invalid run.
+                for ri in range(len(rows) - 1):
+                    path = valid[rows[ri]:rows[ri + 1] + 1, :][:, cols]
+                    connected = path.all(axis=0)
+                    coarse_valid[ri] &= connected
+                    coarse_valid[ri + 1] &= connected
+                for ci in range(len(cols) - 1):
+                    path = valid[:, cols[ci]:cols[ci + 1] + 1][rows, :]
+                    connected = path.all(axis=1)
+                    coarse_valid[:, ci] &= connected
+                    coarse_valid[:, ci + 1] &= connected
+            for _ in range(3 if factor > 1 else 12):
+                coarse = xyz[np.ix_(rows, cols)]
+                coarse_n = self.tangent_normals(coarse, normals[np.ix_(rows, cols)])
+                proposed = self.step(coarse, coarse_n, coarse_valid, factor,
+                                     0.35 if factor > 1 else 1.0)
+                delta = proposed - coarse
+                yy = np.interp(np.arange(xyz.shape[0]), rows, np.arange(len(rows)))
+                xx = np.interp(np.arange(xyz.shape[1]), cols, np.arange(len(cols)))
+                iy, ix = np.meshgrid(yy, xx, indexing="ij")
+                prolonged = np.stack([
+                    ndi.map_coordinates(delta[..., k], [iy, ix], order=1, mode="nearest")
+                    for k in range(3)
+                ], axis=-1)
+                xyz += G.S.tangent_part(prolonged, normals) * valid[..., None]
+            xyz, normals = self.snap(xyz, normals, valid, 1)
         return xyz, valid
 
 
@@ -126,8 +143,15 @@ def expand(field, xyz, normals, valid, cfg, spacing):
             vertical = G.unit(G.S.tangent_part(np.gradient(base, axis=0), n))
             azimuth = G.unit(np.cross(vertical, n))
             orientation = np.sign((azimuth * tangent).sum(axis=1, keepdims=True))
-            direction = 0.75 * tangent + 0.25 * orientation * azimuth
-            proposed, measured, hit = G.ridge_front(field, base, n, direction, spacing, 2, 1)
+            transverse = G.unit(tangent - (tangent * vertical).sum(axis=1, keepdims=True) * vertical)
+            direction = G.unit(0.2 * transverse + 0.8 * orientation * azimuth)
+            # This front spans vertical rows, which remain one voxel apart;
+            # `spacing` is only the circumferential advance along U.
+            proposed, measured, hit = G.ridge_front(
+                field, base, n, direction, spacing, 2, 1, reparameterize=False
+            )
+            measured, turn_ok = G.limit_normal_turn(n, measured)
+            hit &= turn_ok
             hit &= G.in_bounds(proposed, cfg)
             gaps = np.where(hit, 0, gaps + 1)
             live = live & G.in_bounds(proposed, cfg) & (gaps <= 6)
@@ -217,6 +241,50 @@ def geometry_metrics(xyz, valid):
     )
 
 
+def trim_boundary_shear(xyz, valid):
+    """Open chart masks and peel pinched boundary quads before final audit."""
+    yy, xx = np.ogrid[-7:8, -7:8]
+    footprint = (xx * xx + yy * yy) <= 49
+    valid = ndi.binary_opening(valid, structure=footprint) & valid
+    labels, count = ndi.label(valid)
+    if count:
+        sizes = np.bincount(labels.ravel())
+        sizes[0] = 0
+        valid = labels == sizes.argmax()
+    for _ in range(24):
+        du, dv = np.diff(xyz, axis=1), np.diff(xyz, axis=0)
+        lu, lv = np.linalg.norm(du, axis=-1), np.linalg.norm(dv, axis=-1)
+        cosine = np.abs(np.sum(du[:-1] * dv[:, :-1], axis=-1) /
+                        np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
+        cells = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
+        cross = np.cross(du[:-1], dv[:, :-1])
+        local_reference = G.unit(ndi.gaussian_filter(cross, (2, 2, 0)))
+        diagonal = xyz[1:, 1:] - xyz[:-1, :-1]
+        jacobian = np.minimum(
+            np.sum(np.cross(du[:-1], diagonal) * local_reference, axis=-1),
+            np.sum(np.cross(diagonal, dv[:, :-1]) * local_reference, axis=-1),
+        )
+        bad_cells = cells & ((cosine > 0.34) | (jacobian <= 1e-6))
+        bad_u = (valid[:, :-1] & valid[:, 1:]) & ((lu < 0.45) | (lu > 1.85))
+        bad_v = (valid[:-1] & valid[1:]) & ((lv < 0.45) | (lv > 1.85))
+        if not bad_cells.any() and not bad_u.any() and not bad_v.any():
+            break
+        remove = np.zeros_like(valid)
+        for dy, dx in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            remove[dy:dy + bad_cells.shape[0], dx:dx + bad_cells.shape[1]] |= bad_cells
+        remove[:, :-1] |= bad_u
+        remove[:, 1:] |= bad_u
+        remove[:-1] |= bad_v
+        remove[1:] |= bad_v
+        valid &= ~remove
+        labels, count = ndi.label(valid)
+        if count:
+            sizes = np.bincount(labels.ravel())
+            sizes[0] = 0
+            valid = labels == sizes.argmax()
+    return valid
+
+
 def main():
     out = stage_output()
     cfg = configuration(out)
@@ -235,6 +303,7 @@ def main():
         xyz, normals, valid = expand(relaxer.field, xyz, normals, valid, cfg, spacing)
         print(f"{name}: relaxing {(xyz.shape[0], (xyz.shape[1] - 1) * spacing + 1)}", flush=True)
         xyz, valid = relaxer.relax(xyz, normals, valid, spacing)
+        valid = trim_boundary_shear(xyz, valid)
         valid &= G.in_bounds(xyz, cfg)
         metrics = geometry_metrics(xyz, valid)
         metric_pass = (

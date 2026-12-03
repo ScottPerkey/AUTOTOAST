@@ -112,8 +112,18 @@ static __global__ void ridge_kernel(const uint8_t *tiles, int d, int h, int w,
     return;
   if (dot(n, old) < 0)
     n = mul(n, -1);
-  if (dot(old, old) > 0.5f && dot(n, old) < 0.72f)
-    return;
+  // Clamp a plausible ridge normal to the transported frame. This enforces
+  // the turn limit without discarding a whole supported column at a fold.
+  float alignment = dot(old, old) > 0.5f ? dot(n, old) : 1.0f;
+  if (alignment < 0.0f) {
+    n = mul(n, -1);
+    alignment = -alignment;
+  }
+  if (dot(old, old) > 0.5f && alignment < 0.94f) {
+    float angle = acosf(fminf(1.0f, alignment));
+    float blend = 0.348166f / fmaxf(angle, 1e-6f);
+    n = unit(add(mul(old, 1.0f - blend), mul(n, blend)));
+  }
   float best = -INFINITY, best_strength = 0, offset = 0;
   int steps = (int)floorf(2 * search);
   for (int k = -steps; k <= steps; ++k) {
@@ -346,12 +356,23 @@ static __device__ float3 quad_gradient(int corner, int role, int h, int w,
   float lv = sqrtf(fmaxf(dot(v, v), 0.04f));
   float3 a = mul(u, 1 / lu), b = mul(v, 1 / lv);
   float cosine = dot(a, b);
-  float shear = 1.6f * copysignf(fmaxf(0, fabsf(cosine) - 0.12f), cosine);
+  float shear = 2.4f * copysignf(fmaxf(0, fabsf(cosine) - 0.02f), cosine);
+  // The differential shear gradient vanishes when u and v collapse onto the
+  // same line. Seed a deterministic perpendicular escape direction there.
+  float3 escape = make_float3(0, 0, 0);
+  float3 residual = add(b, mul(a, -cosine));
+  if (fabsf(cosine) > 0.45f && dot(residual, residual) < 0.04f) {
+    float3 perpendicular = unit(cross(n, a));
+    if (dot(perpendicular, b) < 0)
+      perpendicular = mul(perpendicular, -1);
+    escape = mul(add(b, mul(perpendicular, -1)), 1.5f);
+  }
   float inverted = 1.5f * fminf(0, dot(cross(u, v), n) - 0.35f);
   float3 du =
       add(mul(add(b, mul(a, -cosine)), shear / lu), mul(cross(v, n), inverted));
   float3 dv =
-      add(mul(add(a, mul(b, -cosine)), shear / lv), mul(cross(n, u), inverted));
+      add(add(mul(add(a, mul(b, -cosine)), shear / lv),
+              mul(cross(n, u), inverted)), escape);
   if (role == 1)
     return du;
   if (role == 2)
@@ -361,7 +382,7 @@ static __device__ float3 quad_gradient(int corner, int role, int h, int w,
 
 static __global__ void polish(int h, int w, float spacing, const uint8_t *valid,
                               const float3 *normal, const float3 *xyz,
-                              float3 *output) {
+                              float max_step, float3 *output) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= h * w)
     return;
@@ -386,7 +407,9 @@ static __global__ void polish(int h, int w, float spacing, const uint8_t *valid,
     gradient = add(gradient, mul(d, (length - 1) / length));
   }
   float3 delta = project(gradient, normal[i]);
-  float step = fminf(0.075f, 0.15f * rsqrtf(fmaxf(dot(delta, delta), 1e-12f)));
+  float magnitude = sqrtf(fmaxf(dot(delta, delta), 1e-12f));
+  float step = fminf(0.075f, 0.15f / magnitude);
+  step = fminf(step, max_step / fmaxf(spacing * magnitude, 1e-8f));
   output[i] = add(xyz[i], mul(delta, -spacing * step));
 }
 
@@ -428,8 +451,11 @@ extern "C" int sheet_arap_step(const float *xyz, const float *normals,
     }
     apply_step<<<blocks, 128>>>(count, mask, n, x, max_step, points);
     for (int k = 0; k < 8; ++k) {
-      polish<<<blocks, 128>>>(h, w, spacing, mask, n, points, x);
-      polish<<<blocks, 128>>>(h, w, spacing, mask, n, x, points);
+      float polish_limit = max_step * 0.01f;
+      polish<<<blocks, 128>>>(h, w, spacing, mask, n, points,
+                              polish_limit, x);
+      polish<<<blocks, 128>>>(h, w, spacing, mask, n, x,
+                              polish_limit, points);
     }
   }
   HIP_TRY(hipGetLastError());

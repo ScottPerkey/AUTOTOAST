@@ -24,6 +24,35 @@ def unit(vectors):
     return vectors / np.maximum(np.linalg.norm(vectors, axis=-1, keepdims=True), 1e-8)
 
 
+def limit_normal_turn(previous, measured, minimum_cosine=0.94):
+    """Transport normals without accepting abrupt changes onto a neighboring wrap."""
+    measured = unit(measured)
+    dot = np.sum(previous * measured, axis=-1, keepdims=True)
+    measured = np.where(dot < 0, -measured, measured)
+    dot = np.clip(np.sum(previous * measured, axis=-1, keepdims=True), -1, 1)
+    angle = np.arccos(dot)
+    scale = np.minimum(1.0, np.arccos(minimum_cosine) / np.maximum(angle, 1e-7))
+    # Clamp the transported frame instead of dropping otherwise supported CT
+    # samples; wrap jumps are prevented by limiting their geometric influence.
+    return unit((1 - scale) * previous + scale * measured), np.ones(dot.shape[:-1], bool)
+
+
+def reparameterize_row(points, target_spacing):
+    """Smooth a row and restore uniform arc-length samples along its current path."""
+    if len(points) < 3:
+        return points
+    smooth = ndi.gaussian_filter1d(points, 0.7, axis=0, mode="nearest")
+    distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(smooth, axis=0), axis=1))]
+    keep = np.r_[True, np.diff(distance) > 1e-4]
+    distance, smooth = distance[keep], smooth[keep]
+    if len(distance) < 2:
+        return points
+    # Preserve the full front length. Clipping a nominal spacing ramp would
+    # bunch every excess sample at the endpoint on tightly curved fronts.
+    target = np.linspace(0.0, distance[-1], len(points))
+    return np.stack([np.interp(target, distance, smooth[:, k]) for k in range(3)], axis=-1)
+
+
 def normals(xyz):
     return unit(np.cross(np.gradient(xyz, axis=1), np.gradient(xyz, axis=0)))
 
@@ -234,7 +263,8 @@ def in_bounds(xyz, cfg):
     )
 
 
-def ridge_front(field, base, normal, direction, length, search, front_spacing, target_z=None):
+def ridge_front(field, base, normal, direction, length, search, front_spacing, target_z=None,
+                reparameterize=True):
     """Advance in the tangent space, then apply a separate normal correction."""
     smooth = ndi.gaussian_filter1d(base, 1.5, axis=0, mode="nearest")
     front = unit(S.tangent_part(np.gradient(smooth, axis=0), normal))
@@ -256,12 +286,16 @@ def ridge_front(field, base, normal, direction, length, search, front_spacing, t
     band = np.full((3, len(base)), -1.0)
     band[1] = 2.08
     band[1, [0, -1]] = 1.08
-    shift = np.clip(solve_banded((1, 1), band, rhs), -0.8, 0.8)
+    shift = np.clip(solve_banded((1, 1), band, rhs), -0.2, 0.2)
     predicted += shift[:, None] * front
     delta = ndi.gaussian_filter1d(predicted, 0.85, axis=0, mode="nearest") - predicted
     delta[[0, -1]] = 0
+    # Smooth across the front without sliding points along the front tangent.
+    delta -= np.sum(delta * front, axis=-1, keepdims=True) * front
     predicted += S.tangent_part(delta, normal)
 
+    if reparameterize:
+        predicted = reparameterize_row(predicted, front_spacing)
     snapped, measured, strength = field.query(predicted, normal, search)
     hit = strength > 0
     if target_z is not None:
@@ -270,7 +304,9 @@ def ridge_front(field, base, normal, direction, length, search, front_spacing, t
     correction = ((snapped - predicted) * measured).sum(axis=-1) * hit
     correction = ndi.gaussian_filter1d(correction, 2, mode="nearest")
     correction /= np.maximum(weight, 0.35)
-    updated = unit(normal + 0.2 * (measured - normal) * hit[:, None])
+    updated, turn_ok = limit_normal_turn(normal, measured)
+    hit &= turn_ok
+    updated = np.where(hit[:, None], updated, normal)
     updated = unit(ndi.gaussian_filter1d(updated, 1.4, axis=0, mode="nearest"))
     return predicted + np.clip(correction, -0.45, 0.45)[:, None] * normal, updated, hit
 
@@ -296,6 +332,8 @@ def grow(reader, seeds, cfg, folder):
                 proposed, new_n, hit = ridge_front(
                     field, previous, n, up, 1, 1.5, 4, target_z=(z - start) + base[:, 2]
                 )
+                new_n, turn_ok = limit_normal_turn(n, new_n)
+                hit &= turn_ok
                 inside = in_bounds(proposed, cfg)
                 hit &= inside
                 gaps = np.where(hit, 0, gaps + 1)

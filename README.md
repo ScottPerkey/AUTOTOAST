@@ -192,6 +192,44 @@ This cosine is reported as a metric; the certificate's pass conditions are
 positive local oriented Jacobians, retained-spacing bounds and foreign-triangle
 clearance.
 
+## Verified 5 mm CT-Only Reconstruction Results (PHerc1667)
+
+At commit `2125e9f`, AUTOTOAST reconstructed six certified sheets on an
+**AMD Radeon RX 9070 (`gfx1201`)**. Production geometry came entirely from raw
+PHerc1667 level-0 micro-CT voxels, with zero external meshes or community
+labels. The pipeline used GPU 3D structure-tensor surface anchors and
+four-level coarse-to-fine GPU ARAP UV relaxation (strides 8, 4, 2, and 1).
+The input region measured 3,000 × 3,000 × 2,048 native voxels (XYZ) at
+2.399 µm per voxel, spanning 4.913152 mm along Z.
+
+| Sheet | UV chart (width × height, px) | Valid pixels | Max $\lvert\cos(u,v)\rvert$ | Min. foreign-sheet clearance (voxels) | Certificate |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `sheet_0001` | 2,045 × 612 | 861,647 | 0.3399885892868042 | 7.251518726348877 | PASS |
+| `sheet_0002` | 1,761 × 284 | 298,961 | 0.33979514241218567 | 8.0 | PASS |
+| `sheet_0003` | 1,881 × 1,078 | 540,120 | 0.33997663855552673 | 7.255568027496338 | PASS |
+| `sheet_0004` | 1,905 × 1,171 | 1,008,435 | 0.33999040722846985 | 7.251518726348877 | PASS |
+| `sheet_0005` | 1,869 × 1,254 | 1,428,009 | 0.3399994373321533 | 7.255568027496338 | PASS |
+| `sheet_0006` | 1,845 × 576 | 506,114 | 0.3399699926376343 | 8.0 | PASS |
+
+Clearances are conservative lower bounds against the other certified sheets,
+capped at 8.0 voxels. The saved stage reports omit elapsed runtimes.
+
+![Cropped CT-only reconstruction showing papyrus fibers and part of the ink-probability view](assets/ct_only_5mm_three_panel.png)
+
+**100% CT-Only Reconstruction (AUTOTOAST Native GPU 3D Structure-Tensor Anchors
++ Multi-Grid ARAP).** Reconstructed directly from raw PHerc1667 micro-CT voxels
+with zero external geometry priors. The supplied crop shows papyrus fibers and
+part of the ink-probability view.
+
+![Community-anchor baseline showing inpainted CT texture, reverse ink probability, and ground-truth ink labels](assets/reference_anchor_baseline_three_panel.png)
+
+**Reference Anchor Diagnostic Baseline.** This early diagnostic used external
+community anchor geometry to validate the U-Net ink-detection head before
+AUTOTOAST adopted native CT-only 3D structure-tensor seeding. Left to right,
+the panels show inpainted CT texture (slice 30), reverse-orientation ink
+probability (`1667_iter5`), and community ground-truth ink labels
+(`inklabels_v2`).
+
 ## References
 
 - Seales, W. B., Parker, C. S., Segal, M., Tov, E., Shor, P., and Porath, Y.

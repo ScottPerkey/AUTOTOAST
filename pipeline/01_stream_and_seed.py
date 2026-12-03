@@ -1,10 +1,11 @@
-"""Native S3 Zarr level-0 cache and brightness-independent DoG ridge seeds.
+"""Native S3 Zarr level-0 cache and 3D tensor-oriented ridge chains.
 
 Only source CT is downloaded. Missing requests fail loudly; only HTTP 404 is
 interpreted as the source-declared fill value. Existing chunks are never evicted.
 """
 
 from collections import OrderedDict
+import ctypes as C
 import hashlib
 import itertools
 import json
@@ -13,11 +14,10 @@ import time
 import urllib.error
 import urllib.request
 
-import cv2
 import numpy as np
-from scipy import ndimage as ndi
+from scipy.spatial import cKDTree
 
-from run_pipeline import ROOT, atomic_json, configuration, stage_output
+from run_pipeline import ROOT, atomic_json, check, configuration, library, ptr, stage_output
 
 SOURCE = "s3://vesuvius-challenge-open-data/PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr/0"
 METADATA = dict(
@@ -170,148 +170,180 @@ class NativeCT:
         return result
 
 
-def detect_seeds(image, origin, z, max_seeds=0):
-    """DoG crests, gradient-normal NMS, and ordered 4-voxel seed arcs.
+class RidgeField:
+    """Batch XYZ queries against haloed native CT tiles."""
 
-    A contrast threshold is estimated from the DoG, never absolute CT brightness.
-    Contours order the candidate arcs; normal searches snap them to actual NMS
-    crests. Geometry is obtained solely from this CT plane.
-    """
-    image = image.astype(np.float32)
-    dog = image - ndi.gaussian_filter(image, 4, mode="nearest")
-    gy, gx = np.gradient(ndi.gaussian_filter(dog, 0.7))
-    length = np.hypot(gx, gy)
-    nx, ny = gx / np.maximum(length, 1e-6), gy / np.maximum(length, 1e-6)
-    yy, xx = np.indices(image.shape, dtype=np.float32)
-    plus = ndi.map_coordinates(dog, [yy + ny, xx + nx], order=1, mode="nearest")
-    minus = ndi.map_coordinates(dog, [yy - ny, xx - nx], order=1, mode="nearest")
-    threshold = max(2.0, float(np.median(np.abs(dog - np.median(dog)))) * 1.5)
-    crest = (dog > threshold) & (dog >= plus) & (dog >= minus)
-    contours, _ = cv2.findContours(
-        (dog > threshold).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE
+    core = np.array([64, 64, 32])
+    halo = 10
+    tiles_per_batch = 32
+
+    def __init__(self, reader):
+        self.reader = reader
+        self.tiles = OrderedDict()
+        self.function = library("libhip_sheet_geometry.so").sheet_ridges
+        self.function.argtypes = (
+            [C.c_void_p] + [C.c_int] * 4 + [C.c_void_p] * 3
+            + [C.c_int, C.c_float] + [C.c_void_p] * 3
+        )
+
+    def tile(self, key):
+        if key not in self.tiles:
+            lo = np.asarray(key) * self.core - self.halo
+            hi = lo + self.core + 2 * self.halo
+            left = np.maximum(lo, 0)
+            right = np.minimum(hi, self.reader.shape[::-1])
+            tile = np.zeros(tuple((hi - lo)[::-1]), np.uint8)
+            region = tuple(slice(a, b) for a, b in zip((left-lo)[::-1], (right-lo)[::-1]))
+            tile[region] = self.reader.read(left, right)
+            self.tiles[key] = tile
+            if len(self.tiles) > 512:
+                self.tiles.popitem(last=False)
+        self.tiles.move_to_end(key)
+        return self.tiles[key]
+
+    def query(self, xyz, reference=None, search=1.0):
+        xyz = np.ascontiguousarray(xyz, np.float32)
+        ref = np.zeros_like(xyz) if reference is None else np.ascontiguousarray(reference, np.float32)
+        snapped, normals = xyz.copy(), ref.copy()
+        strength = np.zeros(len(xyz), np.float32)
+        usable = np.flatnonzero(
+            np.isfinite(xyz).all(axis=1)
+            & (xyz >= self.halo).all(axis=1)
+            & (xyz < self.reader.shape[::-1] - self.halo).all(axis=1)
+        )
+        keys, inverse = np.unique(
+            np.floor(xyz[usable] / self.core).astype(int), axis=0, return_inverse=True
+        )
+        order = np.argsort(inverse, kind="stable")
+        offsets = np.searchsorted(inverse[order], np.arange(len(keys) + 1))
+        for start in range(0, len(keys), self.tiles_per_batch):
+            end = min(start + self.tiles_per_batch, len(keys))
+            selected = order[offsets[start]:offsets[end]]
+            rows = usable[selected]
+            ids = np.ascontiguousarray(inverse[selected] - start, np.int32)
+            origins = keys[inverse[selected]] * self.core - self.halo
+            tiles = np.stack([self.tile(tuple(key)) for key in keys[start:end]])
+            local = np.ascontiguousarray(xyz[rows] - origins, np.float32)
+            reference = np.ascontiguousarray(ref[rows])
+            points, directions = np.empty_like(local), np.empty_like(local)
+            scores = np.empty(len(rows), np.float32)
+            check(self.function(
+                ptr(tiles), len(tiles), *tiles.shape[1:], ptr(ids), ptr(local),
+                ptr(reference), len(rows), search, ptr(points), ptr(directions), ptr(scores),
+            ))
+            snapped[rows] = points + origins
+            normals[rows] = directions
+            strength[rows] = scores
+        return snapped, normals, strength
+
+
+def unit(vectors):
+    return vectors / np.maximum(np.linalg.norm(vectors, axis=-1, keepdims=True), 1e-8)
+
+
+def tangent_part(vectors, normals):
+    return vectors - np.sum(vectors * normals, axis=-1, keepdims=True) * normals
+
+
+def trace_anchors(field, starts, normals, low, high):
+    """Transport each chain tangent in 3D and snap along the tensor normal."""
+    halves = []
+    for sign, steps in ((-1, 255), (1, 256)):
+        points, n = starts.copy(), normals.copy()
+        tangent = unit(np.cross([0, 0, 1], n)) * sign
+        active = np.ones(len(starts), bool)
+        gaps = np.zeros(len(starts), int)
+        histories = [[(p, normal, True)] for p, normal in zip(starts, normals)]
+        for _ in range(steps):
+            ids = np.flatnonzero(active)
+            if not len(ids):
+                break
+            v = unit(tangent_part(tangent[ids], n[ids]))
+            predicted = points[ids] + 4 * v
+            snapped, new_n, strength = field.query(predicted, n[ids], search=2)
+            hit = strength > 0
+            gaps[ids] = np.where(hit, 0, gaps[ids] + 1)
+            keep = (gaps[ids] <= 6) & ((snapped >= low) & (snapped < high)).all(axis=1)
+            active[ids] = keep
+            # Transport the old direction and gently favor the horizontal
+            # circumferential direction in the current 3D tangent plane.
+            azimuth = unit(np.cross([0, 0, 1], new_n)) * sign
+            tangent[ids] = unit(0.75 * tangent_part(v, new_n) + 0.25 * azimuth)
+            points[ids], n[ids] = snapped, new_n
+            for index, p, normal, supported in zip(ids[keep], snapped[keep], new_n[keep], hit[keep]):
+                histories[index].append((p, normal, supported))
+        for history in histories:
+            while not history[-1][2]:
+                history.pop()
+        halves.append(histories)
+    return [left[:0:-1] + right for left, right in zip(*halves)]
+
+
+def detect_seeds(field, xy, zb, z, max_seeds):
+    x0, y0, x1, y1 = xy
+    yy, xx = np.mgrid[y0 + 12:y1 - 12:4, x0 + 12:x1 - 12:4]
+    queries = np.column_stack((xx.ravel(), yy.ravel(), np.full(xx.size, z)))
+    points, directions, score = field.query(queries, search=3)
+    score[np.abs(directions[:, 2]) > 0.8] = 0
+    # Limit candidates per spatial bucket so a bright region cannot dominate
+    # the shortlist. Rank resulting chains by supported extent.
+    buckets = set()
+    shortlist = []
+    limit = max(96, max_seeds * 32) if max_seeds else None
+    for i in np.argsort(score)[::-1]:
+        if score[i] <= 0 or (limit is not None and len(shortlist) >= limit):
+            break
+        bucket = tuple(np.floor(points[i, :2] / 80).astype(int))
+        if bucket in buckets:
+            continue
+        buckets.add(bucket)
+        shortlist.append(i)
+    if not shortlist:
+        return [], int((score > 0).sum())
+    chains = trace_anchors(
+        field, points[shortlist], directions[shortlist],
+        np.array([x0, y0, zb[0]]) + [4, 4, 0],
+        np.array([x1, y1, zb[1]]) - [4, 4, 0],
     )
     seeds = []
-    distance, nearest = ndi.distance_transform_edt(~crest, return_indices=True)
-    candidates = []
-    for contour in sorted(contours, key=len, reverse=True):
-        points = contour[:, 0].astype(np.float64)
-        if len(points) < 64:
+    trees = []
+    for chain in sorted(chains, key=lambda c: sum(p[2] for p in c), reverse=True):
+        if len(chain) < 12:
             continue
-        arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
-        windows = []
-        for begin in np.arange(0, max(1.0, arc[-1] - 64), 512.0):
-            span = min(2044.0, arc[-1] - begin)
-            if span < 64.0:
-                continue
-            positions = begin + np.arange(0, span + 0.01, 4.0)
-            if positions[-1] > arc[-1]:
-                continue
-            xy = np.stack(
-                [np.interp(positions, arc, points[:, i]) for i in range(2)], axis=1
-            )
-            ix = np.rint(xy[:, 0]).astype(int)
-            iy = np.rint(xy[:, 1]).astype(int)
-            if (distance[iy, ix] > 8).mean() > 0.15:
-                continue
-            xy = np.stack([nearest[1, iy, ix], nearest[0, iy, ix]], axis=1).astype(
-                float
-            )
-            xy = ndi.gaussian_filter1d(xy, 0.8, axis=0)
-            step = np.diff(xy, axis=0)
-            lengths = np.linalg.norm(step, axis=1)
-            if lengths.min() < 1.8 or lengths.max() > 6.5:
-                continue
-            direction = step / lengths[:, None]
-            alignment = (direction[:-1] * direction[1:]).sum(axis=1)
-            if alignment.min() < 0.45:
-                continue
-            if (xy.min(axis=0) < 16).any() or (
-                xy.max(axis=0) > np.array(image.shape[::-1]) - 17
-            ).any():
-                continue
-            # Reparameterize the snapped crest at the fitter's native 4-voxel spacing.
-            curve_arc = np.r_[0.0, np.cumsum(lengths)]
-            target = np.arange(0, curve_arc[-1] + 0.01, 4.0)
-            if len(target) < 12:
-                continue
-            xy = np.stack(
-                [np.interp(target, curve_arc, xy[:, i]) for i in range(2)], axis=1
-            )
-            tangent = np.gradient(xy, axis=0)
-            normal = np.c_[-tangent[:, 1], tangent[:, 0], np.zeros(len(xy))]
-            normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-8)
-            xyz = np.c_[xy + origin, np.full(len(xy), z)]
-            windows.append((float(alignment.mean()), xyz, normal))
-        for w in windows:
-            candidates.append(w)
-    for _, xyz, normal in sorted(candidates, key=lambda item: (len(item[1]), item[0]), reverse=True):
-        if any(
-            np.min(
-                np.linalg.norm(
-                    np.asarray(s["xyz"])[:, None, :] - xyz[None, :, :], axis=-1
-                )
-            )
-            < 8
-            for s in seeds
-        ):
+        xyz = np.asarray([p[0] for p in chain])
+        if any((tree.query(xyz)[0] < 8).any() for tree in trees):
             continue
-        seeds.append(
-            dict(
-                id=f"sheet_{len(seeds)+1:04d}",
-                xyz=xyz.tolist(),
-                normals=normal.tolist(),
-            )
-        )
+        trees.append(cKDTree(xyz))
+        seeds.append(dict(
+            id=f"sheet_{len(seeds) + 1:04d}",
+            xyz=xyz.tolist(),
+            normals=[p[1].tolist() for p in chain],
+            supported=[bool(p[2]) for p in chain],
+            seed_z=z,
+        ))
         if max_seeds and len(seeds) >= max_seeds:
             break
-    return seeds, dict(
-        dog_sigma=4,
-        contrast_threshold=threshold,
-        nms_pixels=int(crest.sum()),
-        seed_count=len(seeds),
-        absolute_brightness_threshold=False,
-    )
+    return seeds, int((score > 0).sum())
 
 
 def main():
     out = stage_output()
     cfg = configuration(out)
     reader = NativeCT(offline=cfg["offline"])
-    x0, y0, x1, y1 = cfg["xy_bounds"]
-    z0, z1 = cfg["z_bounds"]
-    sz = cfg["seed_z"]
-    # Generate autonomous CT-only anchors every 64 Z-slices across the volume
-    anchor_zs = sorted(set([sz] + list(range(z0 + 32, z1 - 32, 64))), key=lambda zz: abs(zz - sz))
-    all_anchors = []
-    primary_seeds = []
-    report = {}
-    for az in anchor_zs:
-        img = reader.read([x0, y0, az], [x1, y1, az + 1])[0]
-        plane_seeds, rep = detect_seeds(img, [x0, y0], az, 0)
-        if az == sz:
-            report = rep
-            primary_seeds = plane_seeds[:cfg["max_seeds"]] if cfg["max_seeds"] else plane_seeds
-        all_anchors.extend(plane_seeds)
-    seeds = primary_seeds if primary_seeds else all_anchors[: (cfg["max_seeds"] or len(all_anchors))]
-    atomic_json(out / "anchors_3d.json", all_anchors)
-    report["anchor_planes"] = len(anchor_zs)
-    report["total_3d_anchors"] = len(all_anchors)
-    if not seeds:
-        raise RuntimeError(
-            "No CT ridge seeds found; choose a larger or different native ROI"
-        )
-    atomic_json(out / "seeds.json", seeds)
-    atomic_json(
-        out / "01_report.json",
-        dict(
-            report,
-            ct_only=True,
-            source=SOURCE,
-            level=0,
-            downloaded_chunks=reader.downloaded,
-        ),
+    seeds, hits = detect_seeds(
+        RidgeField(reader), cfg["xy_bounds"], cfg["z_bounds"],
+        cfg["seed_z"], cfg["max_seeds"],
     )
-    print(f"Detected {len(seeds)} CT-only seed arcs", flush=True)
+    if not seeds:
+        raise RuntimeError("No oriented CT ridge chains found in the seed ROI")
+    atomic_json(out / "seeds.json", seeds)
+    atomic_json(out / "anchors_3d.json", seeds)
+    atomic_json(out / "01_report.json", dict(
+        tensor_sigma=1, normal_direction_nms=True, nms_queries=hits,
+        seed_count=len(seeds), absolute_brightness_threshold=False,
+        ct_only=True, source=SOURCE, level=0, downloaded_chunks=reader.downloaded,
+    ))
+    print(f"Detected {len(seeds)} CT-only 3D ridge chains", flush=True)
 
 
 if __name__ == "__main__":

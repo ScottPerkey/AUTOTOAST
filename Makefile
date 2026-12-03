@@ -1,7 +1,7 @@
 HIPCC ?= /opt/rocm/bin/hipcc
 HIPFLAGS ?= -O3 --offload-arch=gfx1201 -shared -fPIC
 CPPFLAGS += -Iinclude
-LIBS = build/libfused_branch_adam_profile6.so build/libhip_corridor_grid.so build/libhip_circumferential_expand.so build/libhip_surface_sampler.so
+LIBS = build/libfused_branch_adam_profile6.so build/libhip_corridor_grid.so build/libhip_circumferential_expand.so build/libhip_surface_sampler.so build/libhip_sheet_geometry.so
 .PHONY: all clean
 all: $(LIBS)
 build:

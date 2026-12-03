@@ -114,9 +114,9 @@ def main():
         "--max-seeds", type=int, default=0, help="0 means all detected seeds"
     )
     parser.add_argument(
-        "--expand-steps", type=int, default=128, help="Columns per side"
+        "--expand-steps", type=int, default=1024, help="Maximum native-voxel columns per side"
     )
-    parser.add_argument("--fit-iterations", type=int, default=80)
+    parser.add_argument("--fit-iterations", type=int, default=96, help="GPU CG iterations per ARAP solve")
     args = parser.parse_args()
     ensure_environment()
     try:

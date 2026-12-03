@@ -1,17 +1,13 @@
-"""Bidirectional solid-sheet growth with profile6 Adam and GPU clearance.
-
-NumPy constructs objectives and chart topology. Profile evaluation, fitting,
-normal-stack sampling and foreign-triangle distances execute on the GPU.
-"""
+"""Bidirectional CT ridge growth using a transported 3D tangent frame."""
 
 import ctypes as C
 import json
 
 import numpy as np
 from scipy import ndimage as ndi
+from scipy.linalg import solve_banded
 
 from run_pipeline import (
-    ROOT,
     atomic_json,
     check,
     configuration,
@@ -22,40 +18,7 @@ from run_pipeline import (
 )
 
 
-class FusedConfig(C.Structure):
-    _fields_ = [
-        (n, C.c_int32)
-        for n in (
-            "batch_size",
-            "rows",
-            "cols",
-            "field_height",
-            "field_width",
-            "iterations",
-        )
-    ] + [
-        (n, C.c_double)
-        for n in (
-            "learning_rate",
-            "trust_radius",
-            "gradient_scale",
-            "metric_weight",
-            "bending_U_weight",
-            "bending_Z_weight",
-            "orientation_weight",
-            "stretch_Z_weight",
-            "proximity_weight",
-            "grad_clip_norm",
-        )
-    ]
-
-
-class Workspace(C.Structure):
-    _fields_ = [
-        ("device_buffers", C.c_void_p * 17),
-        ("capacity_bytes", C.c_size_t * 17),
-    ]
-
+S = module("01_stream_and_seed")
 
 def unit(vectors):
     return vectors / np.maximum(np.linalg.norm(vectors, axis=-1, keepdims=True), 1e-8)
@@ -155,124 +118,6 @@ def sample_points(reader, xyz, normal, valid, offsets):
     return stack, coverage
 
 
-class Fitter:
-    """Persistent profile6 buffers; each objective has two rows and <=64 columns."""
-
-    def __init__(self, iterations):
-        self.lib = library("libfused_branch_adam_profile6.so")
-        self.ws = Workspace()
-        self.lib.fused_branch_workspace_init.argtypes = [C.POINTER(Workspace)]
-        self.lib.fused_branch_workspace_free.argtypes = [C.POINTER(Workspace)]
-        self.lib.fused_branch_workspace_init(C.byref(self.ws))
-        self.function = self.lib.launch_fused_branch_adam_two_phase_ws
-        self.function.argtypes = (
-            [C.POINTER(FusedConfig)]
-            + [C.c_void_p] * 11
-            + [C.POINTER(Workspace)]
-            + [C.c_void_p] * 5
-        )
-        self.iterations = iterations
-
-    def close(self):
-        self.lib.fused_branch_workspace_free(C.byref(self.ws))
-
-    def step(self, reader, base, target_z, template):
-        n = len(base)
-        lo = np.floor(base.min(axis=0)).astype(int) - 20
-        hi = np.ceil(base.max(axis=0)).astype(int) + 21
-        lo[2] = min(int(base[0, 2]), target_z)
-        hi[2] = max(int(base[0, 2]), target_z) + 1
-        if (lo[:2] < 0).any() or (hi > reader.shape[::-1]).any():
-            raise ValueError("Fitter requires a 20-voxel source XY halo")
-        ct = reader.read(lo, hi)
-        planes = np.stack([ct[int(base[0, 2]) - lo[2]], ct[target_z - lo[2]]]).astype(
-            np.float64
-        )
-        gy, gx = np.gradient(ndi.gaussian_filter(planes, (0, 1, 1)), axis=(1, 2))
-        fields = np.ascontiguousarray(np.stack([planes, gx, gy], axis=1)[None])
-        reference = np.ascontiguousarray(
-            np.broadcast_to(base[:, :2] - lo[:2], (1, 2, n, 2))
-        )
-        tangent = unit(np.gradient(reference, axis=2))
-        normal = np.stack([-tangent[..., 1], tangent[..., 0]], axis=-1)
-        initial = np.stack(
-            [reference, reference + 0.35 * normal, reference - 0.35 * normal], axis=1
-        )
-        initial[:, :, 0] = reference[:, 0]  # fixed anchor row
-        initial = np.ascontiguousarray(initial)
-        prof = np.ascontiguousarray(np.broadcast_to(template, (1, 2, n, 9)))
-        ref_u = np.ascontiguousarray(unit(np.diff(reference, axis=2)))
-        zs = np.array([[base[0, 2], target_z]], np.float64)
-        polarity = np.zeros(
-            1, np.float64
-        )  # ridge-centered profile matching, no bright-flank bias
-        free = np.zeros((1, 2, n), np.uint8)
-        free[:, 1] = 1
-        active = np.ones_like(free)
-        ta = np.ascontiguousarray(
-            np.broadcast_to(np.maximum(np.arange(n) - 1, 0), (1, 2, n)), np.int32
-        )
-        tb = np.ascontiguousarray(
-            np.broadcast_to(np.minimum(np.arange(n) + 1, n - 1), (1, 2, n)), np.int32
-        )
-        primary = np.empty((1, 3, 2, n, 2), np.float64)
-        loss = np.empty((1, 3), np.float64)
-        winner = np.empty(1, np.int32)
-        stability = np.empty((1, 2, 2, n, 2), np.float64)
-        sloss = np.empty((1, 2), np.float64)
-        cfg = FusedConfig(
-            1,
-            2,
-            n,
-            *planes.shape[1:],
-            self.iterations,
-            0.08,
-            1.5,
-            8.0,
-            0.1,
-            0.1,
-            0.1,
-            1.0,
-            1.0,
-            0.15,
-            1.0,
-        )
-        inputs = [
-            fields,
-            reference,
-            initial,
-            prof,
-            ref_u,
-            zs,
-            polarity,
-            free,
-            active,
-            ta,
-            tb,
-        ]
-        outputs = [primary, loss, winner, stability, sloss]
-        check(
-            self.function(
-                C.byref(cfg),
-                *[ptr(a) for a in inputs],
-                C.byref(self.ws),
-                *[ptr(a) for a in outputs],
-            )
-        )
-        index = int(winner[0])
-        if index not in (0, 1, 2) or not np.isfinite(loss).all():
-            raise RuntimeError("Fused fitter returned an invalid solution")
-        result = np.c_[primary[0, index, 1] + lo[:2], np.full(n, target_z)]
-        # Smooth only within the local tangent plane: delta P dot n = 0.
-        t = unit(np.gradient(result, axis=0))
-        normal3 = unit(np.c_[-t[:, 1], t[:, 0], np.zeros(n)])
-        delta = ndi.gaussian_filter1d(result, 0.6, axis=0) - result
-        delta -= (delta * normal3).sum(axis=1, keepdims=True) * normal3
-        result += delta
-        result[:, 2] = target_z
-        return result
-
-
 class Corridor:
     """Persistent GPU triangle grid, with fail-closed capacity limits.
 
@@ -280,7 +125,7 @@ class Corridor:
     bounds capped at one grid cell; they say nothing about undiscovered sheets.
     """
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, triangle_capacity, node_capacity):
         self.lib = library("libhip_corridor_grid.so")
         self.handle = C.c_void_p()
         self.lib.corridor_grid_create.argtypes = [C.c_int] * 3 + [
@@ -309,8 +154,8 @@ class Corridor:
         dims = np.ascontiguousarray(np.ceil(extent / 8), np.int32)
         check(
             self.lib.corridor_grid_create(
-                2_000_000,
-                16_000_000,
+                triangle_capacity,
+                node_capacity,
                 4096,
                 ptr(origin),
                 ptr(dims),
@@ -322,8 +167,7 @@ class Corridor:
     def close(self):
         self.lib.corridor_grid_destroy(self.handle)
 
-    def append(self, xyz, valid, owner):
-        tri = triangles(xyz, valid)
+    def append_triangles(self, tri, owner):
         if len(tri):
             owners = np.full(len(tri), owner, np.int32)
             check(
@@ -353,8 +197,8 @@ class Corridor:
         Subtract that radius from the GPU distance lower bound, then test 4.5.
         """
         result = np.empty(len(tri), np.float32)
-        for start in range(0, len(tri), 64):
-            part = tri[start : start + 64]
+        for start in range(0, len(tri), 256):
+            part = tri[start : start + 256]
             edges = np.linalg.norm(part - np.roll(part, 1, axis=1), axis=-1).max(axis=1)
             count = max(1, int(np.ceil(edges.max() / 0.75)))
             if count > 64:
@@ -376,16 +220,6 @@ class Corridor:
             )
         return result
 
-    def admit_strip(self, base, proposed, owner):
-        xyz = np.stack([base, proposed])
-        tri = triangles(xyz, np.ones(xyz.shape[:2], bool))
-        cells = self.triangle_bounds(tri, owner).reshape(-1, 2).min(axis=1) >= 2.802
-        good = np.ones(len(base), bool)
-        good[:-1] &= cells
-        good[1:] &= cells
-        return good
-
-
 def in_bounds(xyz, cfg):
     x0, y0, x1, y1 = cfg["xy_bounds"]
     z0, z1 = cfg["z_bounds"]
@@ -400,144 +234,110 @@ def in_bounds(xyz, cfg):
     )
 
 
+def ridge_front(field, base, normal, direction, length, search, front_spacing, target_z=None):
+    """Advance in the tangent space, then apply a separate normal correction."""
+    smooth = ndi.gaussian_filter1d(base, 1.5, axis=0, mode="nearest")
+    front = unit(S.tangent_part(np.gradient(smooth, axis=0), normal))
+    tangent = unit(np.cross(front, normal))
+    tangent *= np.where((tangent * direction).sum(axis=1, keepdims=True) < 0, -1, 1)
+    tangent = unit(0.55 * tangent + 0.45 * unit(S.tangent_part(direction, normal)))
+    if target_z is not None:
+        motion = np.sign(direction[:, 2]) * tangent[:, 2]
+        advance = np.sign(direction[:, 2]) * (target_z - base[:, 2])
+        length = np.clip(advance / np.maximum(motion, 0.7), 0.45, 1.55)
+    predicted = base + np.asarray(length)[..., None] * tangent
+
+    # Couple the predictor across the front. Solve for tangential shifts
+    # against unit springs with a diagonal penalty on drift from the march.
+    edges = np.diff(predicted, axis=0)
+    along = unit(front[:-1] + front[1:])
+    error = front_spacing - (edges * along).sum(axis=1)
+    rhs = np.r_[-error[0], error[:-1] - error[1:], error[-1]]
+    band = np.full((3, len(base)), -1.0)
+    band[1] = 2.08
+    band[1, [0, -1]] = 1.08
+    shift = np.clip(solve_banded((1, 1), band, rhs), -0.8, 0.8)
+    predicted += shift[:, None] * front
+    delta = ndi.gaussian_filter1d(predicted, 0.85, axis=0, mode="nearest") - predicted
+    delta[[0, -1]] = 0
+    predicted += S.tangent_part(delta, normal)
+
+    snapped, measured, strength = field.query(predicted, normal, search)
+    hit = strength > 0
+    if target_z is not None:
+        hit &= np.abs(measured[:, 2]) < 0.72
+    weight = ndi.gaussian_filter1d(hit.astype(float), 2, mode="nearest")
+    correction = ((snapped - predicted) * measured).sum(axis=-1) * hit
+    correction = ndi.gaussian_filter1d(correction, 2, mode="nearest")
+    correction /= np.maximum(weight, 0.35)
+    updated = unit(normal + 0.2 * (measured - normal) * hit[:, None])
+    updated = unit(ndi.gaussian_filter1d(updated, 1.4, axis=0, mode="nearest"))
+    return predicted + np.clip(correction, -0.45, 0.45)[:, None] * normal, updated, hit
+
+
+def grow(reader, seeds, cfg, folder):
+    field = S.RidgeField(reader)
+    sheets = []
+    for owner, seed in enumerate(seeds):
+        base = np.asarray(seed["xyz"], np.float32)
+        normal = unit(np.asarray(seed["normals"], np.float32))
+        base_valid = in_bounds(base, cfg)
+        halves = []
+        start = seed.get("seed_z", int(round(float(np.median(base[:, 2])))))
+        for sign, stop in ((-1, cfg["z_bounds"][0] - 1), (1, cfg["z_bounds"][1])):
+            previous, n = base.copy(), normal.copy()
+            up = unit(S.tangent_part(np.broadcast_to([0, 0, sign], n.shape), n))
+            gaps = np.zeros(len(base), np.int32)
+            front = []
+            last_supported = 0
+            for z in range(start + sign, stop, sign):
+                vertical = unit(S.tangent_part(np.broadcast_to([0, 0, sign], n.shape), n))
+                up = unit(S.tangent_part(0.8 * up + 0.2 * vertical, n))
+                proposed, new_n, hit = ridge_front(
+                    field, previous, n, up, 1, 1.5, 4, target_z=(z - start) + base[:, 2]
+                )
+                inside = in_bounds(proposed, cfg)
+                hit &= inside
+                gaps = np.where(hit, 0, gaps + 1)
+                supported = hit.sum() >= max(4, len(base) // 4)
+                if supported:
+                    last_supported = len(front) + 1
+                # Carry short unsupported runs through holes. Longer runs
+                # remain invalid and cannot contribute triangles.
+                valid = inside & (gaps <= 20)
+                front.append((proposed, new_n, valid))
+                if len(front) - last_supported >= 20:
+                    break
+                previous, n = proposed, new_n
+            halves.append(front[:last_supported])
+        rows = halves[0][::-1] + [(base, normal, base_valid)] + halves[1]
+        if len(rows) < 2:
+            continue
+        xyz, norms, valid = (np.stack(parts) for parts in zip(*rows))
+        for suffix, array in (("xyz", xyz), ("normals", norms), ("valid", valid)):
+            np.save(folder / f"{seed['id']}_{suffix}.npy", array)
+        sheets.append(dict(
+            id=seed["id"], owner=owner, rows=len(rows), columns=len(base),
+            valid_vertices=int(valid.sum()), column_spacing=4,
+        ))
+        print(f"Grew {seed['id']}: {xyz.shape[:2]}", flush=True)
+    return sheets
+
+
 def main():
     out = stage_output()
     cfg = configuration(out)
     seeds = json.loads((out / "seeds.json").read_text())
-    anchors_by_z = {}
-    if (out / "anchors_3d.json").exists():
-        for a in json.loads((out / "anchors_3d.json").read_text()):
-            pts = np.asarray(a["xyz"], np.float64)
-            anchors_by_z.setdefault(int(round(pts[0, 2])), []).append(pts)
-    reader = module("01_stream_and_seed").NativeCT(offline=cfg["offline"])
-    fit = Fitter(cfg["fit_iterations"])
-    corridor = Corridor(cfg)
-    sheets = []
+    reader = S.NativeCT(offline=cfg["offline"])
     folder = out / "vertical"
     folder.mkdir(exist_ok=True)
-    try:
-        for owner, seed in enumerate(seeds):
-            base = np.array(seed["xyz"], np.float64)
-            normal = np.array(seed["normals"], np.float64)
-            profile, covered = sample_points(
-                reader,
-                base[None],
-                normal[None],
-                np.ones((1, len(base)), bool),
-                np.linspace(-6, 6, 9),
-            )
-            if not covered.all():
-                continue
-            template = profile[:, 0].T.astype(float)
-            template -= template.mean(axis=1, keepdims=True)
-            template = unit(template)
-            rows = {int(base[0, 2]): base}
-            masks = {int(base[0, 2]): in_bounds(base, cfg)}
-            for direction in (-1, 1):
-                previous = base.copy()
-                live = masks[int(base[0, 2])].copy()
-                for z in range(
-                    int(base[0, 2]) + direction,
-                    cfg["z_bounds"][0] - 1 if direction < 0 else cfg["z_bounds"][1],
-                    direction,
-                ):
-                    try:
-                        proposed = fit.step(reader, previous, z, template)
-                    except ValueError:
-                        break
-                    if z in anchors_by_z:
-                        apts = np.vstack(anchors_by_z[z])
-                        dmat = np.linalg.norm(proposed[:, None, :2] - apts[None, :, :2], axis=-1)
-                        nearest_idx = np.argmin(dmat, axis=1)
-                        nearest_dist = dmat[np.arange(len(proposed)), nearest_idx]
-                        snap = nearest_dist <= 3.5
-                        if snap.any():
-                            proposed[snap, :2] = 0.65 * proposed[snap, :2] + 0.35 * apts[nearest_idx[snap], :2]
-                            # Re-parameterize columns to equal arc length so anchor snaps never bunch or shear the grid
-                            seg = np.linalg.norm(np.diff(proposed[:, :2], axis=0), axis=1)
-                            arc_row = np.r_[0.0, np.cumsum(seg)]
-                            if arc_row[-1] > 1e-6:
-                                u_tgt = np.linspace(0.0, arc_row[-1], len(proposed))
-                                proposed[:, 0] = np.interp(u_tgt, arc_row, proposed[:, 0])
-                                proposed[:, 1] = np.interp(u_tgt, arc_row, proposed[:, 1])
-                    tangent = np.gradient(proposed, axis=0)
-                    profile_normal = unit(
-                        np.c_[-tangent[:, 1], tangent[:, 0], np.zeros(len(base))]
-                    )
-                    sampled, covered = sample_points(
-                        reader,
-                        proposed[None],
-                        profile_normal[None],
-                        live[None],
-                        np.linspace(-6, 6, 9),
-                    )
-                    candidate_profile = sampled[:, 0].T.astype(float)
-                    candidate_profile -= candidate_profile.mean(axis=1, keepdims=True)
-                    correlation = (unit(candidate_profile) * template).sum(axis=1)
-                    col_ok = (
-                        covered[0]
-                        & (correlation >= 0.12)
-                        & in_bounds(proposed, cfg)
-                        & corridor.admit_strip(previous, proposed, owner)
-                    )
-                    if col_ok.sum() < max(12, int(0.60 * len(base))):
-                        break
-                    # Bridge interior holes via interpolation, and extrapolate edges along local tangent (never collapse edges to a single point!)
-                    if not col_ok.all():
-                        idx_all = np.arange(len(base))
-                        idx_ok = idx_all[col_ok]
-                        i0, i1 = int(idx_ok[0]), int(idx_ok[-1])
-                        interior = (~col_ok) & (idx_all > i0) & (idx_all < i1)
-                        if interior.any():
-                            proposed[interior, 0] = np.interp(idx_all[interior], idx_ok, proposed[col_ok, 0])
-                            proposed[interior, 1] = np.interp(idx_all[interior], idx_ok, proposed[col_ok, 1])
-                        if i0 > 0:
-                            t_left = unit(proposed[i0 + 1] - proposed[i0]) if i0 + 1 <= i1 else unit(previous[i0 + 1] - previous[i0])
-                            step_l = np.linalg.norm(previous[1:i0+1] - previous[:i0], axis=1)[::-1]
-                            proposed[:i0, :2] = proposed[i0, :2] - np.cumsum(step_l)[:, None][::-1] * t_left[:2]
-                        if i1 < len(base) - 1:
-                            t_right = unit(proposed[i1] - proposed[i1 - 1]) if i1 - 1 >= i0 else unit(previous[i1] - previous[i1 - 1])
-                            step_r = np.linalg.norm(previous[i1+1:] - previous[i1:-1], axis=1)
-                            proposed[i1+1:, :2] = proposed[i1, :2] + np.cumsum(step_r)[:, None] * t_right[:2]
-                    live = in_bounds(proposed, cfg)
-                    rows[z] = proposed
-                    masks[z] = live.copy()
-                    corridor.append(
-                        np.stack([previous, proposed]), np.stack([live, live]), owner
-                    )
-                    previous = proposed
-            order = sorted(rows)
-            if len(order) < 2:
-                continue
-            xyz = np.stack([rows[z] for z in order])
-            valid = np.stack([masks[z] for z in order])
-            np.save(folder / (seed["id"] + "_xyz.npy"), xyz)
-            np.save(folder / (seed["id"] + "_valid.npy"), valid)
-            sheets.append(
-                dict(
-                    id=seed["id"],
-                    owner=owner,
-                    rows=len(order),
-                    columns=len(base),
-                    valid_vertices=int(valid.sum()),
-                )
-            )
-            print(f"Grew {seed['id']}: {xyz.shape[:2]}", flush=True)
-    finally:
-        fit.close()
-        corridor.close()
-    atomic_json(
-        out / "02_report.json",
-        dict(
-            ct_only=True,
-            clearance_voxels=4.5,
-            sheets=sheets,
-            tangential_polish=True,
-            bidirectional=True,
-        ),
-    )
+    sheets = grow(reader, seeds, cfg, folder)
+    atomic_json(out / "02_report.json", dict(
+        ct_only=True, sheets=sheets, tensor_normals=True,
+        tangent_predictor=True, bidirectional=True,
+    ))
     if not sheets:
-        raise RuntimeError("No solid sheets survived vertical growth")
+        raise RuntimeError("No sheets survived tangent-plane vertical growth")
 
 
 if __name__ == "__main__":

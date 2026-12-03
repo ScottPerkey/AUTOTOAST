@@ -205,7 +205,7 @@ def certify_clearance(candidates, cfg):
         grid.close()
 
 
-def geometry_metrics(xyz, valid):
+def geometry_metrics(xyz, valid, *, mask_reference=False):
     du = np.diff(xyz, axis=1)
     dv = np.diff(xyz, axis=0)
     lu, lv = np.linalg.norm(du, axis=-1), np.linalg.norm(dv, axis=-1)
@@ -216,7 +216,8 @@ def geometry_metrics(xyz, valid):
     area = np.linalg.norm(cross, axis=-1)
     # Consistency with neighboring reference normals also catches local folds
     # without requiring the entire curved sheet to face one world direction.
-    local_reference = G.unit(ndi.gaussian_filter(cross, (2, 2, 0)))
+    reference = np.where(cells[..., None], cross, 0) if mask_reference else cross
+    local_reference = G.unit(ndi.gaussian_filter(reference, (2, 2, 0)))
     diagonal = xyz[1:, 1:] - xyz[:-1, :-1]
     first = np.cross(du[:-1], diagonal)
     second = np.cross(diagonal, dv[:, :-1])
@@ -285,6 +286,71 @@ def trim_boundary_shear(xyz, valid):
     return valid
 
 
+def fill_interior_holes(xyz, valid, field, cfg):
+    """Fit small missing interiors with fixed Dirichlet boundary conditions."""
+    labels, _ = ndi.label(~valid, structure=np.ones((3, 3), bool))
+    sizes = np.bincount(labels.ravel())
+    proposals = []
+    for label, bounds in enumerate(ndi.find_objects(labels), start=1):
+        if bounds is None or sizes[label] > 12:
+            continue
+        if any(s.start == 0 or s.stop == n for s, n in zip(bounds, valid.shape)):
+            continue
+        region = tuple(slice(s.start - 1, s.stop + 1) for s in bounds)
+        local_valid = valid[region]
+        hole = labels[region] == label
+        new_quads = hole[:-1, :-1] | hole[:-1, 1:] | hole[1:, :-1] | hole[1:, 1:]
+        if new_quads.sum() > 12 or not (local_valid | hole).all():
+            continue
+
+        chart = xyz[region]
+        boundary = ndi.binary_dilation(hole) & ~hole
+        points = chart[boundary].astype(np.float64)
+        origin = points.mean(axis=0)
+        _, _, frame = np.linalg.svd(points - origin, full_matrices=False)
+        normal = frame[2]
+        coordinates = np.argwhere(hole)
+        indices = {tuple(point): i for i, point in enumerate(coordinates)}
+        system = 4 * np.eye(len(coordinates))
+        values = np.zeros((len(coordinates), 3))
+        for i, (y, x) in enumerate(coordinates):
+            for neighbor in ((y-1, x), (y+1, x), (y, x-1), (y, x+1)):
+                if neighbor in indices:
+                    system[i, indices[neighbor]] -= 1
+                else:
+                    values[i] += (chart[neighbor] - origin) @ frame.T
+        # Solve in the local tangent frame, including a harmonic normal height.
+        solution = origin + np.linalg.solve(system, values) @ frame
+        proposals.append((region, hole, solution, normal, int(new_quads.sum())))
+
+    filled = dict(holes=0, quads=0)
+    if not proposals:
+        return filled
+    points = np.concatenate([p[2] for p in proposals])
+    normals = np.concatenate([np.broadcast_to(p[3], p[2].shape) for p in proposals])
+    snapped, measured, score = field.query(points, normals, 0.75)
+    start = 0
+    for region, hole, solution, normal, quads in proposals:
+        end = start + len(solution)
+        positions = snapped[start:end]
+        supported = (score[start:end] > 0).all() and (
+            np.abs(measured[start:end] @ normal) >= 0.9
+        ).all()
+        start = end
+        if not supported or not G.in_bounds(positions, cfg).all():
+            continue
+        local = xyz[region].copy()
+        local[hole] = positions
+        audit = geometry_metrics(local, valid[region] | hole)
+        if (audit["unit_spacing_pass"] and audit["positive_local_jacobian"]
+                and audit["maximum_abs_uv_cosine"] <= 0.34):
+            xyz[region][hole] = positions
+            valid[region][hole] = True
+            filled["holes"] += 1
+            filled["quads"] += quads
+    return filled
+
+
 def main():
     out = stage_output()
     cfg = configuration(out)
@@ -305,7 +371,9 @@ def main():
         xyz, valid = relaxer.relax(xyz, normals, valid, spacing)
         valid = trim_boundary_shear(xyz, valid)
         valid &= G.in_bounds(xyz, cfg)
+        filled = fill_interior_holes(xyz, valid, relaxer.field, cfg)
         metrics = geometry_metrics(xyz, valid)
+        metrics["interior_fill"] = filled
         metric_pass = (
             metrics["unit_spacing_pass"]
             and metrics["positive_local_jacobian"]

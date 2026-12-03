@@ -1,9 +1,5 @@
-"""GPU normal stacks, local 1667_iter5 inference, and unfiltered RAW panels.
+"""Recto-aligned GPU normal stacks and sliding local checkpoint inference."""
 
-The sampler worker loads custom HIP without Torch. The parent loads Torch only
-for tiled inference. A seven-layer [-3,+3] stack preserves near-surface texture;
-the checkpoint separately receives its original 62 native depths [-31,+30].
-"""
 
 import argparse
 import json
@@ -27,34 +23,59 @@ from run_pipeline import (
 )
 
 
-def sample_worker(out, name):
+SLIDES = tuple(range(-3, 4))
+MODEL_OFFSETS = np.arange(-31, 31)
+SLIDING_OFFSETS = np.arange(-34, 34)
+
+
+def sample_worker(out, folder, assembly):
     cfg = configuration(out)
-    folder = out / "surfaces" / name
-    certificate = json.loads((folder / "geometry_certificate.json").read_text())
-    if not certificate["certified"]:
-        raise RuntimeError(f"Refusing uncertified surface {name}")
+    if not assembly:
+        certificate = json.loads((folder / "geometry_certificate.json").read_text())
+        if not certificate["certified"]:
+            raise RuntimeError(f"Refusing uncertified surface {folder.name}")
     geometry = module("02_grow_vertical")
     reader = module("01_stream_and_seed").NativeCT(offline=cfg["offline"])
-    xyz = np.load(folder / "xyz.npy")
-    normal = np.load(folder / "normals.npy")
+    xyz = np.load(folder / "xyz.npy", mmap_mode="r")
+    normal = np.load(folder / "normals.npy", mmap_mode="r")
     valid = np.load(folder / "valid.npy")
-    # One GPU call family covers both stacks. No scipy CT interpolation exists.
-    offsets = np.arange(-31, 31, dtype=float)
+    offsets = np.arange(-32, 33) if assembly else MODEL_OFFSETS
     stack, coverage = geometry.sample_points(reader, xyz, normal, valid, offsets)
     valid &= coverage
-    if not valid.any():
-        raise RuntimeError(f"{name}: full 62-depth CT coverage is empty")
     stack[:, ~valid] = 0
-    tifffile.imwrite(folder / "depth62.tif", stack)
-    tifffile.imwrite(folder / "fibers7.tif", stack[28:35])  # offsets -3,-2,...,+3
+    if assembly:
+        volume = folder / "surface_volume"
+        volume.mkdir(exist_ok=True)
+        for i, layer in enumerate(stack):
+            tifffile.imwrite(volume / f"{i:02d}.tif", layer)
+    else:
+        tifffile.imwrite(folder / "depth62.tif", stack)
+    zero = abs(offsets[0])
+    tifffile.imwrite(folder / "fibers7.tif", stack[zero - 3:zero + 4])
+    del stack
+    for name, side in (("reverse", -1), ("forward", 1)):
+        stack = tifffile.memmap(
+            folder / f"{name}_recto_depth68.tif",
+            shape=(len(SLIDING_OFFSETS), *valid.shape), dtype=np.uint8,
+            bigtiff=True, photometric="minisblack",
+        )
+        _, coverage = geometry.sample_points(
+            reader, xyz, normal, valid, SLIDING_OFFSETS, side=side, stack=stack,
+        )
+        valid &= coverage
+        stack.flush()
+    if not valid.any():
+        raise RuntimeError(f"{folder.name}: full sliding-stack CT coverage is empty")
     np.save(folder / "inference_valid.npy", valid)
     atomic_json(
         folder / "sampling_report.json",
         dict(
             device="HIP GPU trilinear",
-            cpu_fallback=False,
-            texture_offsets=list(range(-3, 4)),
-            model_offsets=list(range(-31, 31)),
+            recto_faces={"reverse": -1, "forward": 1},
+            recto_search="outward CT density drop with quarter-voxel sampling and quadratic peak refinement",
+            texture_offsets=SLIDES,
+            model_offsets=MODEL_OFFSETS.tolist(),
+            sliding_offsets=SLIDES,
             valid_pixels=int(valid.sum()),
         ),
     )
@@ -74,95 +95,101 @@ def percentile_image(values, valid):
     return image, [float(low), float(high)]
 
 
-def infer_surface(folder, model, torch, functional):
-    stack = tifffile.imread(folder / "depth62.tif")
-    valid = np.load(folder / "inference_valid.npy")
-    if stack.shape != (62, *valid.shape) or not valid.any():
-        raise ValueError("Expected a nonempty 62-depth surface stack")
+def infer_slide(stack, valid, nearest, tiles, window, shift, reverse, model, torch, functional):
     h, w = valid.shape
-    ph, pw = max(256, h), max(256, w)
-    # Nearest texture extends model context only, never geometry or exported masks.
+    accumulated = np.zeros((max(256, h), max(256, w)), np.float32)
+    weights = np.zeros_like(accumulated)
+    depth = stack[shift + 3:shift + 65]
+    if reverse:
+        depth = depth[::-1]
+    for y, x in tiles:
+        # Repeat edge pixels when the original chart is smaller than a tile.
+        rows = np.minimum(np.arange(y, y + 256), h - 1)
+        cols = np.minimum(np.arange(x, x + 256), w - 1)
+        iy, ix = nearest[:, rows[:, None], cols[None, :]]
+        data = np.clip(depth[:, iy, ix].astype(np.float32), 0, 200) / 255.0
+        tensor = torch.from_numpy(np.ascontiguousarray(data))[None, None].to("cuda")
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            logits = model(tensor).logits.float()
+            if logits.ndim != 4 or logits.shape[:2] != (1, 1):
+                raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
+            probability = functional.interpolate(
+                logits, size=(256, 256), mode="bilinear", align_corners=False,
+            ).sigmoid()[0, 0].cpu().numpy()
+        accumulated[y:y + 256, x:x + 256] += probability * window
+        weights[y:y + 256, x:x + 256] += window
+    if (weights[:h, :w][valid] <= 0).any():
+        raise RuntimeError("Tiling left uncovered valid pixels")
+    probability = accumulated[:h, :w] / np.maximum(weights[:h, :w], 1e-8)
+    if not np.isfinite(probability[valid]).all():
+        raise RuntimeError("Model returned nonfinite probabilities")
+    probability[~valid] = 0
+    return probability
+
+
+def local_sharpness(probability, nearest, support):
+    context = probability[nearest[0], nearest[1]]
+    laplacian = np.abs(ndi.gaussian_laplace(context, 1.0))
+    return ndi.gaussian_filter(laplacian, 2.0) / support
+
+
+def infer_surface(folder, model, torch, functional):
+    valid = np.load(folder / "inference_valid.npy")
+    h, w = valid.shape
     nearest = ndi.distance_transform_edt(
-        ~valid, return_distances=False, return_indices=True
+        ~valid, return_distances=False, return_indices=True,
     )
-    context = stack[:, nearest[0], nearest[1]]
-    volume = np.pad(context, ((0, 0), (0, ph - h), (0, pw - w)), mode="edge")
-    window = np.maximum(np.outer(np.hanning(256), np.hanning(256)), 1e-4).astype(
-        np.float32
-    )
-    panels = []
-    ranges = []
-    counts = []
-    for reverse in (True, False):
-        accumulated = np.zeros((ph, pw), np.float32)
-        weights = np.zeros_like(accumulated)
-        count = 0
-        for y in tile_starts(ph):
-            for x in tile_starts(pw):
-                # Tiles without original valid pixels contribute no output.
-                if not valid[y : min(y + 256, h), x : min(x + 256, w)].any():
-                    continue
-                tile = volume[:, y : y + 256, x : x + 256]
-                if reverse:
-                    tile = tile[::-1]
-                data = np.ascontiguousarray(
-                    np.clip(tile.astype(np.float32), 0, 200) / 255.0
+    tiles = [
+        (y, x) for y in tile_starts(max(256, h)) for x in tile_starts(max(256, w))
+        if valid[y:y + 256, x:x + 256].any()
+    ]
+    window = np.maximum(np.outer(np.hanning(256), np.hanning(256)), 1e-4).astype(np.float32)
+    support = np.maximum(ndi.gaussian_filter(valid.astype(np.float32), 2.0), 0.25)
+    panels, ranges = [], []
+    for reverse, name in ((True, "reverse"), (False, "forward")):
+        stack = tifffile.memmap(folder / f"{name}_recto_depth68.tif", mode="r")
+        if stack.shape != (68, h, w) or not valid.any():
+            raise ValueError("Expected a nonempty 68-depth recto stack")
+        # Reuse scratch on disk so seven probability maps do not have to fit in RAM.
+        scratch = folder / ".sliding_probabilities.tif"
+        probability = tifffile.memmap(
+            scratch, shape=(len(SLIDES), h, w), dtype=np.float32, bigtiff=True,
+        )
+        sharpest = np.zeros(valid.shape, np.float32)
+        try:
+            for i, shift in enumerate(SLIDES):
+                print(f"{folder.name}: {name} offset {shift:+d}, {len(tiles)} tiles", flush=True)
+                probability[i] = infer_slide(
+                    stack, valid, nearest, tiles, window, shift, reverse, model, torch, functional,
                 )
-                tensor = torch.from_numpy(data)[None, None].to("cuda")
-                with torch.inference_mode(), torch.autocast(
-                    "cuda", dtype=torch.bfloat16
-                ):
-                    logits = model(tensor).logits.float()
-                    if logits.ndim != 4 or logits.shape[:2] != (1, 1):
-                        raise ValueError(
-                            f"Unexpected checkpoint output: {logits.shape}"
-                        )
-                    probability = (
-                        functional.interpolate(
-                            logits,
-                            size=(256, 256),
-                            mode="bilinear",
-                            align_corners=False,
-                        )
-                        .sigmoid()[0, 0]
-                        .cpu()
-                        .numpy()
-                    )
-                accumulated[y : y + 256, x : x + 256] += probability * window
-                weights[y : y + 256, x : x + 256] += window
-                count += 1
-        if (weights[:h, :w][valid] <= 0).any():
-            raise RuntimeError("Tiling left uncovered valid pixels")
-        probability = (accumulated / np.maximum(weights, 1e-8))[:h, :w]
-        probability[~valid] = 0
-        if not np.isfinite(probability).all():
-            raise RuntimeError("Model returned nonfinite probabilities")
-        label = "reverse" if reverse else "forward"
-        tifffile.imwrite(folder / (label + "_probability.tif"), probability)
-        display, limits = percentile_image(probability, valid)
+                np.maximum(sharpest, local_sharpness(probability[i], nearest, support), out=sharpest)
+            fused = np.zeros_like(sharpest)
+            for layer in probability:
+                sharpness = local_sharpness(layer, nearest, support)
+                # Keep a floor on the weight so faint smooth predictions survive.
+                weight = 0.75 + 0.25 * (sharpness + 1e-6) / (sharpest + 1e-6)
+                np.maximum(fused, layer * weight, out=fused)
+        finally:
+            del probability
+            scratch.unlink(missing_ok=True)
+        tifffile.imwrite(folder / f"{name}_probability.tif", fused)
+        display, limits = percentile_image(fused, valid)
         panels.append(display)
         ranges.append(limits)
-        counts.append(count)
+
     fibers = tifffile.imread(folder / "fibers7.tif")
-    # A single native depth keeps black air holes crisp; do not project/average.
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(
-        fibers.max(axis=0)
-    )  # -2 voxels
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(fibers.max(axis=0))
     clahe[~valid] = 0
-    canvas = np.concatenate([clahe, *panels], axis=1)
-    if not cv2.imwrite(str(folder / "three_panel.png"), canvas):
+    if not cv2.imwrite(str(folder / "three_panel.png"), np.concatenate([clahe, *panels], axis=1)):
         raise OSError("PNG export failed")
     return dict(
         id=folder.name,
-        tiles_reverse_forward=counts,
+        tiles_reverse_forward=[len(tiles) * len(SLIDES)] * 2,
         valid_pixels=int(valid.sum()),
-        panel_order=[
-            "1:1 CLAHE (offset -2)",
-            "RAW Reverse [p2..p98]",
-            "RAW Forward [p2..p98]",
-        ],
-        raw_percentile_ranges_reverse_forward=ranges,
-        probability_filtering="none",
+        panel_order=["1:1 CLAHE MIP[-3..+3]", "Fused Reverse [p2..p98]", "Fused Forward [p2..p98]"],
+        percentile_ranges_reverse_forward=ranges,
+        probability_fusion="local Gaussian-Laplacian sharpness-weighted maximum",
+        sliding_offsets=SLIDES,
         pixels_per_native_voxel=1,
         invalid_probability_zero=True,
         image=str((folder / "three_panel.png").resolve()),
@@ -173,30 +200,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--sample-only", metavar="SHEET_ID", help=argparse.SUPPRESS)
+    parser.add_argument("--assembly", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     ensure_environment()
     out = args.output_dir.resolve()
     if args.sample_only:
-        sample_worker(out, args.sample_only)
+        folder = args.assembly or out / "surfaces" / args.sample_only
+        sample_worker(out, folder, args.assembly is not None)
         return
-    report = json.loads((out / "03_report.json").read_text())
-    names = [s["id"] for s in report["sheets"] if s["certified"]]
-    if not names:
+    if args.assembly:
+        folders = [args.assembly]
+    else:
+        report = json.loads((out / "03_report.json").read_text())
+        folders = [out / "surfaces" / s["id"] for s in report["sheets"] if s["certified"]]
+    if not folders:
         raise RuntimeError("No certified surfaces available")
-    # Sampling subprocesses exit before any model load, avoiding runtime overlap.
-    for name in names:
-        subprocess.run(
-            [
-                PYTHON,
-                str(Path(__file__).resolve()),
-                "--output-dir",
-                str(out),
-                "--sample-only",
-                name,
-            ],
-            env=environment(),
-            check=True,
-        )
+    # Sampler subprocesses exit before the model loads.
+    for folder in folders:
+        argv = [PYTHON, str(Path(__file__).resolve()), "--output-dir", str(out),
+                "--sample-only", folder.name]
+        if args.assembly:
+            argv.extend(["--assembly", str(folder)])
+        subprocess.run(argv, env=environment(), check=True)
     import torch
     import torch.nn.functional as functional
     from transformers import AutoModel
@@ -213,11 +238,11 @@ def main():
         .to("cuda")
     )
     results = [
-        infer_surface(out / "surfaces" / name, model, torch, functional)
-        for name in names
+        infer_surface(folder, model, torch, functional)
+        for folder in folders
     ]
     atomic_json(
-        out / "04_report.json",
+        (args.assembly or out) / "04_report.json",
         dict(
             ct_only=True,
             checkpoint="checkpoints/1667_iter5",

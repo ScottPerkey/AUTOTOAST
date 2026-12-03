@@ -1,4 +1,4 @@
-"""Master CLI and shared contracts for the four CT-only pipeline stages.
+"""Master CLI and shared contracts for the CT-only pipeline stages.
 
 Public coordinates are native level-0 XYZ voxels; NumPy volumes are ZYX.
 Each stage runs in a fresh process so custom HIP and Torch never share a runtime.
@@ -23,6 +23,7 @@ STAGES = (
     "02_grow_vertical",
     "03_expand_and_certify",
     "04_infer_and_render",
+    "05_stitch_and_export",
 )
 
 
@@ -104,6 +105,8 @@ def main():
     parser.add_argument("--z-bounds", nargs=2, type=int, metavar=("Z0", "Z1"))
     parser.add_argument("--seed-z", type=int)
     parser.add_argument("--stages", default="1,2,3,4")
+    parser.add_argument("--patch-dir", action="append", type=Path, default=[],
+                        help="Additional certified sheet or run directory for stage 5 (repeatable)")
     parser.add_argument(
         "--offline",
         action=argparse.BooleanOptionalAction,
@@ -122,9 +125,9 @@ def main():
     try:
         stages = [int(s) for s in args.stages.split(",")]
     except ValueError:
-        parser.error("--stages must be a comma-separated list from 1,2,3,4")
-    if not stages or stages != sorted(set(stages)) or not set(stages) <= {1, 2, 3, 4}:
-        parser.error("--stages must be unique and increasing, using 1..4")
+        parser.error("--stages must be a comma-separated list from 1,2,3,4,5")
+    if not stages or stages != sorted(set(stages)) or not set(stages) <= set(range(1, len(STAGES) + 1)):
+        parser.error("--stages must be unique and increasing, using 1..5")
     out = args.output_dir.resolve()
     # Output cleanup must never be able to overwrite the retained inputs.
     protected = [
@@ -179,6 +182,7 @@ def main():
             if not flags.intersection(explicit):
                 config[key] = prior[key]
     atomic_json(config_path, config)
+    patch_args = [part for path in args.patch_dir for part in ("--patch-dir", str(path))]
     for stage in stages:
         print(f"Stage {stage}: {STAGES[stage-1]}", flush=True)
         subprocess.run(
@@ -187,7 +191,7 @@ def main():
                 str(ROOT / "pipeline" / (STAGES[stage - 1] + ".py")),
                 "--output-dir",
                 str(out),
-            ],
+            ] + (patch_args if stage == 5 else []),
             env=environment(),
             check=True,
         )

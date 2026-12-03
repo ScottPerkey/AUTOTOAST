@@ -3,36 +3,12 @@
 #include <limits.h>
 #include <math.h>
 
-__global__ void trilinear_depth_stack_kernel(
-    const uint8_t *__restrict__ vol, int vz, int vy, int vx,
-    const double *__restrict__ pts, const double *__restrict__ norms,
-    const uint8_t *__restrict__ valid, int th, int tw,
-    const double *__restrict__ offsets, int n_off,
-    uint8_t *__restrict__ out_img, uint8_t *__restrict__ out_msk) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int y = blockIdx.y * blockDim.y + threadIdx.y;
-  int k = blockIdx.z;
-  if (x >= tw || y >= th || k >= n_off)
-    return;
-  size_t pix = (size_t)y * tw + x;
-  size_t out_idx = (size_t)k * th * tw + pix;
-  if (!valid[pix]) {
-    out_img[out_idx] = 0;
-    out_msk[out_idx] = 0;
-    return;
-  }
-
-  double off = offsets[k];
-  double wx = pts[3 * pix + 0] + off * norms[3 * pix + 0];
-  double wy = pts[3 * pix + 1] + off * norms[3 * pix + 1];
-  double wz = pts[3 * pix + 2] + off * norms[3 * pix + 2];
-
+static __device__ double trilinear(const uint8_t *vol, int vz, int vy, int vx,
+                                   double wx, double wy, double wz) {
   if (!isfinite(wx) || !isfinite(wy) || !isfinite(wz) || wx < 0.0 ||
       wx > (double)(vx - 1) || wy < 0.0 || wy > (double)(vy - 1) || wz < 0.0 ||
       wz > (double)(vz - 1)) {
-    out_img[out_idx] = 0;
-    out_msk[out_idx] = 0;
-    return;
+    return NAN;
   }
   int x0 = (int)floor(wx), y0 = (int)floor(wy), z0 = (int)floor(wz);
   int x1 = x0 + 1 < vx ? x0 + 1 : vx - 1;
@@ -47,16 +23,85 @@ __global__ void trilinear_depth_stack_kernel(
   double c11 = VOL_AT(z1, y1, x0) * (1 - fx) + VOL_AT(z1, y1, x1) * fx;
   double c0 = c00 * (1 - fy) + c10 * fy;
   double c1 = c01 * (1 - fy) + c11 * fy;
-  double val = c0 * (1 - fz) + c1 * fz + 0.5;
-  out_img[out_idx] = (uint8_t)(val < 0.0 ? 0.0 : (val > 255.0 ? 255.0 : val));
-  out_msk[out_idx] = 255;
+  return c0 * (1 - fz) + c1 * fz;
 }
 
-extern "C" int sample_surface_depth_stack_hip(
+static __device__ double at_offset(const uint8_t *vol, int vz, int vy, int vx,
+                                   const double *point, const double *normal,
+                                   double offset) {
+  return trilinear(vol, vz, vy, vx, point[0] + offset * normal[0],
+                   point[1] + offset * normal[1], point[2] + offset * normal[2]);
+}
+
+__global__ void recto_offsets_kernel(
+    const uint8_t *vol, int vz, int vy, int vx, const double *pts,
+    const double *norms, const uint8_t *valid, size_t count, int side,
+    double *center) {
+  size_t pix = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (pix >= count)
+    return;
+  center[pix] = 0.0;
+  if (!valid[pix])
+    return;
+
+  // Compare half-voxel shoulders around each candidate. Search the outward
+  // density drop on this face only. Keep the ridge as fallback for flat CT.
+  double profile[22];
+  for (int i = 0; i < 22; ++i)
+    profile[i] = at_offset(vol, vz, vy, vx, pts + 3 * pix, norms + 3 * pix,
+                           side * (i - 2) * 0.25);
+  double drop[18];
+  for (int i = 0; i < 18; ++i)
+    drop[i] = profile[i] - profile[i + 4];
+  int best = 0;
+  double strength = 0.0;
+  for (int i = 1; i < 17; ++i) {
+    if (drop[i] > strength) {
+      strength = drop[i];
+      best = i;
+    }
+  }
+  if (best != 0) {
+    double curvature = drop[best - 1] - 2.0 * strength + drop[best + 1];
+    double refinement = curvature < -1e-6
+        ? 0.5 * (drop[best - 1] - drop[best + 1]) / curvature : 0.0;
+    center[pix] = side * 0.25 * (best + fmin(0.5, fmax(-0.5, refinement)));
+  }
+}
+
+__global__ void trilinear_depth_stack_kernel(
+    const uint8_t *__restrict__ vol, int vz, int vy, int vx,
+    const double *__restrict__ pts, const double *__restrict__ norms,
+    const uint8_t *__restrict__ valid, int th, int tw,
+    const double *__restrict__ offsets, int n_off,
+    uint8_t *__restrict__ out_img, uint8_t *__restrict__ out_msk,
+    const double *center) {
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  int k = blockIdx.z;
+  if (x >= tw || y >= th || k >= n_off)
+    return;
+  size_t pix = (size_t)y * tw + x;
+  size_t out_idx = (size_t)k * th * tw + pix;
+  if (!valid[pix]) {
+    out_img[out_idx] = 0;
+    out_msk[out_idx] = 0;
+    return;
+  }
+
+  double off = offsets[k];
+  if (center)
+    off += center[pix];
+  double val = at_offset(vol, vz, vy, vx, pts + 3 * pix, norms + 3 * pix, off);
+  out_img[out_idx] = isfinite(val) ? (uint8_t)(val + 0.5) : 0;
+  out_msk[out_idx] = isfinite(val) ? 255 : 0;
+}
+
+static int sample_stack(
     const uint8_t *h_vol, int32_t vz, int32_t vy, int32_t vx,
     const double *h_pts_xyz, const double *h_norms_xyz, const uint8_t *h_valid,
     int32_t th, int32_t tw, const double *h_offsets, int32_t n_offsets,
-    uint8_t *h_out_stack, uint8_t *h_out_valid) {
+    uint8_t *h_out_stack, uint8_t *h_out_valid, int side) {
   if (!h_vol || !h_pts_xyz || !h_norms_xyz || !h_valid || !h_offsets ||
       !h_out_stack || !h_out_valid || vz <= 0 || vy <= 0 || vx <= 0 ||
       th <= 0 || tw <= 0 || n_offsets <= 0) {
@@ -79,7 +124,7 @@ extern "C" int sample_surface_depth_stack_hip(
   const size_t sxyz = sp * 3 * sizeof(double);
   const size_t soff = (size_t)n_offsets * sizeof(double);
   uint8_t *d_vol = NULL, *d_val = NULL, *d_oimg = NULL, *d_omsk = NULL;
-  double *d_pts = NULL, *d_nrm = NULL, *d_off = NULL;
+  double *d_pts = NULL, *d_nrm = NULL, *d_off = NULL, *d_center = NULL;
   dim3 blk = {16, 16, 1};
   dim3 grd = {(unsigned int)(tw + 15) / 16, (unsigned int)(th + 15) / 16,
               (unsigned int)n_offsets};
@@ -102,9 +147,16 @@ extern "C" int sample_surface_depth_stack_hip(
   HIP_TRY(hipMemcpy(d_nrm, h_norms_xyz, sxyz, hipMemcpyHostToDevice));
   HIP_TRY(hipMemcpy(d_val, h_valid, sp, hipMemcpyHostToDevice));
   HIP_TRY(hipMemcpy(d_off, h_offsets, soff, hipMemcpyHostToDevice));
+  if (side) {
+    HIP_TRY(hipMalloc((void **)&d_center, sp * sizeof(double)));
+    hipLaunchKernelGGL(recto_offsets_kernel, dim3((sp + 255) / 256), dim3(256),
+                       0, 0, d_vol, vz, vy, vx, d_pts, d_nrm, d_val, sp,
+                       side, d_center);
+    HIP_TRY(hipGetLastError());
+  }
   hipLaunchKernelGGL(trilinear_depth_stack_kernel, grd, blk, 0, 0, d_vol, vz,
                      vy, vx, d_pts, d_nrm, d_val, th, tw, d_off, n_offsets,
-                     d_oimg, d_omsk);
+                     d_oimg, d_omsk, d_center);
 #undef HIP_TRY
   err = hipGetLastError();
   if (err != hipSuccess)
@@ -117,6 +169,11 @@ extern "C" int sample_surface_depth_stack_hip(
     goto cleanup;
   err = hipMemcpy(h_out_valid, d_omsk, so, hipMemcpyDeviceToHost);
 cleanup:
+  if (d_center) {
+    hipError_t e = hipFree(d_center);
+    if (err == hipSuccess)
+      err = e;
+  }
   if (d_vol) {
     hipError_t e = hipFree(d_vol);
     if (err == hipSuccess)
@@ -153,4 +210,24 @@ cleanup:
       err = e;
   }
   return (int)err;
+}
+
+extern "C" int sample_surface_depth_stack_hip(
+    const uint8_t *vol, int32_t vz, int32_t vy, int32_t vx,
+    const double *pts, const double *norms, const uint8_t *valid,
+    int32_t th, int32_t tw, const double *offsets, int32_t n_offsets,
+    uint8_t *stack, uint8_t *coverage) {
+  return sample_stack(vol, vz, vy, vx, pts, norms, valid, th, tw, offsets,
+                      n_offsets, stack, coverage, 0);
+}
+
+extern "C" int sample_recto_depth_stack_hip(
+    const uint8_t *vol, int32_t vz, int32_t vy, int32_t vx,
+    const double *pts, const double *norms, const uint8_t *valid,
+    int32_t th, int32_t tw, const double *offsets, int32_t n_offsets,
+    uint8_t *stack, uint8_t *coverage, int32_t side) {
+  if (side != -1 && side != 1)
+    return (int)hipErrorInvalidValue;
+  return sample_stack(vol, vz, vy, vx, pts, norms, valid, th, tw, offsets,
+                      n_offsets, stack, coverage, side);
 }

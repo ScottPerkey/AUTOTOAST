@@ -73,10 +73,10 @@ def triangles(xyz, valid):
     )
 
 
-def sample_points(reader, xyz, normal, valid, offsets):
+def sample_points(reader, xyz, normal, valid, offsets, *, side=0, stack=None):
     """GPU trilinear normal stacks in small chart tiles; there is no CPU fallback."""
     lib = library("libhip_surface_sampler.so")
-    function = lib.sample_surface_depth_stack_hip
+    function = lib.sample_recto_depth_stack_hip if side else lib.sample_surface_depth_stack_hip
     function.argtypes = [
         C.c_void_p,
         C.c_int32,
@@ -92,9 +92,14 @@ def sample_points(reader, xyz, normal, valid, offsets):
         C.c_void_p,
         C.c_void_p,
     ]
+    if side:
+        function.argtypes += [C.c_int32]
     offsets = np.ascontiguousarray(offsets, np.float64)
+    lower = min(-5, offsets.min() - 5) if side else offsets.min()
+    upper = max(5, offsets.max() + 5) if side else offsets.max()
     h, w = valid.shape
-    stack = np.zeros((len(offsets), h, w), np.uint8)
+    if stack is None:
+        stack = np.zeros((len(offsets), h, w), np.uint8)
     coverage = np.zeros((h, w), bool)
     for y in range(0, h, 32):
         for x in range(0, w, 32):
@@ -107,7 +112,7 @@ def sample_points(reader, xyz, normal, valid, offsets):
             lo = (
                 np.floor(
                     np.minimum(
-                        points + offsets.min() * norms, points + offsets.max() * norms
+                        points + lower * norms, points + upper * norms
                     )[mask > 0].min(axis=0)
                 ).astype(int)
                 - 1
@@ -115,7 +120,7 @@ def sample_points(reader, xyz, normal, valid, offsets):
             hi = (
                 np.ceil(
                     np.maximum(
-                        points + offsets.min() * norms, points + offsets.max() * norms
+                        points + lower * norms, points + upper * norms
                     )[mask > 0].max(axis=0)
                 ).astype(int)
                 + 2
@@ -140,6 +145,7 @@ def sample_points(reader, xyz, normal, valid, offsets):
                     len(offsets),
                     ptr(result),
                     ptr(good),
+                    *([side] if side else []),
                 )
             )
             stack[:, sl[0], sl[1]] = result

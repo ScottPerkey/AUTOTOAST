@@ -596,3 +596,16 @@ Its grid was 1765 x 1639 UV pixels, with pre-relaxation extents of
 2.696 x 1.909 mm. The 15 mm gate rejected it. The rerun measured nearest
 correspondence at 3.12x on the large case and 0.72x on the small case,
 overlap RMS and outlier pruning at 5.55x, and fused CT sampling at 8.55x.
+
+The complete saved ROI yielded 20 Stage 3 reports and 93 certified charts.
+The final strict Stage 5 run rejected 19 of 20 weld attempts on geometry.
+The only weld that passed the initial geometry checks was the same
+1765 x 1639 candidate, with a 7.270 mm upper bound on its shorter axis under
+the certified spacing limit. The size gate produced zero assemblies.
+A separate diagnostic run also rejected this candidate during whole-chart
+relaxation when the size gate was disabled.
+
+The final 05_report.json measured 2.62x for large nearest correspondence,
+0.65x for the small correspondence case, 2.85x for overlap RMS and outlier
+pruning, and 6.71x for fused CT sampling on eight tiles and 6,151 valid UV
+pixels. These are sampled operation timings on gfx1201.

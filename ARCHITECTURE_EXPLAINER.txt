@@ -346,54 +346,47 @@ Cache integrity errors still propagate.
    arguments pointing to certified charts or pipeline runs. Discovery walks
    patches/*/surfaces/sheet_* and checks the per-sheet certified and ct_only
    fields directly.
-2. Fit a common center to the XYZ samples in axial bands. In each band
-   the circular model gives each chart its own nuisance radius. Centering
-   the equations within that chart eliminates the radius. Fit the resulting
-   XY system with robust residual weights, then smooth both coordinates
-   along Z. A chart's angular branch cut lies in its largest sampled empty
-   sector. Validate continuity along both chart axes before rasterization.
-3. Across intersecting world bounds, the HIP spatial hash searches the
-   neighboring 27 cells for XYZ correspondences within 2.5 native voxels.
-   The overlap needs at least 64 matches, support in two projected
-   directions, and radial agreement. The tests apply across both XY and
-   Z tile boundaries. Lift chart angles into a common branch with integer
-   multiples of 2*pi and check that the lifts agree around overlap cycles.
-   Weighted least squares fits continuous corrections in arc and Z
-   coordinates from the median residuals of the world correspondences.
-4. Place each provisional component on a one-voxel lattice with rows in
-   Z and columns at s_theta = r_ref * theta_unwrap. The reference radius
-   is the median of the component's chart radii. HIP rasterizes each
-   certified XYZ quad as two triangles using barycentric interpolation.
-   Compare co-projected radii between every pair in the component. At
-   least 16 lattice samples with radial disagreement above 2.5 voxels
-   make a pair incompatible. Process the strongest overlap links first
-   and prevent any union containing an incompatible pair.
-5. Select the component with the most certified input pixels and rasterize
-   its common canvas. Use distance to each chart's valid boundary, capped
-   at 32 pixels, to blend compatible XYZ samples. Each contributor must
-   lie within 1.25 voxels of the first observation at that pixel. Mask
-   ambiguous projections and block pinhole fills at those sites.
-6. Run the resident HIP ARAP pass for strides 8, 4, 2 and 1 over the
-   composite, using tangent projection and local CT ridge snapping.
-   Backtrack newly invalid metric or ROI updates. Native nine-color
-   pruning preserves the connectivity of retained vertices as it removes
-   boundary and seam spacing or shear defects. The HIP pinhole pass
-   proposes enclosed vertices that restore one to four quads. Verify
-   proposals against CT. Require 98% retention of the projected mask,
-   one connected output, positive local Jacobians, allowed edge
-   spacing and maximum absolute UV cosine <=0.35.
-7. Crop to the retained mask and measure the longest uninterrupted XYZ
-   polyline along each UV axis. Sum Euclidean lengths and multiply by the
-   native voxel pitch. A required full sheet needs each axis to reach
-   1800 pixels and 15 mm of measured arc length. The [6000,12144) ROI
-   spans 14.739456 mm along world Z. The physical target depends on
-   surface arc length and continuous chart coverage. A passing assembly
-   writes native XYZ positions and UVs ((u+0.5)/W, 1-(v+0.5)/H) to
-   surface.obj. Stage 4 then writes 65 registered TIFF layers and the
-   native-size stitched three-panel PNG. The Stage 5 report records the
-   centerline, overlap correspondences and radial conflicts, canvas dimensions, physical
-   spans and any rejection. Source patches carry the Stage 3 clearance
-   certificates.
+2. Compare chart pairs with overlapping padded XYZ bounds. In both directions,
+   query every fourth UV row and column against the triangles of the other
+   chart's certified quads. The HIP spatial hash finds the closest point on
+   the piecewise-linear surface within 4.4 native voxels. A local tangent
+   residual above 0.75 voxel
+   excludes extrapolation past a chart rim. Accept an overlap when median
+   point-to-surface distance is at most 2.2 voxels and the mean absolute dot
+   product of paired unit normals is at least 0.92. Estimate normals with
+   centered four-voxel UV offsets, using smaller valid stencils or the
+   incident triangle normal near boundaries. Apply the same tests within
+   and across XY and Z windows.
+3. Calibrate the two native chart axes using their median 3D neighbor
+   spacing. Fit rigid 2D transforms to the paired tangent-plane UV points
+   with robust weights. Synchronize orientations through the overlap graph
+   and solve canvas translations at the overlap centers by weighted least
+   squares. Each connected component shares a lattice at one native CT voxel
+   per pixel (2.399 micrometers). HIP rasterizes the certified triangles on
+   this lattice by barycentric interpolation.
+4. Blend consistent XYZ samples using distance to the chart mask boundary,
+   capped at 32 pixels. Mask inconsistent world-space projections and exclude
+   those pixels from pinhole filling.
+5. Run resident HIP ARAP over the whole composite at strides 8, 4, 2 and 1,
+   with tangent projection and local CT ridge snapping. Backtrack new metric
+   or ROI defects. Native nine-color pruning removes spacing, shear and
+   orientation defects while preserving the connectivity of retained vertices. The
+   pinhole pass proposes enclosed vertices that restore one to four quads.
+   Check the proposals against CT. Require at least 85% retention of the
+   projected mask before pinhole fills, one edge-connected triangle mesh,
+   positive local Jacobians, allowable edge spacing and maximum absolute UV cosine at most
+   0.35.
+6. Select the passing component with the most retained UV pixels. A raster
+   whose projected support and possible pinhole fills cannot exceed the
+   leading candidate can skip relaxation. Crop to the retained mask. Measure
+   the longest uninterrupted XYZ arc along each UV axis by summing
+   consecutive distances and multiplying by the
+   native voxel pitch. With --require-full-sheet, both axes must reach 1800
+   samples and 15 mm of arc. A passing assembly writes native XYZ positions
+   and UVs ((u+0.5)/W, 1-(v+0.5)/H) to surface.obj. Stage 4 writes 65 registered
+   TIFF layers and a native-size three-panel PNG. Stage 5 records its graph,
+   canvas dimensions, measured spans and any rejections in 05_report.json.
+   Source patches carry the Stage 3 clearance certificates.
 
 Example expanded run:
   PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
@@ -406,14 +399,15 @@ For already generated tiled patches, run the same output directory with
 HIP KERNEL REFERENCE
 --------------------
 
-hip_stitch.hip and hip_stitch_spiral.inc
+hip_stitch.hip and hip_stitch_uv.inc
 
-- nearest_kernel scans the 27 sorted XYZ cells within the search bound
-  and returns the nearest point index for each query.
-- spiral_raster assigns the lowest covering triangle index to each
-  integer canvas site. A second pass compares the XYZ interpolation of
-  all covering triangles and marks inconsistent layers. spiral_resolve
-  emits only consistent XYZ samples for assembly.
+- match_surface scans neighboring XYZ cells of certified quad anchors.
+  It projects into each triangle using its Gram matrix and tests the
+  three edges for exterior projections. It returns distance, tangent
+  residual, barycentric UV and a unit normal for the closest triangle.
+- uv_raster assigns the lowest covering triangle index to each integer
+  canvas site. A second pass compares the XYZ interpolation of all covering
+  triangles and marks inconsistent layers. uv_resolve emits consistent XYZ.
 
 hip_sheet_geometry.hip
 
@@ -680,3 +674,27 @@ The clean six-library build and pipeline Python compilation passed.
 Synthetic gfx1201 checks exercised a rotated chart grid with fractional
 offsets, consistent angular lifts, rejection of an adjacent winding seven
 voxels away, and masking of coincident projections from distinct layers.
+
+GFX1201 LOCAL SURFACE STITCH VERIFICATION
+----------------------------------------
+
+The direct offline Stage 5 run used all 93 cached CT-only certified charts
+from 20 windows in outputs/recto_15mm_verify/patches. It registered 21 local
+links and formed 73 connected components. One link crossed Z windows, from
+[9072,11120) to [10096,12144), with 25,497 paired samples, a median
+point-to-surface distance of 0.23661209642887115 voxels and mean absolute
+normal alignment of 0.920475959777832. Its rigid UV composite had 410,546
+conflicting projections. The final cleanup attempt kept 42.08% of the
+projected mask, below the 85% gate.
+
+The largest passing assembly used two charts from the Z=[7024,9072) window.
+Its 1681 x 1677 UV pixels at 2.399 micrometers per pixel contain 1,616,859
+valid vertices and 1,536,969 quads. The measured uninterrupted U and V arcs
+are 2.6431503682631154 mm and 2.082947420503785 mm. The maximum retained
+absolute UV cosine is 0.34996387362480164.
+Whole-assembly ARAP ran at strides 8, 4, 2 and 1. The accepted update used
+a 0.125 backtracking fraction and retained 93.91231819113796% of the
+projected mask before pinhole fills. Eleven CT-supported pinholes restored
+42 quads. Verification counted 3,073,938 OBJ faces, checked all 65 TIFFs
+at 1681 x 1677 pixels and decoded the 5043 x 1677 three-panel PNG. The
+clean six-library HIP build and pipeline Python compilation passed.

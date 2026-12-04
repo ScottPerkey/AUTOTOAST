@@ -22,50 +22,6 @@ static __device__ int64_t cell_key(int x, int y, int z) {
   return ((x + bias) << 42) | ((y + bias) << 21) | (z + bias);
 }
 
-__global__ void nearest_kernel(const float *points, const int64_t *keys, int n,
-                               const float *query, int nq, float radius, int32_t *matches) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= nq) return;
-  double x = query[3*i], y = query[3*i+1], z = query[3*i+2];
-  int cx = (int)floor(x/radius), cy = (int)floor(y/radius), cz = (int)floor(z/radius);
-  double best = (double)radius * radius;
-  int match = -1;
-  for (int dx = -1; dx <= 1; ++dx)
-    for (int dy = -1; dy <= 1; ++dy)
-      for (int dz = -1; dz <= 1; ++dz) {
-        int64_t key = cell_key(cx + dx, cy + dy, cz + dz);
-        int lo = 0, hi = n;
-        while (lo < hi) {
-          int mid = lo + (hi - lo) / 2;
-          if (keys[mid] < key) lo = mid + 1;
-          else hi = mid;
-        }
-        for (int j = lo; j < n && keys[j] == key; ++j) {
-          double a = points[3*j] - x, b = points[3*j+1] - y, c = points[3*j+2] - z;
-          double distance = a*a + b*b + c*c;
-          if (distance <= best) { best = distance; match = j; }
-        }
-      }
-  matches[i] = match;
-}
-
-extern "C" int stitch_nearest(const float *points, const int64_t *keys, int n,
-                              const float *queries, int nq, float radius, int32_t *matches) {
-  if (n <= 0 || nq <= 0 || radius <= 0) return hipErrorInvalidValue;
-  Buffer<float> p, q;
-  Buffer<int64_t> k;
-  Buffer<int32_t> m;
-  HIP_CHECK(p.upload(points, 3ull*n));
-  HIP_CHECK(k.upload(keys, n));
-  HIP_CHECK(q.upload(queries, 3ull*nq));
-  HIP_CHECK(m.allocate(nq));
-  hipLaunchKernelGGL(nearest_kernel, dim3((nq+255)/256), dim3(256), 0, 0,
-                     p.ptr, k.ptr, n, q.ptr, nq, radius, m.ptr);
-  HIP_CHECK(hipGetLastError());
-  HIP_CHECK(hipDeviceSynchronize());
-  return m.download(matches, nq);
-}
-
 static __device__ float3 difference(float3 a, float3 b) {
   return make_float3(a.x-b.x, a.y-b.y, a.z-b.z);
 }
@@ -76,6 +32,106 @@ static __device__ float inner(float3 a, float3 b) {
 
 static __device__ float3 area_vector(float3 a, float3 b) {
   return make_float3(a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x);
+}
+
+// Inputs are relative to the first corner, preserving sub-voxel precision.
+static __device__ float3 closest_barycentric(float3 p, float3 u, float3 v) {
+  float uu = inner(u,u), uv = inner(u,v), vv = inner(v,v);
+  float pu = inner(p,u), pv = inner(p,v), det = uu*vv-uv*uv;
+  if (det > 1e-10f) {
+    float b = (pu*vv-pv*uv)/det, c = (pv*uu-pu*uv)/det;
+    if (b >= 0 && c >= 0 && b+c <= 1) return make_float3(b,c,0);
+  }
+  float3 edge[] = {u, v, difference(v,u)};
+  float3 offset[] = {p, p, difference(p,u)};
+  float best = INFINITY;
+  float3 result = {};
+  for (int k = 0; k < 3; ++k) {
+    float t = fminf(1.f, fmaxf(0.f, inner(edge[k],offset[k]) /
+                            fmaxf(1e-10f,inner(edge[k],edge[k]))));
+    float3 e = edge[k];
+    float3 d = difference(offset[k], make_float3(t*e.x,t*e.y,t*e.z));
+    float squared = inner(d,d);
+    if (squared < best) {
+      best = squared;
+      result = k == 0 ? make_float3(t,0,0) :
+               k == 1 ? make_float3(0,t,0) : make_float3(1-t,t,0);
+    }
+  }
+  return result;
+}
+
+static __global__ void match_surface(const float3 *xyz, const int64_t *keys,
+                                    const int32_t *anchors, int n, int w,
+                                    const float3 *query, int nq, float radius,
+                                    float cell, float *result) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= nq) return;
+  float3 q = query[i];
+  int cx = (int)floorf(q.x/cell), cy = (int)floorf(q.y/cell), cz = (int)floorf(q.z/cell);
+  float best = radius*radius;
+  float *out = result+7*i;
+  out[0] = INFINITY;
+  for (int dx = -1; dx <= 1; ++dx)
+    for (int dy = -1; dy <= 1; ++dy)
+      for (int dz = -1; dz <= 1; ++dz) {
+        int64_t key = cell_key(cx+dx,cy+dy,cz+dz);
+        int lo = 0, hi = n;
+        while (lo < hi) {
+          int mid = lo+(hi-lo)/2;
+          if (keys[mid] < key) lo = mid+1;
+          else hi = mid;
+        }
+        for (int j = lo; j < n && keys[j] == key; ++j) {
+          int a = anchors[j];
+          float3 p = difference(q,xyz[a]);
+          if (inner(p,p) > cell*cell) continue;
+          float3 diagonal = difference(xyz[a+w+1],xyz[a]);
+          for (int t = 0; t < 2; ++t) {
+            float3 u = t ? diagonal : difference(xyz[a+1],xyz[a]);
+            float3 v = t ? difference(xyz[a+w],xyz[a]) : diagonal;
+            float3 normal = area_vector(u,v);
+            float area2 = inner(normal,normal);
+            if (area2 <= 1e-10f) continue;
+            float3 bc = closest_barycentric(p,u,v);
+            float3 d = difference(p,make_float3(bc.x*u.x+bc.y*v.x,
+                                                  bc.x*u.y+bc.y*v.y,
+                                                  bc.x*u.z+bc.y*v.z));
+            float squared = inner(d,d);
+            if (squared >= best) continue;
+            best = squared;
+            float inv = rsqrtf(area2);
+            float height = inner(d,normal)*inv;
+            out[0] = sqrtf(squared);
+            out[1] = sqrtf(fmaxf(0.f,squared-height*height));
+            out[2] = a%w + bc.x + (t ? 0 : bc.y);
+            out[3] = a/w + bc.y + (t ? bc.x : 0);
+            out[4] = normal.x*inv;
+            out[5] = normal.y*inv;
+            out[6] = normal.z*inv;
+          }
+        }
+      }
+}
+
+extern "C" int stitch_match_surface(const float *xyz, int count, int width,
+                                    const int64_t *keys, const int32_t *anchors, int n,
+                                    const float *query, int nq, float radius, float cell,
+                                    float *result) {
+  if (count <= 0 || width < 2 || n <= 0 || nq <= 0 || radius <= 0 || cell < radius)
+    return hipErrorInvalidValue;
+  Buffer<float3> p, q;
+  Buffer<float> out;
+  Buffer<int64_t> k;
+  Buffer<int32_t> a;
+  HIP_CHECK(p.upload((const float3 *)xyz,count));
+  HIP_CHECK(q.upload((const float3 *)query,nq));
+  HIP_CHECK(k.upload(keys,n));
+  HIP_CHECK(a.upload(anchors,n));
+  HIP_CHECK(out.allocate(7ull*nq));
+  match_surface<<<(nq-1)/256+1,256>>>(p.ptr,k.ptr,a.ptr,n,width,q.ptr,nq,radius,cell,out.ptr);
+  HIP_CHECK(hipGetLastError());
+  return out.download(result,7ull*nq);
 }
 
 static __device__ bool spacing_ok(float3 a, float3 b) {
@@ -95,6 +151,7 @@ static __device__ bool present(const uint8_t *mask, int h, int w, int y, int x) 
 }
 
 static __device__ bool bad_geometry(const float3 *xyz, const uint8_t *mask,
+                                    const uint8_t *fold,
                                       int h, int w, int y, int x, float cosine) {
   int i = y*w+x;
   for (int direction = -1; direction <= 1; direction += 2) {
@@ -107,7 +164,7 @@ static __device__ bool bad_geometry(const float3 *xyz, const uint8_t *mask,
     for (int xx = max(0,x-1); xx <= min(x,w-2); ++xx) {
       int j = yy*w+xx;
       if (mask[j] && mask[j+1] && mask[j+w] && mask[j+w+1] &&
-          !shear_ok(xyz[j],xyz[j+1],xyz[j+w],cosine))
+          (fold[j] || !shear_ok(xyz[j],xyz[j+1],xyz[j+w],cosine)))
         return true;
     }
   return false;
@@ -117,19 +174,18 @@ static __device__ bool bad_geometry(const float3 *xyz, const uint8_t *mask,
 // four-connected path by a path through that neighborhood preserves the
 // connectivity of any two retained vertices, including narrow bridges.
 static __global__ void peel_boundary(uint8_t *mask, const float3 *xyz,
-                                     const uint8_t *seam, int h, int w,
+                                     const uint8_t *fold, int h, int w,
                                      int cy, int cx, float cosine, int *removed) {
   int stride = (w+2)/3;
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   int x = (i%stride)*3+cx, y = (i/stride)*3+cy;
   if (x >= w || y >= h || !mask[y*w+x] ||
-      !bad_geometry(xyz,mask,h,w,y,x,cosine)) return;
+      !bad_geometry(xyz,mask,fold,h,w,y,x,cosine)) return;
   unsigned ring = 0;
   const int dy[] = {-1,-1,0,1,1,1,0,-1};
   const int dx[] = {0,1,1,1,0,-1,-1,-1};
   for (int j = 0; j < 8; ++j)
     if (present(mask,h,w,y+dy[j],x+dx[j])) ring |= 1u<<j;
-  if (ring == 255 && !seam[y*w+x]) return;
   unsigned direct = ring & 0x55;
   if (!direct) return;
   unsigned reached = direct & -direct;
@@ -183,25 +239,25 @@ static __global__ void isolated_pinhole(float3 *xyz, const uint8_t *mask,
   fill[i] = quads;
 }
 
-extern "C" int stitch_clean(float *xyz, uint8_t *valid, const uint8_t *seam,
+extern "C" int stitch_clean(float *xyz, uint8_t *valid, const uint8_t *fold,
                              uint8_t *pinhole, int h, int w, float cosine) {
   if (h < 2 || w < 2 || h > INT32_MAX/w || !(cosine > 0 && cosine < 1))
     return hipErrorInvalidValue;
   int count = h*w, blocks = (count-1)/256+1;
   int color_blocks = (((h+2)/3)*((w+2)/3)-1)/256+1;
   Buffer<float> points;
-  Buffer<uint8_t> mask, weld, fill;
+  Buffer<uint8_t> mask, folds, fill;
   Buffer<int> changed;
   HIP_CHECK(points.upload(xyz, 3ull*count));
   HIP_CHECK(mask.upload(valid, count));
-  HIP_CHECK(weld.upload(seam, count));
+  HIP_CHECK(folds.upload(fold, count));
   HIP_CHECK(fill.allocate(count));
   HIP_CHECK(changed.allocate(1));
   for (int pass = 0; pass < 16; ++pass) {
     HIP_CHECK(hipMemsetAsync(changed.ptr, 0, sizeof(int)));
     for (int y = 0; y < 3; ++y)
       for (int x = 0; x < 3; ++x)
-        peel_boundary<<<color_blocks,256>>>(mask.ptr,(float3 *)points.ptr,weld.ptr,h,w,y,x,cosine,changed.ptr);
+        peel_boundary<<<color_blocks,256>>>(mask.ptr,(float3 *)points.ptr,folds.ptr,h,w,y,x,cosine,changed.ptr);
     HIP_CHECK(hipGetLastError());
     int removed;
     HIP_CHECK(changed.download(&removed, 1));
@@ -214,4 +270,4 @@ extern "C" int stitch_clean(float *xyz, uint8_t *valid, const uint8_t *seam,
   return fill.download(pinhole, count);
 }
 
-#include "hip_stitch_spiral.inc"
+#include "hip_stitch_uv.inc"

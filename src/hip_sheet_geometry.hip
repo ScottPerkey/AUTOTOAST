@@ -468,3 +468,48 @@ done:
   (void)hipFree(scalar);
   return status;
 }
+
+static __global__ void prolong_tangent(int h, int w, int stride,
+                                       const float3 *normal, const uint8_t *valid,
+                                       const float3 *coarse, float3 *xyz) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= h * w || !valid[i])
+    return;
+  int y = i / w, x = i % w;
+  int cw = (w - 2) / stride + 2, ch = (h - 2) / stride + 2;
+  int cy = min(y / stride, ch - 2), cx = min(x / stride, cw - 2);
+  int y0 = cy * stride, x0 = cx * stride;
+  // The final interval can be shorter than stride at the cropped chart edge.
+  float fy = (float)(y - y0) / min(stride, h - 1 - y0);
+  float fx = (float)(x - x0) / min(stride, w - 1 - x0);
+  const float3 *a = coarse + cy * cw + cx;
+  float3 top = add(mul(a[0], 1 - fx), mul(a[1], fx));
+  float3 bottom = add(mul(a[cw], 1 - fx), mul(a[cw + 1], fx));
+  float3 delta = add(mul(top, 1 - fy), mul(bottom, fy));
+  xyz[i] = add(xyz[i], project(delta, normal[i]));
+}
+
+extern "C" int sheet_prolong_tangent(float *xyz, const float *normals,
+                                    const uint8_t *valid, int h, int w,
+                                    const float *correction, int stride) {
+  if (h < 2 || w < 2 || h > INT32_MAX / w || stride < 1)
+    return hipErrorInvalidValue;
+  hipError_t status = hipSuccess;
+  size_t count = (size_t)h * w, bytes = count * sizeof(float3);
+  size_t coarse = (size_t)((h - 2) / stride + 2) * ((w - 2) / stride + 2);
+  float3 *points = NULL, *n = NULL, *delta = NULL;
+  uint8_t *mask = NULL;
+  UPLOAD(points, xyz, bytes);
+  UPLOAD(n, normals, bytes);
+  UPLOAD(mask, valid, count);
+  UPLOAD(delta, correction, coarse * sizeof(float3));
+  prolong_tangent<<<(count + 127) / 128, 128>>>(h, w, stride, n, mask, delta, points);
+  HIP_TRY(hipGetLastError());
+  HIP_TRY(hipMemcpy(xyz, points, bytes, hipMemcpyDeviceToHost));
+done:
+  (void)hipFree(points);
+  (void)hipFree(n);
+  (void)hipFree(mask);
+  (void)hipFree(delta);
+  return status;
+}

@@ -117,3 +117,434 @@ Analytic linear-ramp GPU interpolation, offsets/coverage, known triangle distanc
 foreign-owner exclusion, NaN rejection, continuous-triangle bound conservatism,
 all checkpoint SHA-256 hashes, and pixel-exact RAW panel mappings were checked.
 Generated validation products live outside this repository.
+
+CURRENT IMPLEMENTATION WALKTHROUGH — STAGES 01 THROUGH 05
+=======================================================
+
+This walkthrough supersedes the historical stage descriptions and file counts
+above. The current build has five HIP libraries and the pipeline has five numbered
+stages plus its launcher. The active tracker uses the 3D tensor ridge kernel.
+The profile6 fitter and the older profile-based circumferential kernel remain
+buildable entry points. Their equations and interfaces are described below.
+
+Conventions and process boundaries
+----------------------------------
+
+One native voxel represents 0.002399 mm. World points P=(X,Y,Z) and normals
+use XYZ order. CT arrays use row-major ZYX, addressed as (z*H+y)*W+x.
+A chart is a dense H-by-W array indexed by (v,u), with float32 XYZ positions
+and a Boolean validity mask. HIP receives contiguous buffers through ctypes.
+A valid quad needs all four vertices. For corners a=(v,u), b=(v,u+1),
+c=(v+1,u+1), d=(v+1,u), the triangles are (a,b,c) and (a,c,d).
+The launcher saves half-open bounds and configuration, then starts a fresh
+process per stage. Stage 4 further separates custom HIP sampling and Torch.
+
+01 — Native input and seed chains
+---------------------------------
+
+1. Divide each requested XYZ interval into intersections with 128-cubed Zarr
+   chunks. Convert to ZYX before copying. The pinned level-0 source is raw uint8.
+   NativeCT checks source identity and SHA-256 when admitting new chunks to the
+   32-chunk LRU and caps individual reads at 256 Mi voxels. An HTTP 404
+   contributes the source fill value. Other transport and integrity errors
+   stop the stage. If a process was interrupted between publishing a chunk
+   and saving its integrity record, online mode compares the stranded bytes
+   with the pinned source before recording them. RidgeField groups XYZ queries
+   by 64-by-64-by-32 core tile,
+   packs up to 32 tiles with a ten-voxel halo in one GPU call, then restores
+   tile origins. It caches up to 512 haloed tiles on the host.
+2. The ridge kernel takes one query per thread. Compute central differences
+   g=(I(x+1)-I(x-1), I(y+1)-I(y-1), I(z+1)-I(z-1)) in a 5-cubed window
+   around the rounded query. Form J=sum_r w(r) g(r)g(r)^T, with separable
+   weights [1,4,6,4,1] along each axis. A common normalization of the weights
+   cancels in the eigenvectors and eigenvalue ratio. The kernel stores the
+   six independent entries of the symmetric 3-by-3 tensor. Ten normalized
+   power steps from each coordinate basis vector estimate the principal
+   eigenvector n. Choose the start with largest Rayleigh quotient
+   lambda=n^T J n. Require lambda/max(trace(J),1) >= 0.52.
+3. Sign n toward the incoming reference normal, where supplied. For a turn
+   exceeding acos(0.94), use a normalized linear blend of the reference and
+   measured direction, with measured weight 0.348166/the turn in radians.
+   Along n at P, compute local contrast from trilinear samples:
+     C(P,n) = 0.25 I(P-0.65n)+0.5 I(P)+0.25 I(P+0.65n)
+              -0.5[I(P-4n)+I(P+4n)].
+   For shifts s spaced 0.5 voxel within the search radius, let a,c,b be
+   contrast at s-0.5,s,s+0.5. Require c>=2, c>=a,b and 2c-a-b>=0.12.
+   Choose the peak maximizing c-1.5s^2. Its quadratic vertex lies at
+   s+0.25(b-a)/(2c-a-b). Return P shifted by that distance along n and
+   strength c times coherence. With no peak, return the input and zero
+   strength. The tests use local contrast and curvature.
+4. Stage 1 samples one configured seed plane on a four-voxel XY lattice,
+   uses search radius 3, and discards steeper candidates with |n_z|>0.8.
+   Keep the strongest candidate in each 80-voxel XY bucket for tracing.
+   For each sign, initialize the azimuth ±unit(e_z cross n). Project the
+   carried tangent with T_n(q)=q-(q dot n)n, normalize and advance four
+   voxels, then snap with radius 2. The next tangent is the normalized sum
+   of 0.75 times the transported tangent and 0.25 times the current signed
+   azimuth. Stop a branch on a bounds exit or after more than six misses.
+   Strip unsupported tails and concatenate both branches through the seed.
+   Rank by supported length, require at least 12 vertices and reject chains
+   within eight native voxels of already accepted chains using a KD tree.
+   Save XYZ, normals and support in seeds.json and anchors_3d.json.
+
+02 — Bidirectional vertical growth
+----------------------------------
+
+1. For each seed chain march upward and downward independently. Form a
+   preferred vertical tangent from the normalized tangent projection of
+   ±e_z and a transported direction, blended with weights 0.2 and 0.8.
+2. Smooth the front with a Gaussian of sigma 1.5 and differentiate along the
+   front. Project and normalize the derivative to get F. Sign F cross n
+   toward the intended motion and blend 55% of that direction with 45% of
+   the projected preferred direction, then normalize to get t. For an
+   axial target Z*, advance length ell = clip(±(Z*-P_z)/max(±t_z,0.7),
+   0.45,1.55). The vertical target keeps each seed vertex's original
+   relative Z offset as the front advances. The tangent predictor is P+ell*t.
+3. Couple the row with a spring solve. For consecutive predictors let
+   e_i = target_spacing - (P[i+1]-P[i]) dot unit(F[i]+F[i+1]).
+   With forward difference D, solve (D^T D+0.08I)s=D^T e using the
+   tridiagonal banded layout, then clip each shift to ±0.2 and apply along F.
+   Gaussian-polish with sigma 0.85, pin the endpoints for this polish, and
+   project out both the front direction and the normal. Vertical growth
+   then smooths at sigma 0.7 and resamples its cumulative chord-length curve
+   at equally spaced distances from the first to the last point.
+4. Query the ridge field with search radius 1.5 in the vertical pass. Reject
+   measured hits with |n_z|>=0.72. Gaussian-average signed correction with
+   sigma 2 divided by the hit weights floored at 0.35. Apply corrections
+   clipped to ±0.45 along the previous normal. Sign and limit the new angle,
+   then smooth and normalize the normals with sigma 1.4. Check ROI bounds
+   and allow up to 20 missed rows per column. A row counts as supported
+   when at least max(4,columns//4) vertices hit. After 20 trailing
+   unsupported rows, trim to the last supported row. Concatenate downward,
+   seed and upward rows and save XYZ, normals and validity. Columns are
+   initially sampled at nominal four-voxel spacing.
+
+03 — Circumferential completion, GPU relaxation, holes and certification
+-------------------------------------------------------------------------
+
+1. March both U boundaries. Project the across-row derivative into the
+   tangent plane to estimate V. The predictor direction blends 20%
+   transported U with 80% signed unit(V cross n). Apply the same coupled
+   front predictor with U advance equal to the input column spacing,
+   one-voxel spacing along the front and ridge search radius 2.
+   Keep a frontier alive for at most six consecutive misses; stop when
+   live hits fall below max(2, initial valid front count / 4). Apply the
+   expansion budget and the patch's 2048-column limit. Subdivide each U
+   segment by linear interpolation and normalize interpolated normals.
+   Interpolated vertices count as valid only inside valid intervals.
+2. Four-level GPU ARAP uses strides 8,4,2,1. Take decimated rows and
+   columns and include the last index. At coarse levels exclude vertices
+   at the ends of any sampled axis interval containing an invalid point.
+   For each level run three local/global iterations, or twelve at stride
+   one. The GPU fits frames, solves for tangent displacement and polishes
+   local geometry as described below. Prolong the coarse corrections
+   bilinearly and project into each fine tangent plane before adding.
+   In stage 3, normals for the solve combine chart finite-difference
+   normals from Gaussian-smoothed positions with signed tensor normals.
+3. At the end of each level, query CT within one voxel of each valid
+   position. Let h_i be the hit mask and d_i=(P_snap-P) dot n_i for hits.
+   Use G_1.8*(h*d) / max(G_1.8*h,0.4) as a smooth normal correction.
+   This CT snap is a separate normal motion from the tangent ARAP motion.
+   Update normals by blending the prior direction with 0.25 times the
+   normalized, mask-weighted Gaussian average of measured directions.
+4. Open the mask with a radius-seven disk and keep the largest
+   four-connected component. Peel vertices touching failed spacing,
+   shear or orientation tests, at most 24 times. Clip the mask to ROI.
+   Shared by stages 3 and 5, hole fill labels missing pixels with
+   eight-connectivity. Take small components contained away from the
+   image edge, whose one-pixel padded bounding boxes otherwise have
+   valid data. Stage 3 limits each proposal to 12 vertices and 12 quads,
+   stage 5 to 64 vertices and 96 quads. Compute a local orthonormal frame
+   by SVD of centered boundary points. For each unknown q_i, solve
+     4 q_i - sum_{j interior, j adjacent to i} q_j
+           = sum_{j boundary, j adjacent to i} q_j.
+   This is the Euler equation of sum of squared four-neighbor differences
+   with fixed Dirichlet boundary values. Solve for all three components,
+   including normal height, then transform back to XYZ. Query the ridge
+   kernel within 0.75 voxel. Accept the hole only if every vertex has a
+   hit, the measured and fitted normals have absolute dot >=0.9, all
+   vertices are in bounds and the local metric passes using cosine <=0.34.
+5. For each quad use U=b-a, V=d-a, diagonal=c-a and reference n from a
+   sigma-2 Gaussian-smoothed cross field normalized at each quad. Test
+   (U cross diagonal) dot n and (diagonal cross V) dot n > 1e-6.
+   For all valid neighboring edges require lengths in [0.45,1.85].
+   Require max |U dot V|/max(||U||||V||,1e-8) < 0.35. Enumerate triangles
+   of passing patches and process largest valid charts first. Compare
+   against nearby accepted foreign owners in the GPU grid. For a triangle
+   of longest edge L choose m=max(1,ceil(max_batch_L/0.75)); evaluate
+   a+(i/m)(b-a)+(j/m)(c-a) for 0<=i,j and i+j<=m. The clearance lower bound
+   is min sampled distance minus L/m and a 0.002 numerical margin.
+   The distance function is 1-Lipschitz, since moving a point by t changes
+   its distance to a fixed set by at most ||t||. A triangle can be no closer
+   than that lower bound because every point is within L/m of a net sample.
+   Require clearance >=4.5. Isolated accepted charts use the eight-voxel
+   cap. Export arrays, certificates and coordinate TIFFs (invalid = -1).
+   The foreign grid indexes reconstructed owners within that patch run.
+
+04 — Recto sampling and local ink inference
+------------------------------------------
+
+1. Compute native-volume support boxes for 32-by-32 UV tiles, from the
+   extrema of P+d*n (plus margins for interpolation and recto offsets).
+   Sample raw center depths -31..30 for a patch or -32..32 for an assembly.
+   In both cases save the seven center layers -3..3 as fibers7.tif. Write
+   an assembly's 65 unshifted layers individually, numbered 00 through 64.
+2. Sample the recto-aligned stack for each face (Reverse uses side -1,
+   Forward +1). The GPU finds a sub-voxel surface-face center along each
+   normal, then samples all 68 offsets -34..33 from it. Keep a pixel for
+   inference only if all requested samples have coverage. For a model
+   shift s=-3..3, extract the 62 layers [s-31,s+30], reversing depth order
+   for Reverse. Use nearest valid texture context for invalid model inputs
+   and clamp to [0,200]/255. Context extension leaves the output mask intact.
+3. Run the local 1667_iter5 checkpoint under BF16 autocast on 256-by-256
+   tiles, stride 128 with the final tile flush to the edge. Repeat edge
+   pixels for charts smaller than a tile. Interpolate the logits bilinearly
+   to tile size and apply sigmoid p=1/(1+exp(-logit)). Accumulate
+   sum(tile_p*tile_weight)/sum(tile_weight), where tile_weight is the
+   separable Hann product floored at 1e-4.
+4. For each shift compute local sharpness S=G_2*|Laplacian(G_1*p)| divided
+   by max(G_2*valid,0.25). Use nearest valid context in this calculation.
+   Fuse p_out=max_s{p_s*[0.75+0.25*(S_s+1e-6)/(max_t S_t+1e-6)]}.
+   Write float TIFF probabilities with invalid pixels zero. For display
+   map the valid 2nd and 98th percentiles linearly to 0 and 255, clipping
+   and rounding. The left panel is CLAHE (clip limit 2, 8-by-8 tiles) of
+   max_{d=-3..3} I_d. Concatenate CLAHE, Reverse and Forward at native UV
+   size and black out invalid pixels.
+
+05 — Patch discovery, registration, welded geometry and export
+-------------------------------------------------------------
+
+1. The optional tiled launcher spans the requested native box with
+   overlapping windows up to 3000 by 3000 XY and 2048 Z. Along each axis
+   divide the excess span (span minus window width) evenly between
+   adjacent starts, maintaining at least 1024 voxels of overlap.
+   Run each window at its central seed Z and keep its certified charts.
+   Empty or uncertifiable windows are skipped. CT, runtime and other
+   failures propagate. Stage 5 can also accept repeated --patch-dir
+   arguments pointing to certified charts or pipeline runs.
+2. For each prospective patch take XYZ samples on a four-pixel UV grid.
+   Query a KD tree of base vertices in the nearby world bounding box for
+   correspondences within 1.5 voxels. Vote for integer (v,u) translations
+   under all four axis-flip combinations. Evaluate up to eight strongest
+   offsets per orientation. A match needs at least 256 common vertices,
+   a four-connected overlap of at least 256 quads and spans of at least
+   8 by 32 quads in either order. Check sqrt(mean(||P_base-P_patch||^2))
+   < 1.5, maximum distance <=4.5 and exclusive eroded interior on both
+   charts. These checks reject duplicate coverage and point contacts.
+3. If translation fails, bin correspondences in UV, average within each
+   bin and fit an affine inverse map q_patch=(q_base-center)A+b by least
+   squares. Accept singular values of A in [0.6,1.65]. Fit binned residuals
+   with a local smoothed thin-plate radial basis interpolator
+   (basis phi(r)=r^2 log(r), affine polynomial tail, smoothing 2, up to
+   24 nearest controls). Reject outlier control residuals, limit spline
+   evaluation to within 12 UV pixels of the nearest control and fade it
+   smoothly over the 16-to-64-pixel distance band. Smooth the 4-pixel
+   evaluation lattice, bilinearly lift it, then inverse-warp XYZ. Retain
+   only samples whose bilinear interpolation is supported by the patch
+   mask, and recheck agreement in native XYZ. Trim isolated overlap
+   outliers under the bounds in warp_registration.
+4. Greedily choose the lowest RMS join, using overlap size to break ties.
+   Weld to a shared integer UV lattice. On the overlap let a and b be the
+   patches' distances to their respective mask boundaries, capped at 32.
+   Store P=(a*P_base+b*P_patch)/(a+b) at each common vertex. Extend with
+   available positions where just one patch covers a pixel. A warped
+   candidate may prune vertices involved in spacing or orientation
+   failures when it preserves at least 98% and the retained overlap passes.
+5. After all joins, crop the chart once. Form oriented vertex normals by
+   accumulating area-weighted incident triangle normals and normalizing.
+   Borrow the nearest nonzero normal for valid vertices without a complete
+   incident quad. Run the shared stride 8,4,2,1 ARAP and CT snap on the
+   entire crop with no 2048-column subdivision cap. Use mask-smoothed
+   oriented normals in the local rotation solve and the GPU tangent
+   prolongation given below. Where a valid initial chart's proposal
+   violates a metric or the ROI, locally halve updates touching the failed
+   checks. A fallback tests a common halved step if necessary. The mask
+   remains fixed through this acceptance step. Apply the harmonic fill
+   and re-audit connectivity, metric spacing, positive local Jacobians
+   and max absolute UV cosine <0.35 in overlapping slabs.
+6. Report UV dimensions and longest uninterrupted XYZ polyline length
+   along each UV axis, multiplied by voxel pitch. A required full sheet
+   needs both dimensions >=1800 pixels and both physical extents >=15 mm.
+   These are connected chart extents, measured along the curved CT surface.
+   Z bounds [6000,12144) span 6144 voxel pitches, or 14.739456 mm along
+   the world Z axis. Reaching 15 mm depends on the traced surface arc and
+   actual recoverable coverage. At one voxel per interval, 15 mm takes
+   at least 6253 intervals (6254 samples). Write vertices in native XYZ
+   and texture coordinates ((u+0.5)/W, 1-(v+0.5)/H) in surface.obj with
+   shared vertex, texture and normal indices. Then run stage 4 on this
+   chart to write its 65 TIFF layers and native-size three-panel PNG.
+   The stitched audit measures local geometry and connectivity after
+   welding. Clearance certificates apply to the source patch runs.
+
+Example expanded run:
+  PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
+  "$PYTHON" pipeline/run_pipeline.py --output-dir outputs/recto_15mm_verify \
+    --xy-bounds 7500 4800 12200 9500 --z-bounds 6000 12144 \
+    --tile-patches --require-full-sheet --max-seeds 6 --stages 1,2,3,5
+For already generated tiled patches, run the same output directory with
+--stages 5. Explicit --patch-dir arguments can supplement tiled patches.
+
+HIP KERNEL REFERENCE
+--------------------
+
+hip_sheet_geometry.hip
+
+- ridge_kernel implements the per-query tensor, trilinear contrast and
+  normal NMS in stage 01 above. The host wrapper uploads batched tile,
+  tile-index, local XYZ and reference arrays and returns XYZ, normals and
+  strength. A ten-voxel margin protects central-difference and profile
+  samples. The GPU does not read Zarr directly.
+- frames assigns a tangent-frame pair at each valid vertex. Let a,b be
+  central or one-sided U,V differences, projected with T_i=I-n_i n_i^T.
+  The closest positively oriented orthonormal pair in this plane satisfies
+  u=unit(a+b cross n), v=n cross u. This follows by maximizing
+  a dot u + b dot(n cross u) over unit tangent u.
+- rhs uses a four-neighbor grid graph. Define directed target
+  g_ij=±s*(axis_i+axis_j)/2, with axis=u or v and s the stride.
+  With frozen frames, minimize
+      E(delta) = (1/2) sum_{undirected ij}
+          ||(P_j+delta_j)-(P_i+delta_i)-g_ij||^2
+          + (lambda/2) sum_i ||delta_i||^2
+  under delta_i dot n_i=0, with lambda=0.00005. The right side at i is
+  T_i sum_j(P_j-P_i-g_ij). No neighbors are taken across invalid grid
+  vertices. The regularizer removes the planar free-translation mode.
+- apply_system computes (A p)_i=T_i[(degree_i+lambda)p_i-sum_j p_j] and
+  contributes p_i dot (A p)_i. Vectors live in the tangent subspace.
+  The stencil is a sparse Laplacian evaluated directly from chart
+  neighbors, so there is no materialized sparse matrix. Accumulation
+  reduces 128 thread values in shared memory, then atomically adds one
+  value per block to the global scalar.
+- cg_update and cg_direction implement conjugate gradients. Initialize
+  x=0, r=p=rhs. With rho=r dot r, use alpha=rho/(p dot A p), update
+  x<-x+alpha*p, r<-r-alpha*A p. Then beta=rho_new/rho and
+  p<-r+beta*p. Denominators near zero are guarded. The host swaps scalar
+  buffers between iterations and reuses six packed float3 fields for
+  frames, search direction, residual, system product and displacement.
+- apply_step projects x into the tangent plane, clips its length to the
+  per-level step bound and adds it to P. polish then makes 16 ping-pong
+  steps. For quad corner a use scaled edges U=(b-a)/s, V=(d-a)/s,
+  lengths floored at 0.2 and cosine c=(U/||U||) dot (V/||V||).
+  quad_gradient differentiates the shear hinge with slope
+  2.4 sign(c) max(|c|-0.02,0) and the orientation hinge with slope
+  1.5 min((U cross V) dot n-0.35,0). The cosine derivatives are
+  (V/||V||-c U/||U||)/||U|| and its symmetric counterpart. The signed
+  area derivatives are V cross n and n cross U. A near-collinear case
+  adds an escape term toward a perpendicular orientation. Distribute
+  the two edge gradients to b and d and their negative sum to a.
+  Add incident edge length gradients (length-1)*unit(edge), project the
+  resulting gradient, and apply a capped descent step. The multiplier
+  is s*min(0.075,0.15/||gradient||,polish_limit/(s*||gradient||)),
+  with numerical floors and polish_limit=0.01 times the ARAP step limit.
+- prolong_tangent lifts the coarse displacement to each valid fine
+  vertex. Divide its UV index by stride to find the surrounding coarse
+  samples, use the actual interval lengths at the final row/column,
+  bilinearly interpolate four float3 values and apply T_i in the fine
+  normal frame. Invalid fine vertices remain unchanged. This is the
+  welded path's lift, including stride 1.
+
+hip_corridor_grid.hip
+
+- grid_insert maps each triangle's XYZ minima and maxima to cell indices
+  floor((coordinate-origin)/cell_size). Insert into every covered cell.
+  Each cell has an int32 head. Nodes carry a triangle index and previous
+  head index. Atomic allocation and head exchange create these linked
+  lists in device memory. Out-of-grid or exhausted arrays flag failure.
+- grid_distance_kernel visits the point's cell and its 26 neighbors,
+  following linked lists and ignoring triangles of the requested owner.
+  For a triangle with e=b-a and f=c-a, solve the 2-by-2 Gram system
+  [e dot e,e dot f; e dot f,f dot f]*(u,v)=(e dot (p-a),f dot (p-a)).
+  Use the projection distance if u,v>=0 and u+v<=1. Otherwise take the
+  minimum over the three edges, projecting to each edge with
+  t=clip((p-a) dot e/||e||^2,0,1). The edge fallback also handles
+  degenerate triangles. Return sqrt of the minimum squared distance
+  capped at cell_size^2, with eight-voxel cells in the pipeline.
+  Unvisited cells are at least one cell size away, so they cannot lower
+  the capped result. Nonfinite and out-of-grid queries are rejected
+  with a negative sentinel. The grid persists across append/query calls.
+
+hip_surface_sampler.hip
+
+- recto_offsets_kernel uses one thread per valid surface pixel. For
+  side b=±1 evaluate 22 trilinear samples at P+b*(i-2)*0.25*n.
+  The outward drop at grid center i is sample[i]-sample[i+4],
+  corresponding to shoulders at ±0.5 voxel around the face candidate.
+  Find the strongest positive drop at i=1..16. Refine its index by
+  0.5*(D[i-1]-D[i+1])/(D[i-1]-2D[i]+D[i+1]), clamped to ±0.5 index
+  units when the curvature is less than -1e-6. The returned center is
+  b*0.25*(i+refinement), or zero if there is no positive drop.
+- trilinear_depth_stack_kernel runs one thread per (u,v,depth).
+  Let q=P+(d+center)*n where unshifted sampling uses center zero.
+  Write q=floor(q)+f. Each corner (i,j,k) has product weight
+  (i?f_x:1-f_x)(j?f_y:1-f_y)(k?f_z:1-f_z). Summing the eight
+  weighted values interpolates the tensor product of linear functions
+  along X, Y and Z. Clamp the upper index at the last voxel on a
+  volume boundary. Round finite values to nearest uint8 and set
+  coverage to 255. Invalid or out-of-volume values and coverage are
+  zero. The host wrapper allocates/copies tile buffers and returns a
+  depth-major stack and parallel coverage buffer.
+
+hip_circumferential_expand.hip — retained profile-based interface
+
+- circumferential_frontier_kernel fits one displacement per row.
+  For δ=-0.75+0.125k, k=0..12, center at Q=P+ell*t+δ*n and trilinearly
+  sample at Q+j*n, j=-6..6, in that row's CT brick. Each of the
+  eight corner voxels must pass the brick mask. Center both the
+  sampled and template profiles by subtracting their means. Let
+  AA=sum(a^2), BB=sum(b^2), AB=sum(a*b) for centered profiles.
+  Require AA>=16 and BB>=1e-6. Maximize
+  AB/sqrt(AA*BB)+0.002*|I(Q+n)-I(Q-n)|-0.005*δ^2.
+  With best score >=0.30, store row Q, δ, acceptance and score.
+  Otherwise return the old point with zero displacement and no acceptance.
+- smooth_frontier_z_kernel runs on the accepted rows. Replace δ by
+  sum_j(w_ij*δ_j)/sum_j(w_ij) over accepted rows within 18 indices,
+  with w_ij=exp(-(j-i)^2/(2*6^2)). Recompute Q with the smoothed
+  correction. The workspace holds row-major CT bricks, masks, per-row
+  XYZ base, tangent, normal, brick origin, 13-value templates and outputs.
+
+hip_fused_fitter.hip — retained two-phase profile6 interface
+
+- Each fit optimizes XY points p_i on prescribed Z planes, indexed by
+  (row,column). Three bilinear fields per row supply intensities I and
+  gradient images G_x,G_y. A tangent comes from the difference of two
+  indexed same-row points; n_i is its normalized 90-degree rotation.
+  Sample nine intensities I(p_i+k*n_i), k=-6,-4.5,...,+6. Given profile
+  a and centered unit template t, use b=(a-mean(a))/||a-mean(a)||
+  and sim=b dot t. Define signed response s=polarity*(G dot n)/gradient_scale.
+- The per-free-vertex energy starts at
+  0.6*(1-clip(s,0,1))+0.2*(1-sim)
+  +0.5*proximity_weight*||(p-p_ref)/trust_radius||^2.
+  Each incident active horizontal edge e adds
+      0.5*[metric_weight*(||e||/4-1)^2
+          +orientation_weight*max(0,0.5-unit(e) dot reference_U)^2].
+  At an active interior U vertex add
+  0.5*bending_U_weight*||(p_next-2*p+p_prev)/4||^2.
+  At an active interior Z vertex add 0.5*bending_Z_weight times the
+  squared difference of the two XY slopes across consecutive Z gaps.
+  Each incident active Z edge adds 0.5*stretch_Z_weight times
+  [max(0,t-1.5)^2+0.02*(t-1)^2], with t=sqrt(1+||dXY/dZ||^2).
+  The loss averages these terms across free vertices.
+- Differentiate bilinear interpolation within each grid cell.
+  Backpropagate through profile normalization using
+  d(sim)/da=(t-sim*b)/||a-mean(a)|| for a nonzero profile norm.
+  The normalized tangent derivative is (I-tt^T)/||raw_tangent||,
+  where here t denotes unit tangent. Rotate it to obtain the normal
+  derivative. Atomic adds accumulate shared gradient contributions
+  into the indexed points, including the neighbors defining normals.
+  Clip the global gradient norm. Update Adam moments
+  m=0.9m+0.1g and v=0.999v+0.001g^2, divide by the bias corrections
+  1-0.9^k and 1-0.999^k, and step by -learning_rate*m_hat/
+  (sqrt(v_hat)+1e-8). Only free points move. Clamp the displacement
+  in the fixed reference tangent/normal frame to tangential ±1.5 and
+  normal ±0.75 by default, then scale uniformly to stay within the
+  image margin. Keep the lowest-loss iterate.
+- fused_phase1_primary_kernel assigns one 256-thread block to each
+  (branch, initial guess) for three guesses per branch. Shared memory
+  holds current XY, gradients, normals, inverse tangent lengths and
+  reduction scratch. Global workspace holds four moment arrays, best
+  XY and the nine samples per point. Threads stride by block size.
+- fused_phase2_stability_kernel finds the lowest-loss primary guess
+  and runs two additional block fits initialized at ±2 voxels from the
+  winning XY along its fitted normals, subject to the reference trust
+  projection. It returns the primary winner index and both perturbed
+  solutions and losses for caller-side stability evaluation. The host
+  workspace reserves reusable input/output and optimizer buffers.

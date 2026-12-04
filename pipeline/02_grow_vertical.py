@@ -8,6 +8,7 @@ from scipy import ndimage as ndi
 from scipy.linalg import solve_banded
 
 from run_pipeline import (
+    NO_PATCH_GEOMETRY,
     atomic_json,
     check,
     configuration,
@@ -381,7 +382,8 @@ def main():
         tangent_predictor=True, bidirectional=True,
     ))
     if not sheets:
-        raise RuntimeError("No sheets survived tangent-plane vertical growth")
+        print("No sheets survived tangent-plane vertical growth", flush=True)
+        raise SystemExit(NO_PATCH_GEOMETRY)
 
 
 if __name__ == "__main__":

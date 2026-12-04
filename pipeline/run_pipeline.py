@@ -7,6 +7,7 @@ Each stage runs in a fresh process so custom HIP and Torch never share a runtime
 import argparse
 import ctypes as C
 import importlib.util
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = "/home/arch/.conda/envs/vesuvius-rocm/bin/python"
 PRELOAD = "/opt/rocm/lib/libhsa-runtime64.so"
+NO_PATCH_GEOMETRY = 2
 STAGES = (
     "01_stream_and_seed",
     "02_grow_vertical",
@@ -96,6 +98,55 @@ def stage_output():
     return args.output_dir.resolve()
 
 
+def patch_windows(low, high, width, overlap):
+    span = high - low
+    count = max(1, (span - overlap + width - overlap - 1) // (width - overlap))
+    if count == 1:
+        return [(low, high)]
+    return [
+        (start, start + width)
+        for start in (low + i * (span - width) // (count - 1) for i in range(count))
+    ]
+
+
+def run_stage(stage, out, extra=()):
+    print(f"Stage {stage}: {STAGES[stage - 1]} ({out})", flush=True)
+    subprocess.run(
+        [PYTHON, str(ROOT / "pipeline" / (STAGES[stage - 1] + ".py")),
+         "--output-dir", str(out), *extra],
+        env=environment(), check=True,
+    )
+
+
+def tiled_patches(out, cfg, stages):
+    x0, y0, x1, y1 = cfg["xy_bounds"]
+    windows = product(
+        patch_windows(*cfg["z_bounds"], 2048, 1024),
+        patch_windows(y0, y1, 3000, 1024),
+        patch_windows(x0, x1, 3000, 1024),
+    )
+    for (za, zb), (ya, yb), (xa, xb) in windows:
+        patch = out / "patches" / f"z{za}_{zb}_y{ya}_{yb}_x{xa}_{xb}"
+        if any(stage < 5 for stage in stages):
+            atomic_json(patch / "run_config.json", dict(
+                cfg, xy_bounds=[xa, ya, xb, yb], z_bounds=[za, zb],
+                seed_z=(za + zb) // 2,
+            ))
+            for stage in (s for s in stages if s < 5):
+                try:
+                    run_stage(stage, patch)
+                except subprocess.CalledProcessError as error:
+                    if error.returncode != NO_PATCH_GEOMETRY or stage not in (1, 2, 3):
+                        raise
+                    print(f"Patch has no usable geometry: {patch}", flush=True)
+                    break
+            else:
+                if (patch / "03_report.json").exists():
+                    yield patch
+        elif (patch / "03_report.json").exists():
+            yield patch
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -107,6 +158,10 @@ def main():
     parser.add_argument("--stages", default="1,2,3,4")
     parser.add_argument("--patch-dir", action="append", type=Path, default=[],
                         help="Additional certified sheet or run directory for stage 5 (repeatable)")
+    parser.add_argument("--tile-patches", action=argparse.BooleanOptionalAction, default=None,
+                        help="Run stages 1–4 on overlapping native CT windows before stage 5")
+    parser.add_argument("--require-full-sheet", action=argparse.BooleanOptionalAction, default=None,
+                        help="Require a stage 5 assembly spanning 15 mm and 1800 UV pixels on both axes")
     parser.add_argument(
         "--offline",
         action=argparse.BooleanOptionalAction,
@@ -147,6 +202,12 @@ def main():
     xy = args.xy_bounds or (prior and prior["xy_bounds"])
     zb = args.z_bounds or (prior and prior["z_bounds"])
     seed = args.seed_z if args.seed_z is not None else (prior and prior["seed_z"])
+    tiled = (args.tile_patches if args.tile_patches is not None
+             else bool(prior and prior.get("tile_patches")))
+    require_full_sheet = (args.require_full_sheet if args.require_full_sheet is not None
+                          else bool(prior and prior.get("require_full_sheet")))
+    if seed is None and tiled and zb is not None:
+        seed = sum(zb) // 2
     if xy is None or zb is None or seed is None:
         parser.error("A new run requires --xy-bounds, --z-bounds and --seed-z")
     if (
@@ -164,6 +225,8 @@ def main():
         max_seeds=args.max_seeds,
         expand_steps=args.expand_steps,
         fit_iterations=args.fit_iterations,
+        tile_patches=tiled,
+        require_full_sheet=require_full_sheet,
         ct_only=True,
         source_level=0,
     )
@@ -182,19 +245,13 @@ def main():
             if not flags.intersection(explicit):
                 config[key] = prior[key]
     atomic_json(config_path, config)
-    patch_args = [part for path in args.patch_dir for part in ("--patch-dir", str(path))]
+    patches = args.patch_dir + (list(tiled_patches(out, config, stages)) if tiled else [])
+    patch_args = [part for path in patches for part in ("--patch-dir", str(path))]
+    if require_full_sheet:
+        patch_args.append("--require-full-sheet")
     for stage in stages:
-        print(f"Stage {stage}: {STAGES[stage-1]}", flush=True)
-        subprocess.run(
-            [
-                PYTHON,
-                str(ROOT / "pipeline" / (STAGES[stage - 1] + ".py")),
-                "--output-dir",
-                str(out),
-            ] + (patch_args if stage == 5 else []),
-            env=environment(),
-            check=True,
-        )
+        if stage == 5 or not tiled:
+            run_stage(stage, out, patch_args if stage == 5 else ())
     print(f"Completed stages {stages}; outputs: {out}", flush=True)
 
 

@@ -17,7 +17,9 @@ import urllib.request
 import numpy as np
 from scipy.spatial import cKDTree
 
-from run_pipeline import ROOT, atomic_json, check, configuration, library, ptr, stage_output
+from run_pipeline import (
+    NO_PATCH_GEOMETRY, ROOT, atomic_json, check, configuration, library, ptr, stage_output,
+)
 
 SOURCE = "s3://vesuvius-challenge-open-data/PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr/0"
 METADATA = dict(
@@ -97,7 +99,11 @@ class NativeCT:
         name = "chunks/" + "_".join(map(str, index)) + ".chunk"
         path = self.cache / self.manifest["chunks"].get(key, name)
         record = self.manifest.get("records", {}).get(key)
-        if not path.exists():
+        exists = path.exists()
+        # A stopped reader may have renamed a chunk before flushing its
+        # manifest. Verify those unregistered bytes against the pinned source.
+        interrupted = exists and not record and key not in self.manifest["chunks"]
+        if not exists or (interrupted and not self.offline):
             if self.offline:
                 raise FileNotFoundError(f"Missing native CT chunk {key} (offline)")
             if not self.live_checked:
@@ -115,12 +121,17 @@ class NativeCT:
                 data = np.full(
                     tuple(self.chunks), self.meta["fill_value"], np.uint8
                 ).tobytes()
+            if len(data) != int(np.prod(self.chunks)):
+                raise ValueError(f"Unexpected native CT chunk size: {key}")
+            if interrupted and path.read_bytes() != data:
+                raise ValueError(f"Interrupted CT chunk differs from the pinned source: {key}")
             record = dict(
                 path=name, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data)
             )
-            temporary = path.with_suffix(".partial")
-            temporary.write_bytes(data)
-            temporary.replace(path)
+            if not interrupted:
+                temporary = path.with_suffix(".partial")
+                temporary.write_bytes(data)
+                temporary.replace(path)
             self.manifest["chunks"][key] = name
             self.manifest.setdefault("records", {})[key] = record
             self.downloaded += 1
@@ -334,8 +345,6 @@ def main():
         RidgeField(reader), cfg["xy_bounds"], cfg["z_bounds"],
         cfg["seed_z"], cfg["max_seeds"],
     )
-    if not seeds:
-        raise RuntimeError("No oriented CT ridge chains found in the seed ROI")
     atomic_json(out / "seeds.json", seeds)
     atomic_json(out / "anchors_3d.json", seeds)
     atomic_json(out / "01_report.json", dict(
@@ -343,6 +352,9 @@ def main():
         seed_count=len(seeds), absolute_brightness_threshold=False,
         ct_only=True, source=SOURCE, level=0, downloaded_chunks=reader.downloaded,
     ))
+    if not seeds:
+        print("No oriented CT ridge chains found in the seed ROI", flush=True)
+        raise SystemExit(NO_PATCH_GEOMETRY)
     print(f"Detected {len(seeds)} CT-only 3D ridge chains", flush=True)
 
 

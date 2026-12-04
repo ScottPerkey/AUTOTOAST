@@ -20,6 +20,10 @@ int sheet_arap_step(const float *xyz, const float *normals,
                     const uint8_t *valid, int height, int width, float spacing,
                     int iterations, float max_step, float *output);
 
+/* Bilinear lift on the decimated UV lattice, with fine tangent projection. */
+int sheet_prolong_tangent(float *xyz, const float *normals, const uint8_t *valid,
+                          int height, int width, const float *correction, int stride);
+
 #ifdef __cplusplus
 }
 #endif

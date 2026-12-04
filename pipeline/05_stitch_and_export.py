@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+from functools import cached_property
 import json
 from pathlib import Path
 import subprocess
@@ -11,10 +12,17 @@ from scipy import ndimage as ndi
 from scipy.interpolate import RBFInterpolator
 from scipy.spatial import cKDTree
 
-from run_pipeline import PYTHON, ROOT, atomic_json, ensure_environment, environment, module
+from run_pipeline import (
+    PYTHON, ROOT, atomic_json, configuration, ensure_environment, environment, module,
+)
 
 MAX_RMS = 1.5
 VOXEL_MM = 0.002399
+MAX_UV_COSINE = 0.35
+
+
+class WeldedGeometryError(ValueError):
+    pass
 
 
 @dataclass
@@ -23,6 +31,17 @@ class Chart:
     valid: np.ndarray
     name: str
 
+    @cached_property
+    def world_bounds(self):
+        low = np.full(3, np.inf)
+        high = np.full(3, -np.inf)
+        for row in range(0, len(self.valid), 128):
+            section = slice(row, row + 128)
+            points = self.xyz[section][self.valid[section]]
+            low = np.minimum(low, points.min(axis=0, initial=np.inf))
+            high = np.maximum(high, points.max(axis=0, initial=-np.inf))
+        return low, high
+
     def flipped(self, row_sign, col_sign):
         return Chart(
             self.xyz[::row_sign, ::col_sign], self.valid[::row_sign, ::col_sign], self.name,
@@ -30,12 +49,16 @@ class Chart:
 
 
 def load_charts(paths):
-    folders = {
-        folder.resolve()
-        for path in paths
-        for folder in ([path] if (path / "geometry_certificate.json").is_file()
-                       else (path / "surfaces").glob("sheet_*"))
-    }
+    folders = set()
+    for path in paths:
+        if (path / "geometry_certificate.json").is_file():
+            folders.add(path.resolve())
+        elif (path / "03_report.json").is_file():
+            report = json.loads((path / "03_report.json").read_text())
+            folders.update((path / "surfaces" / sheet["id"]).resolve()
+                           for sheet in report["sheets"] if sheet["certified"])
+        else:
+            folders.update(folder.resolve() for folder in (path / "surfaces").glob("sheet_*"))
     for folder in sorted(folders):
         certificate = json.loads((folder / "geometry_certificate.json").read_text())
         if certificate["certified"] and certificate["ct_only"]:
@@ -217,6 +240,10 @@ def warp_registration(base, patch, base_uv, patch_uv):
 
 def registrations(base, patch):
     """Vote for chart translations using native XYZ correspondences."""
+    base_low, base_high = base.world_bounds
+    patch_low, patch_high = patch.world_bounds
+    if np.any(base_low > patch_high + MAX_RMS) or np.any(patch_low > base_high + MAX_RMS):
+        return
     patch_rows, patch_cols = np.nonzero(patch.valid[::4, ::4])
     patch_uv = 4 * np.column_stack((patch_rows, patch_cols))
     samples = patch.xyz[tuple(patch_uv.T)]
@@ -313,9 +340,9 @@ def audit(chart):
                 positive_local_jacobian=True, maximum_abs_uv_cosine=shear)
 
 
-def prune_warped_seam(chart):
-    """Remove resampled vertices involved in folds or out-of-range edges."""
-    valid = chart.valid.copy()
+def metric_violations(chart, max_cosine=1.0):
+    unit = module("02_grow_vertical").unit
+    valid = chart.valid
     remove = np.zeros_like(valid)
     for row in range(0, len(valid) - 1, 128):
         start = max(0, row - 8)
@@ -324,13 +351,16 @@ def prune_warped_seam(chart):
         u, w = np.diff(points, axis=1), np.diff(points, axis=0)
         cells = shared_quads(v)
         cross = np.cross(u[:-1], w[:, :-1])
-        reference = ndi.gaussian_filter(np.where(cells[..., None], cross, 0), (2, 2, 0))
+        reference = unit(ndi.gaussian_filter(np.where(cells[..., None], cross, 0), (2, 2, 0)))
         diagonal = points[1:, 1:] - points[:-1, :-1]
         bad_cells = cells & (
-            (np.sum(np.cross(u[:-1], diagonal) * reference, axis=-1) <= 0)
-            | (np.sum(np.cross(diagonal, w[:, :-1]) * reference, axis=-1) <= 0)
+            (np.sum(np.cross(u[:-1], diagonal) * reference, axis=-1) <= 1e-6)
+            | (np.sum(np.cross(diagonal, w[:, :-1]) * reference, axis=-1) <= 1e-6)
         )
         lu, lv = np.linalg.norm(u, axis=-1), np.linalg.norm(w, axis=-1)
+        cosine = np.abs(np.sum(u[:-1] * w[:, :-1], axis=-1)
+                        / np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
+        bad_cells |= cells & (cosine >= max_cosine)
         bad_u = v[:, :-1] & v[:, 1:] & ((lu < 0.45) | (lu > 1.85))
         bad_v = v[:-1] & v[1:] & ((lv < 0.45) | (lv > 1.85))
         core = slice(row - start, min(row + 128, len(valid) - 1) - start)
@@ -343,7 +373,12 @@ def prune_warped_seam(chart):
         last = bad_u[row - start + count]
         local[-1, :-1] |= last
         local[-1, 1:] |= last
-    valid &= ~remove
+    return remove
+
+
+def prune_warped_seam(chart):
+    """Remove resampled vertices involved in folds or out-of-range edges."""
+    valid = chart.valid & ~metric_violations(chart)
     components, count = ndi.label(valid)
     if not count:
         return None
@@ -375,9 +410,85 @@ def surface_normals(chart):
         normals[y, x + 1] += first
         normals[y + 1, x + 1] += first + second
         normals[y + 1, x] += second
-    for row in normals:
-        row /= np.maximum(np.linalg.norm(row, axis=-1, keepdims=True), 1e-8)
+    # A few valid boundary vertices can lack an incident complete quad.
+    # Borrow the nearest oriented normal there, without differentiating padding.
+    missing = np.linalg.norm(normals, axis=-1) < 1e-8
+    if np.any(chart.valid & missing):
+        nearest = ndi.distance_transform_edt(
+            missing, return_distances=False, return_indices=True,
+        )
+        normals[chart.valid & missing] = normals[tuple(nearest[:, chart.valid & missing])]
+    normals /= np.maximum(np.linalg.norm(normals, axis=-1, keepdims=True), 1e-8)
     return normals
+
+
+def relax_welded(chart, cfg, relaxer):
+    geometry = module("03_expand_and_certify")
+    initial = audit(chart)
+    xyz = relaxer.relax_chart(chart.xyz, surface_normals(chart), chart.valid, welded=True)
+    valid = chart.valid.copy()
+    candidate = Chart(xyz, valid, chart.name)
+    metrics = audit(candidate)
+    fraction = 1.0
+    local_backtracking = False
+    if initial and initial["maximum_abs_uv_cosine"] < MAX_UV_COSINE:
+        # Shorten only updates touching a failed metric. A global reduction
+        # would let one sharp fold suppress correction everywhere on the sheet.
+        limit = np.ones(valid.shape, np.float32)
+        delta = xyz - chart.xyz
+        for _ in range(16):
+            retry = metric_violations(candidate, MAX_UV_COSINE)
+            retry |= valid & ~geometry.G.in_bounds(candidate.xyz, cfg)
+            if not retry.any():
+                local_backtracking = True
+                metrics = audit(candidate)
+                break
+            retry = ndi.binary_dilation(retry) & valid
+            limit[retry] *= 0.5
+            candidate.xyz[retry] = chart.xyz[retry] + limit[retry, None] * delta[retry]
+        if local_backtracking:
+            fraction = float(limit[valid].min())
+        else:
+            candidate = Chart(chart.xyz + delta, valid, chart.name)
+            metrics = audit(candidate)
+    # A bounded update protects the overlap if the unconstrained proposal
+    # oversteps a spacing or orientation limit on a sharp CT fold.
+    while (metrics is None or metrics["maximum_abs_uv_cosine"] >= MAX_UV_COSINE
+           or not geometry.G.in_bounds(candidate.xyz[valid], cfg).all()):
+        fraction *= 0.5
+        if fraction < 1 / 256:
+            raise WeldedGeometryError("Whole-chart relaxation failed the welded geometry audit")
+        candidate = Chart(
+            chart.xyz + fraction * (xyz - chart.xyz), valid, chart.name,
+        )
+        metrics = audit(candidate)
+    filled = geometry.fill_interior_holes(
+        candidate.xyz, valid, relaxer.field, cfg, max_vertices=64, max_quads=96,
+    )
+    metrics = audit(candidate)
+    if metrics is None or metrics["maximum_abs_uv_cosine"] >= MAX_UV_COSINE:
+        raise WeldedGeometryError("CT-snapped interior fill failed the welded geometry audit")
+    metrics.update(
+        before_relaxation=initial, arap_strides=[8, 4, 2, 1], update_fraction=fraction,
+        local_backtracking=local_backtracking, interior_fill=filled,
+    )
+    return candidate, metrics
+
+
+def physical_spans(chart):
+    """Longest uninterrupted native arc along each UV axis, in millimeters."""
+    spans = []
+    for xyz, mask in ((chart.xyz, chart.valid), (chart.xyz.swapaxes(0, 1), chart.valid.T)):
+        longest = 0.0
+        for points, valid in zip(xyz, mask):
+            boundaries = np.flatnonzero(np.diff(np.r_[False, valid, False]))
+            edge = np.linalg.norm(np.diff(points, axis=0), axis=-1)
+            prefix = np.r_[0, np.cumsum(np.where(valid[:-1] & valid[1:], edge, 0),
+                                       dtype=np.float64)]
+            longest = max(longest, np.max(prefix[boundaries[1::2] - 1] -
+                                          prefix[boundaries[::2]], initial=0.0))
+        spans.append(longest * VOXEL_MM)
+    return spans
 
 
 def export_obj(path, chart, normals):
@@ -454,6 +565,8 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--patch-dir", type=Path, action="append", default=[],
                         help="Additional pipeline run or certified sheet directory (repeatable)")
+    parser.add_argument("--require-full-sheet", action="store_true",
+                        help="Export only assemblies spanning at least 15 mm and 1800 UV pixels on each axis")
     args = parser.parse_args()
     ensure_environment()
     out = args.output_dir.resolve()
@@ -461,9 +574,26 @@ def main():
         if not (path / "geometry_certificate.json").exists() and not (path / "surfaces").is_dir():
             parser.error(f"Expected a pipeline run or certified sheet directory: {path}")
     charts = list(load_charts([out, *args.patch_dir]))
+    cfg = configuration(out)
+    geometry = module("03_expand_and_certify")
+    relaxer = geometry.Relaxer(geometry.G.S.NativeCT(offline=cfg["offline"]), cfg["fit_iterations"])
     (out / "05_report.json").unlink(missing_ok=True)
     reports = []
-    for chart, joins, metrics in stitch(charts):
+    rejected = []
+    for chart, joins, _ in stitch(charts):
+        print(f"Welded {len(joins)} patches into {chart.valid.shape}; relaxing whole chart", flush=True)
+        try:
+            chart, metrics = relax_welded(chart, cfg, relaxer)
+        except WeldedGeometryError as error:
+            rejected.append(dict(placements=joins, reason=str(error)))
+            continue
+        h, w = chart.valid.shape
+        width_mm, height_mm = physical_spans(chart)
+        target = min(h, w) >= 1800 and min(width_mm, height_mm) >= 15
+        if args.require_full_sheet and not target:
+            rejected.append(dict(placements=joins, uv_shape=[h, w], width_mm=width_mm,
+                                 height_mm=height_mm, reason="Assembly falls short of the size target"))
+            continue
         dest = out / "stitched" / f"assembly_{len(reports) + 1:04d}"
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "stitch_report.json").unlink(missing_ok=True)
@@ -477,18 +607,18 @@ def main():
              "--assembly", str(dest)],
             check=True, env=environment(),
         )
-        h, w = chart.valid.shape
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
-            chart_width_mm=(w - 1) * VOXEL_MM, chart_height_mm=(h - 1) * VOXEL_MM,
-            target_size_reached=15 <= (w - 1) * VOXEL_MM <= 20 and (h - 1) * VOXEL_MM >= 10,
+            uv_width=w, uv_height=h, chart_width_mm=width_mm, chart_height_mm=height_mm,
+            target_size_reached=target,
             ct_only=True, artifacts=str(dest),
         )
         atomic_json(dest / "stitch_report.json", report)
         reports.append(report)
-    atomic_json(out / "05_report.json", dict(ct_only=True, input_patches=len(charts), assemblies=reports))
+    atomic_json(out / "05_report.json", dict(ct_only=True, input_patches=len(charts),
+                                           assemblies=reports, rejected=rejected))
     if not reports:
-        raise RuntimeError("No certified patch pair formed a continuous chart with overlap RMS < 1.5 voxels")
+        raise RuntimeError("No welded chart met the export requirements; inspect 05_report.json")
 
 
 if __name__ == "__main__":

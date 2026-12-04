@@ -9,6 +9,7 @@ import tifffile
 from scipy import ndimage as ndi
 
 from run_pipeline import (
+    NO_PATCH_GEOMETRY,
     atomic_json,
     check,
     configuration,
@@ -25,9 +26,14 @@ class Relaxer:
     def __init__(self, reader, iterations):
         self.field = G.S.RidgeField(reader)
         self.iterations = iterations
-        self.function = library("libhip_sheet_geometry.so").sheet_arap_step
+        lib = library("libhip_sheet_geometry.so")
+        self.function = lib.sheet_arap_step
         self.function.argtypes = [C.c_void_p] * 3 + [
             C.c_int, C.c_int, C.c_float, C.c_int, C.c_float, C.c_void_p,
+        ]
+        self.prolong = lib.sheet_prolong_tangent
+        self.prolong.argtypes = [C.c_void_p] * 3 + [
+            C.c_int, C.c_int, C.c_void_p, C.c_int,
         ]
 
     def snap(self, xyz, normals, valid, search):
@@ -76,6 +82,13 @@ class Relaxer:
         if np.median(alignment[valid]) < 0:
             normals = -normals
         xyz, normals, valid = subdivide(xyz, normals, valid, spacing)
+        return self.relax_chart(xyz, normals, valid), valid
+
+    def relax_chart(self, xyz, normals, valid, *, welded=False):
+        """Relax a unit-sampled chart without imposing the patch width limit."""
+        if welded:
+            xyz = xyz.copy(order="C")
+            mask = np.ascontiguousarray(valid, np.uint8)
         for factor in (8, 4, 2, 1):
             rows = np.arange(0, xyz.shape[0], factor)
             cols = np.arange(0, xyz.shape[1], factor)
@@ -96,22 +109,36 @@ class Relaxer:
                     connected = path.all(axis=1)
                     coarse_valid[:, ci] &= connected
                     coarse_valid[:, ci + 1] &= connected
-            for _ in range(3 if factor > 1 else 12):
-                coarse = xyz[np.ix_(rows, cols)]
-                coarse_n = self.tangent_normals(coarse, normals[np.ix_(rows, cols)])
-                proposed = self.step(coarse, coarse_n, coarse_valid, factor,
-                                     0.35 if factor > 1 else 1.0)
-                delta = proposed - coarse
+            if factor > 1 and not welded:
                 yy = np.interp(np.arange(xyz.shape[0]), rows, np.arange(len(rows)))
                 xx = np.interp(np.arange(xyz.shape[1]), cols, np.arange(len(cols)))
                 iy, ix = np.meshgrid(yy, xx, indexing="ij")
-                prolonged = np.stack([
+            for _ in range(3 if factor > 1 else 12):
+                coarse = xyz[np.ix_(rows, cols)]
+                reference = normals[np.ix_(rows, cols)]
+                if welded:
+                    # Welded masks can have internal gaps and arbitrary padding.
+                    # Smooth directions rather than differentiating padded XYZ.
+                    smooth = ndi.gaussian_filter(
+                        reference * coarse_valid[..., None], (1.5, 1.5, 0),
+                    )
+                    coarse_n = G.unit(reference + G.unit(smooth))
+                else:
+                    coarse_n = self.tangent_normals(coarse, reference)
+                proposed = self.step(coarse, coarse_n, coarse_valid, factor,
+                                     0.35 if factor > 1 else 1.0)
+                delta = proposed - coarse
+                if welded:
+                    check(self.prolong(ptr(xyz), ptr(normals), ptr(mask), *mask.shape,
+                                       ptr(delta), factor))
+                    continue
+                prolonged = delta if factor == 1 else np.stack([
                     ndi.map_coordinates(delta[..., k], [iy, ix], order=1, mode="nearest")
                     for k in range(3)
                 ], axis=-1)
                 xyz += G.S.tangent_part(prolonged, normals) * valid[..., None]
             xyz, normals = self.snap(xyz, normals, valid, 1)
-        return xyz, valid
+        return xyz
 
 
 def subdivide(xyz, normals, valid, spacing):
@@ -286,13 +313,13 @@ def trim_boundary_shear(xyz, valid):
     return valid
 
 
-def fill_interior_holes(xyz, valid, field, cfg):
+def fill_interior_holes(xyz, valid, field, cfg, *, max_vertices=12, max_quads=12):
     """Fit small missing interiors with fixed Dirichlet boundary conditions."""
     labels, _ = ndi.label(~valid, structure=np.ones((3, 3), bool))
     sizes = np.bincount(labels.ravel())
     proposals = []
     for label, bounds in enumerate(ndi.find_objects(labels), start=1):
-        if bounds is None or sizes[label] > 12:
+        if bounds is None or sizes[label] > max_vertices:
             continue
         if any(s.start == 0 or s.stop == n for s, n in zip(bounds, valid.shape)):
             continue
@@ -300,7 +327,7 @@ def fill_interior_holes(xyz, valid, field, cfg):
         local_valid = valid[region]
         hole = labels[region] == label
         new_quads = hole[:-1, :-1] | hole[:-1, 1:] | hole[1:, :-1] | hole[1:, 1:]
-        if new_quads.sum() > 12 or not (local_valid | hole).all():
+        if new_quads.sum() > max_quads or not (local_valid | hole).all():
             continue
 
         chart = xyz[region]
@@ -435,7 +462,8 @@ def main():
         print(f"{sheet['id']}: certified={sheet['certified']}, pixels={valid.sum()}", flush=True)
     atomic_json(out / "03_report.json", dict(ct_only=True, sheets=reports))
     if not any(report["certified"] for report in reports):
-        raise RuntimeError("No charts passed the final geometry certificate; inspect 03_report.json")
+        print("No charts passed the final geometry certificate; inspect 03_report.json", flush=True)
+        raise SystemExit(NO_PATCH_GEOMETRY)
 
 
 if __name__ == "__main__":

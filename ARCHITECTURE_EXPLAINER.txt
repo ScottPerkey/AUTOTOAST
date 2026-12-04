@@ -225,6 +225,18 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
 03 — Circumferential completion, GPU relaxation, holes and certification
 -------------------------------------------------------------------------
 
+The Stage 3 resident HIP entry point holds XYZ, normals, mask, front
+buffers and ARAP workspace on gfx1201 until both fronts and all four
+relaxation levels finish. Python passes the initial chart once and receives
+one final XYZ chart and mask. The native scheduler queues up to 16 march
+steps between progress reads. Tile faults pause the current step before
+it updates the frontier. Python's NativeCT cache reader supplies the
+requested tiles, which remain in VRAM and are reused for the rest of the
+chart. With partial offline tiles, availability bits guard the tensor
+and trilinear footprint. A front vertex reaching unavailable CT becomes
+invalid. An unavailable optional ARAP snap keeps the existing position.
+Cache integrity errors still propagate.
+
 1. March both U boundaries. Project the across-row derivative into the
    tangent plane to estimate V. The predictor direction blends 20%
    transported U with 80% signed unit(V cross n). Apply the same coupled
@@ -253,11 +265,10 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
 4. Open the mask with a radius-seven disk and keep the largest
    four-connected component. Peel vertices touching failed spacing,
    shear or orientation tests, at most 24 times. Clip the mask to ROI.
-   Shared by stages 3 and 5, hole fill labels missing pixels with
-   eight-connectivity. Take small components contained away from the
-   image edge, whose one-pixel padded bounding boxes otherwise have
-   valid data. Stage 3 limits each proposal to 12 vertices and 12 quads,
-   stage 5 to 64 vertices and 96 quads. Compute a local orthonormal frame
+   Stage 3 labels missing pixels with eight-connectivity. Take components
+   of at most 12 vertices and 12 quads away from the image edge, whose
+   one-pixel padded bounding boxes otherwise have valid data. Compute
+   a local orthonormal frame
    by SVD of centered boundary points. For each unknown q_i, solve
      4 q_i - sum_{j interior, j adjacent to i} q_j
            = sum_{j boundary, j adjacent to i} q_j.
@@ -268,7 +279,8 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    hit, the measured and fitted normals have absolute dot >=0.9, all
    vertices are in bounds and the local metric passes using cosine <=0.34.
 5. For each quad use U=b-a, V=d-a, diagonal=c-a and reference n from a
-   sigma-2 Gaussian-smoothed cross field normalized at each quad. Test
+   sigma-2 Gaussian-smoothed cross field of retained quads, normalized
+   at each quad. Test
    (U cross diagonal) dot n and (diagonal cross V) dot n > 1e-6.
    For all valid neighboring edges require lengths in [0.45,1.85].
    Require max |U dot V|/max(||U||||V||,1e-8) < 0.35. Enumerate triangles
@@ -360,27 +372,27 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    Weld to a shared integer UV lattice. On the overlap let a and b be the
    patches' distances to their respective mask boundaries, capped at 32.
    Store P=(a*P_base+b*P_patch)/(a+b) at each common vertex. Extend with
-   available positions where just one patch covers a pixel. A candidate
-   may iteratively prune spacing or orientation failures when it preserves
-   at least 98% of the welded mask. Check the retained overlap again.
-5. After all joins, crop the chart once. Form oriented vertex normals by
-   accumulating area-weighted incident triangle normals and normalizing.
-   Borrow the nearest nonzero normal for valid vertices without a complete
-   incident quad. Run the shared stride 8,4,2,1 ARAP and CT snap on the
-   entire crop with no 2048-column subdivision cap. Use mask-smoothed
-   oriented normals in the local rotation solve and the GPU tangent
-   prolongation given below. Where a valid initial chart's proposal
-   violates a metric or the ROI, locally halve updates touching the failed
-   checks. A fallback tests a common halved step if necessary. The mask
-   remains fixed through this acceptance step. Apply the harmonic fill
-   and re-audit connectivity, metric spacing, positive local Jacobians
-   and max absolute UV cosine <0.35 in overlapping slabs.
-6. Report UV dimensions and longest uninterrupted XYZ polyline length
-   along each UV axis, multiplied by voxel pitch. A required full sheet
-   needs both dimensions >=1800 pixels and both physical extents >=15 mm.
-   These are connected chart extents, measured along the curved CT surface.
-   Reject undersized grid dimensions before relaxation when even the upper
-   bound from the maximum certified spacing falls short.
+   available positions where just one patch covers a pixel.
+5. Before accepting each weld, form area-weighted oriented normals and
+   run the resident stride 8,4,2,1 ARAP and CT snap over the whole merged
+   grid. Use mask-smoothed oriented normals in the local solve and the GPU
+   tangent prolongation below. Halve updates near newly introduced metric
+   violations or ROI exits. HIP then peels spacing outliers and quads
+   with absolute UV cosine above 0.35 at the boundary or in the weld
+   overlap. Nine disjoint vertex colors let the kernel remove only
+   vertices whose four-connected neighbors stay locally connected. A
+   second HIP kernel proposes harmonic interpolation of a missing vertex
+   enclosed on four sides. A proposal restores one to four quads and
+   cannot share a newly completed quad with another proposal. It tests spacing, shear and
+   orientation before the caller verifies the CT ridge and ROI.
+   Require at least 98% mask retention, a verified retained overlap, and
+   a final audit of connectivity, spacing, positive Jacobians and
+   maximum absolute UV cosine <=0.35.
+6. Crop to the retained mask and report UV size and the longest
+   uninterrupted polyline along each UV axis. Sum the Euclidean distances
+   between consecutive valid XYZ points and multiply by the native voxel
+   pitch. A required full sheet needs each axis to reach 1800 pixels
+   and 15 mm of measured 3D arc length.
    Z bounds [6000,12144) span 6144 voxel pitches, or 14.739456 mm along
    the world Z axis. Reaching 15 mm depends on the traced surface arc and
    actual recoverable coverage. At one voxel per interval, 15 mm takes
@@ -609,3 +621,36 @@ The final 05_report.json measured 2.62x for large nearest correspondence,
 0.65x for the small correspondence case, 2.85x for overlap RMS and outlier
 pruning, and 6.71x for fused CT sampling on eight tiles and 6,151 valid UV
 pixels. These are sampled operation timings on gfx1201.
+
+GFX1201 RESIDENT STAGE 3 BENCHMARK
+---------------------------------
+
+The offline run used the Stage 2 inputs saved under
+outputs/recto_15mm_verify/patches/z6000_8048_y4800_7800_x7500_10500.
+Both executions used the same six inputs, 1024 expansion steps and 96
+fit iterations. End-to-end Stage 3 wall time, including certification
+and serialization, fell from 167.090 s at 9ce3a97 to 61.193 s (2.73x).
+Both runs certified six charts. The resident call took 35.193 s across
+the six charts. The cached window's 03_report.json records the benchmark
+and points to the isolated rerun's report.
+
+GFX1201 POST-ARAP STITCH VERIFICATION
+--------------------------------------
+
+The strict offline verification reused 20 windows and 93 certified charts.
+All 20 welds failed the post-ARAP geometry or retention checks. The run
+exported zero full sheets. A registration-only scan found 20 placements across seven disjoint
+pairs, each within a single Z window. Across all 20 placements, the
+largest shorter-axis bound was 1702 samples before cleanup. The
+certified edge limit gives a physical upper bound of
+(1702 - 1) * 1.85 * 0.002399 = 7.54929315 mm on that axis. The
+existing registration and cached charts therefore fall short of both
+full-sheet thresholds even before the final geometry audit.
+
+The three-chart cached CT smoke test passed the geometry audit for a
+620 x 370 assembly. The OBJ contains 220,223 positions and 434,828
+faces. All 65 TIFFs are 620 x 370 and the stitched PNG is 1860 x 370.
+Synthetic HIP checks also covered one through four restored quads,
+shear pruning with a protected narrow bridge, and arc length on an
+oblique XYZ grid. The clean six-library build and compilation of
+pipeline/*.py passed.

@@ -15,6 +15,10 @@ int stitch_overlap(const float *a, const float *b, int count, float cutoff,
 int stitch_resample(const float *source, const uint8_t *mask, int sh, int sw,
                     const double *correction, int ch, int cw, const double *affine,
                     int h, int w, float *xyz, uint8_t *valid);
+/* Peel non-bridging boundary/seam vertices. Each nonzero pinhole entry counts
+   its proposed quads, which the caller enables after verifying CT support. */
+int stitch_clean(float *xyz, uint8_t *valid, const uint8_t *seam,
+                 uint8_t *pinhole, int h, int w, float cosine);
 #ifdef __cplusplus
 }
 #endif

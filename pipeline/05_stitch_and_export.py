@@ -93,6 +93,7 @@ class StitchHIP:
         self.lib.stitch_nearest.argtypes = [p, p, i, p, i, f, p]
         self.lib.stitch_overlap.argtypes = [p, p, i, f, p, p, p]
         self.lib.stitch_resample.argtypes = [p, p, i, i, p, i, i, p, i, i, p, p]
+        self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f]
         self.benchmarks = {}
         self.joins = Counter(attempted=0, rejected_geometry=0, accepted=0)
 
@@ -392,24 +393,29 @@ def audit(chart):
     # Every slab includes the preceding/following eight rows, so all internal
     # seam cells participate and the Gaussian reference has full support.
     for row in range(0, len(chart.valid) - 1, 128):
-        region = slice(max(0, row - 8), row + 137)
-        valid = chart.valid[region]
-        if not shared_quads(valid).any():
-            continue
-        result = geometry.geometry_metrics(chart.xyz[region], valid, mask_reference=True)
-        if not result["unit_spacing_pass"] or not result["positive_local_jacobian"]:
+        start, stop = max(0, row - 8), min(len(chart.valid) - 1, row + 128)
+        region = slice(start, stop + 9)
+        result = geometry.geometry_metrics(
+            chart.xyz[region], chart.valid[region], mask_reference=True,
+            quad_rows=(row - start, stop - start),
+        )
+        quads = result["valid_quads"]
+        if ((result["valid_edges"] and not result["unit_spacing_pass"])
+                or (quads and not result["positive_local_jacobian"])):
             return None
-        minimum = min(minimum, result["spacing_min"])
-        maximum = max(maximum, result["spacing_max"])
-        shear = max(shear, result["maximum_abs_uv_cosine"])
-        valid_quads += int(shared_quads(chart.valid[row:row + 129]).sum())
+        if result["valid_edges"]:
+            minimum = min(minimum, result["spacing_min"])
+            maximum = max(maximum, result["spacing_max"])
+        if quads:
+            shear = max(shear, result["maximum_abs_uv_cosine"])
+        valid_quads += quads
     if not valid_quads or ndi.label(chart.valid)[1] != 1:
         return None
     return dict(valid_quads=valid_quads, spacing_min=minimum, spacing_max=maximum,
                 positive_local_jacobian=True, maximum_abs_uv_cosine=shear)
 
 
-def metric_violations(chart, max_cosine=1.0):
+def metric_violations(chart, max_cosine):
     unit = module("02_grow_vertical").unit
     valid = chart.valid
     remove = np.zeros_like(valid)
@@ -429,7 +435,7 @@ def metric_violations(chart, max_cosine=1.0):
         lu, lv = np.linalg.norm(u, axis=-1), np.linalg.norm(w, axis=-1)
         cosine = np.abs(np.sum(u[:-1] * w[:, :-1], axis=-1)
                         / np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
-        bad_cells |= cells & (cosine >= max_cosine)
+        bad_cells |= cells & (cosine > max_cosine)
         bad_u = v[:, :-1] & v[:, 1:] & ((lu < 0.45) | (lu > MAX_CERTIFIED_SPACING))
         bad_v = v[:-1] & v[1:] & ((lv < 0.45) | (lv > MAX_CERTIFIED_SPACING))
         core = slice(row - start, min(row + 128, len(valid) - 1) - start)
@@ -443,28 +449,6 @@ def metric_violations(chart, max_cosine=1.0):
         local[-1, :-1] |= last
         local[-1, 1:] |= last
     return remove
-
-
-def prune_seam(chart):
-    """Repair a weld under the existing 98% retention and geometry limits."""
-    valid = chart.valid.copy()
-    minimum = 0.98 * valid.sum()
-    for _ in range(8):
-        candidate = Chart(chart.xyz, valid, chart.name)
-        invalid = metric_violations(candidate)
-        valid &= ~invalid
-        components, count = ndi.label(valid)
-        if count == 1 and not invalid.any():
-            return candidate
-        if not count:
-            return None
-        sizes = np.bincount(components.ravel())
-        sizes[0] = 0
-        largest = sizes.argmax()
-        if sizes[largest] < minimum:
-            return None
-        valid = components == largest
-    return Chart(chart.xyz, valid, chart.name)
 
 
 def crop(chart):
@@ -499,56 +483,92 @@ def surface_normals(chart):
     return normals
 
 
-def relax_welded(chart, cfg, relaxer):
+def relax_welded(chart, seam, cfg, relaxer, hip):
     geometry = module("03_expand_and_certify")
-    initial = audit(chart)
-    xyz = relaxer.relax_chart(chart.xyz, surface_normals(chart), chart.valid, welded=True)
-    valid = chart.valid.copy()
-    candidate = Chart(xyz, valid, chart.name)
+    normals = surface_normals(chart)
+    proposed, _ = relaxer.relax_chart(chart.xyz, normals, chart.valid, cfg, welded=True)
+    delta = proposed - chart.xyz
+    valid = chart.valid
+    # Keep the full update unless it introduces defects where the input was
+    # sound. Existing defects still receive the full ARAP correction.
+    limit = np.ones(valid.shape, np.float32)
+    original_bad = metric_violations(chart, MAX_UV_COSINE)
+    candidate = Chart(proposed.copy(order="C"), valid, chart.name)
+    for _ in range(12):
+        retry = metric_violations(candidate, MAX_UV_COSINE) & ~original_bad
+        retry |= valid & ~geometry.G.in_bounds(candidate.xyz, cfg)
+        if not retry.any():
+            break
+        retry = ndi.binary_dilation(retry) & valid
+        limit[retry] *= 0.5
+        candidate.xyz[retry] = chart.xyz[retry] + limit[retry, None] * delta[retry]
+
+    # Try the locally shortened update first. A uniform reduction handles
+    # defects that propagate as neighboring vertices move by different amounts.
+    minimum = float(limit[valid].min())
+    for fraction in (None, 0.125, 0.015625, 1 / 512, 1 / 4096):
+        if fraction is not None:
+            candidate = Chart(chart.xyz + fraction * delta, valid, chart.name)
+        try:
+            candidate, metrics = clean_weld(candidate, valid, seam, cfg, relaxer, hip)
+        except WeldedGeometryError as error:
+            failure = error
+            continue
+        metrics.update(arap_strides=[8, 4, 2, 1],
+                       update_fraction=minimum if fraction is None else fraction,
+                       local_backtracking=fraction is None)
+        return candidate, metrics
+    raise failure
+
+
+def clean_weld(candidate, valid, seam, cfg, relaxer, hip):
+    geometry = module("03_expand_and_certify")
+    mask = np.ascontiguousarray(valid & geometry.G.in_bounds(candidate.xyz, cfg))
+    fill = np.empty(mask.shape, np.uint8)
+    seam = np.ascontiguousarray(seam)
+    check(hip.lib.stitch_clean(ptr(candidate.xyz), ptr(mask), ptr(seam), ptr(fill),
+                               *mask.shape, MAX_UV_COSINE))
+    components, count = ndi.label(mask)
+    if count > 1:
+        sizes = np.bincount(components.ravel())
+        sizes[0] = 0
+        mask &= components == sizes.argmax()
+    if mask.sum() < 0.98 * valid.sum():
+        raise WeldedGeometryError("Post-ARAP cleanup retained less than 98% of the welded mask")
+
+    # Recheck the four-connected rim after removing any source fragments.
+    rim = ndi.generate_binary_structure(2, 1)
+    rim[1, 1] = False
+    rows, cols = np.nonzero(
+        (fill > 0) & (ndi.convolve(mask.astype(np.uint8), rim, mode="constant") == 4)
+    )
+    # Verify the proposal against CT while keeping its geometry-tested XYZ.
+    points = candidate.xyz[rows, cols]
+    left, right = candidate.xyz[rows, cols - 1], candidate.xyz[rows, cols + 1]
+    up, down = candidate.xyz[rows - 1, cols], candidate.xyz[rows + 1, cols]
+    reference = geometry.G.unit(np.cross(right - left, down - up))
+    snapped, measured, strength = relaxer.field.query(points, reference, 0.75)
+    supported = ((strength > 0) & ((measured * reference).sum(axis=1) >= 0.9)
+                 & (np.linalg.norm(snapped - points, axis=1) <= 0.75)
+                 & geometry.G.in_bounds(points, cfg))
+    candidate.valid = mask
+    mask[rows[supported], cols[supported]] = True
     metrics = audit(candidate)
-    fraction = 1.0
-    local_backtracking = False
-    if initial and initial["maximum_abs_uv_cosine"] < MAX_UV_COSINE:
-        # Shorten only updates touching a failed metric. A global reduction
-        # would let one sharp fold suppress correction everywhere on the sheet.
-        limit = np.ones(valid.shape, np.float32)
-        delta = xyz - chart.xyz
-        for _ in range(16):
-            retry = metric_violations(candidate, MAX_UV_COSINE)
-            retry |= valid & ~geometry.G.in_bounds(candidate.xyz, cfg)
-            if not retry.any():
-                local_backtracking = True
-                metrics = audit(candidate)
-                break
-            retry = ndi.binary_dilation(retry) & valid
-            limit[retry] *= 0.5
-            candidate.xyz[retry] = chart.xyz[retry] + limit[retry, None] * delta[retry]
-        if local_backtracking:
-            fraction = float(limit[valid].min())
-        else:
-            candidate = Chart(chart.xyz + delta, valid, chart.name)
-            metrics = audit(candidate)
-    # A bounded update protects the overlap if the unconstrained proposal
-    # oversteps a spacing or orientation limit on a sharp CT fold.
-    while (metrics is None or metrics["maximum_abs_uv_cosine"] >= MAX_UV_COSINE
-           or not geometry.G.in_bounds(candidate.xyz[valid], cfg).all()):
-        fraction *= 0.5
-        if fraction < 1 / 256:
-            raise WeldedGeometryError("Whole-chart relaxation failed the welded geometry audit")
-        candidate = Chart(
-            chart.xyz + fraction * (xyz - chart.xyz), valid, chart.name,
-        )
+    if (metrics is None or metrics["maximum_abs_uv_cosine"] > MAX_UV_COSINE) and supported.any():
+        mask[rows[supported], cols[supported]] = False
+        supported[:] = False
         metrics = audit(candidate)
-    filled = geometry.fill_interior_holes(
-        candidate.xyz, valid, relaxer.field, cfg, max_vertices=64, max_quads=96,
-    )
-    metrics = audit(candidate)
-    if metrics is None or metrics["maximum_abs_uv_cosine"] >= MAX_UV_COSINE:
-        raise WeldedGeometryError("CT-snapped interior fill failed the welded geometry audit")
-    metrics.update(
-        before_relaxation=initial, arap_strides=[8, 4, 2, 1], update_fraction=fraction,
-        local_backtracking=local_backtracking, interior_fill=filled,
-    )
+    if metrics is None:
+        raise WeldedGeometryError("Post-ARAP geometry failed spacing, orientation or connectivity")
+    if metrics["maximum_abs_uv_cosine"] > MAX_UV_COSINE:
+        raise WeldedGeometryError(
+            f"Post-ARAP maximum UV cosine {metrics['maximum_abs_uv_cosine']:.6f} exceeds {MAX_UV_COSINE}"
+        )
+    rows, cols = rows[supported], cols[supported]
+    quads = sum(int(mask[rows + dy, cols + dx].sum())
+                for dy in (-1, 1) for dx in (-1, 1))
+    metrics.update(pruned_boundary_seam_vertices=int(valid.sum() - mask.sum()) + len(rows),
+                   interior_fill=dict(holes=len(rows), quads=quads))
     return candidate, metrics
 
 
@@ -559,7 +579,7 @@ def physical_spans(chart):
         longest = 0.0
         for points, valid in zip(xyz, mask):
             boundaries = np.flatnonzero(np.diff(np.r_[False, valid, False]))
-            edge = np.linalg.norm(np.diff(points, axis=0), axis=-1)
+            edge = np.linalg.norm(np.diff(points.astype(np.float64), axis=0), axis=-1)
             prefix = np.r_[0, np.cumsum(np.where(valid[:-1] & valid[1:], edge, 0),
                                        dtype=np.float64)]
             longest = max(longest, np.max(prefix[boundaries[1::2] - 1] -
@@ -587,7 +607,7 @@ def export_obj(path, chart, normals):
             np.savetxt(obj, np.repeat(triangles, 3, axis=1), fmt="f %d/%d/%d %d/%d/%d %d/%d/%d")
 
 
-def stitch(charts, hip):
+def stitch(charts, hip, cfg, relaxer, rejected):
     """Greedily extend each component using the largest verified overlaps."""
     pending = sorted(charts, key=lambda c: -int(c.valid.sum()))
     while pending:
@@ -604,33 +624,36 @@ def stitch(charts, hip):
             for i, patch, offset, metrics in matches:
                 hip.joins["attempted"] += 1
                 joined = merge(base, patch, offset)
-                geometry = audit(joined)
-                if not geometry:
-                    cleaned = prune_seam(joined)
-                    if cleaned is not None:
-                        geometry = audit(cleaned)
-                        if geometry:
-                            shift = -np.minimum(0, offset)
-                            a = overlap_slices(cleaned.valid.shape, base.valid.shape, shift)[0]
-                            b = overlap_slices(cleaned.valid.shape, patch.valid.shape, shift + offset)[0]
-                            kept_base = Chart(base.xyz, base.valid & cleaned.valid[a], base.name)
-                            kept_patch = Chart(patch.xyz, patch.valid & cleaned.valid[b], patch.name)
-                            retained = overlap_metrics(kept_base, kept_patch, offset, hip)
-                            if retained is None:
-                                hip.joins["rejected_geometry"] += 1
-                                continue
-                            metrics.update(retained)
-                            metrics["pruned_seam_vertices"] = int(joined.valid.sum() - cleaned.valid.sum())
-                            joined = cleaned
-                if geometry:
-                    hip.joins["accepted"] += 1
-                    metrics["offset_vu"] = (origin + offset).tolist()
-                    placements.append(dict(patch=patch.name, **metrics))
-                    origin += np.minimum(0, offset)
-                    base = joined
-                    pending.pop(i)
-                    break
-                hip.joins["rejected_geometry"] += 1
+                shift = -np.minimum(0, offset)
+                a = overlap_slices(joined.valid.shape, base.valid.shape, shift)[0]
+                b = overlap_slices(joined.valid.shape, patch.valid.shape, shift + offset)[0]
+                seam = np.zeros_like(joined.valid)
+                overlap_a, overlap_b = overlap_slices(base.valid.shape, patch.valid.shape, offset)
+                seam[a][overlap_a] = base.valid[overlap_a] & patch.valid[overlap_b]
+                seam = ndi.binary_dilation(seam, iterations=2)
+                print(f"Relaxing candidate weld of {len(placements) + 1} patches "
+                      f"on {joined.valid.shape}", flush=True)
+                try:
+                    joined, geometry = relax_welded(joined, seam, cfg, relaxer, hip)
+                    kept_base = Chart(base.xyz, base.valid & joined.valid[a], base.name)
+                    kept_patch = Chart(patch.xyz, patch.valid & joined.valid[b], patch.name)
+                    retained = overlap_metrics(kept_base, kept_patch, offset, hip)
+                    if retained is None:
+                        raise WeldedGeometryError("Post-ARAP cleanup lost the verified overlap")
+                except WeldedGeometryError as error:
+                    rejected.append(dict(patch=patch.name, base=base.name,
+                                         uv_shape=list(joined.valid.shape), reason=str(error)))
+                    print(f"Rejected weld: {error}", flush=True)
+                    hip.joins["rejected_geometry"] += 1
+                    continue
+                hip.joins["accepted"] += 1
+                metrics.update(retained)
+                metrics["offset_vu"] = (origin + offset).tolist()
+                placements.append(dict(patch=patch.name, **metrics))
+                origin += np.minimum(0, offset)
+                base = joined
+                pending.pop(i)
+                break
             else:
                 break
         if len(placements) > 1:
@@ -663,31 +686,18 @@ def main():
     reports = []
     rejected = []
     hip = StitchHIP()
-    for chart, joins, _ in stitch(charts, hip):
-        h, w = chart.valid.shape
-        # ARAP preserves grid dimensions. A certified interval cannot be
-        # longer than the spacing bound, including after interior hole fill.
-        physical_upper_bound = (min(h, w) - 1) * MAX_CERTIFIED_SPACING * VOXEL_MM
-        if args.require_full_sheet and (min(h, w) < 1800 or physical_upper_bound < 15):
-            width_mm, height_mm = physical_spans(chart)
-            rejected.append(dict(
-                placements=joins, uv_shape=[h, w], width_mm=width_mm, height_mm=height_mm,
-                pre_relaxation=True, shorter_axis_upper_bound_mm=physical_upper_bound,
-                reason="Assembly cannot reach the size target within certified spacing",
-            ))
-            continue
-        print(f"Welded {len(joins)} patches into {chart.valid.shape}; relaxing whole chart", flush=True)
-        try:
-            chart, metrics = relax_welded(chart, cfg, relaxer)
-        except WeldedGeometryError as error:
-            rejected.append(dict(placements=joins, reason=str(error)))
-            continue
+    for chart, joins, metrics in stitch(charts, hip, cfg, relaxer, rejected):
         h, w = chart.valid.shape
         width_mm, height_mm = physical_spans(chart)
         target = min(h, w) >= 1800 and min(width_mm, height_mm) >= 15
         if args.require_full_sheet and not target:
+            print(f"Assembly {w} × {h} px spans {width_mm:.3f} × {height_mm:.3f} mm",
+                  flush=True)
             rejected.append(dict(placements=joins, uv_shape=[h, w], width_mm=width_mm,
-                                 height_mm=height_mm, reason="Assembly falls short of the size target"))
+                                 height_mm=height_mm, geometry=metrics,
+                                 shorter_axis_upper_bound_mm=(min(h, w) - 1)
+                                 * MAX_CERTIFIED_SPACING * VOXEL_MM,
+                                 reason="Assembly falls short of the size target"))
             continue
         dest = out / "stitched" / f"assembly_{len(reports) + 1:04d}"
         dest.mkdir(parents=True, exist_ok=True)

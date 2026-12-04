@@ -1,0 +1,628 @@
+// Included by hip_sheet_geometry.hip to share the device ridge and ARAP solvers.
+struct TileDirectory {
+  int3 first, shape;
+  float3 volume, low, high;
+  int *index, *requests, *missing;
+  uint8_t **slabs;
+  uint8_t *availability;
+};
+
+enum { tile_w = 84, tile_h = 84, tile_d = 52,
+       tile_bytes = tile_w * tile_h * tile_d, slab_tiles = 32 };
+
+static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
+                                       float search, float3 &snapped,
+                                       float3 &normal, float &strength) {
+  snapped = p;
+  normal = n;
+  strength = 0;
+  // Samples outside the configured chart region cannot become valid front
+  // vertices. In particular, dead endpoints may continue to drift there.
+  if (!(p.x >= ct.low.x && p.y >= ct.low.y && p.z >= ct.low.z &&
+        p.x < ct.high.x && p.y < ct.high.y && p.z < ct.high.z))
+    return;
+  if (!(p.x >= 10 && p.y >= 10 && p.z >= 10 &&
+        p.x < ct.volume.x-10 && p.y < ct.volume.y-10 && p.z < ct.volume.z-10))
+    return;
+  int x = (int)(p.x / 64), y = (int)(p.y / 64), z = (int)(p.z / 32);
+  int ix = x-ct.first.x, iy = y-ct.first.y, iz = z-ct.first.z;
+  if (ix < 0 || iy < 0 || iz < 0 ||
+      ix >= ct.shape.x || iy >= ct.shape.y || iz >= ct.shape.z) return;
+  int id = (iz*ct.shape.y+iy)*ct.shape.x+ix;
+  int slot = atomicAdd(ct.index+id, 0);
+  if (slot < 0) {
+    if (slot == -1 && atomicCAS(ct.index+id, -1, -2) == -1)
+      ct.requests[atomicAdd(ct.missing, 1)] = id;
+    return;
+  }
+  const uint8_t *tile = ct.slabs[slot/slab_tiles] + (slot%slab_tiles)*tile_bytes;
+  float3 origin = make_float3(x*64-10, y*64-10, z*32-10);
+  uint8_t available = ct.availability[id];
+  if (available != 255) {
+    // An unused corner of a haloed tile can lie outside the cached CT.
+    // Guard the complete tensor and interpolation footprint.
+    float radius = search+4.5f;
+    int x0 = (int)fmaxf(0,origin.x)/128, y0 = (int)fmaxf(0,origin.y)/128;
+    int z0 = (int)fmaxf(0,origin.z)/128;
+    for (int iz = (int)(p.z-radius)/128; iz <= ((int)(p.z+radius)+1)/128; ++iz)
+      for (int iy = (int)(p.y-radius)/128; iy <= ((int)(p.y+radius)+1)/128; ++iy)
+        for (int ix = (int)(p.x-radius)/128; ix <= ((int)(p.x+radius)+1)/128; ++ix)
+          if (!(available & (1 << (4*(iz-z0)+2*(iy-y0)+ix-x0)))) {
+            strength = -1;
+            return;
+          }
+  }
+  find_ridge(tile,tile_d,tile_h,tile_w,add(p,mul(origin,-1)),n,search,
+             snapped,normal,strength);
+  snapped = add(snapped,origin);
+}
+
+template <typename T> struct ResidentBuffer {
+  T *data = nullptr;
+  ~ResidentBuffer() { if (data) (void)hipFree(data); }
+  hipError_t alloc(size_t count) { return hipMalloc(&data, count*sizeof(T)); }
+  hipError_t upload(const T *host, size_t count) {
+    return hipMemcpy(data, host, count*sizeof(T), hipMemcpyHostToDevice);
+  }
+  hipError_t download(T *host, size_t count) {
+    return hipMemcpy(host, data, count*sizeof(T), hipMemcpyDeviceToHost);
+  }
+};
+
+#define RES_TRY(call) do { hipError_t error = (call); if (error != hipSuccess) return error; } while (0)
+
+static __global__ void publish_tiles(TileDirectory ct, const uint8_t *available,
+                                     int count, int first) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i < count) {
+    int id = ct.requests[i];
+    ct.index[id] = first+i;
+    ct.availability[id] = available[i];
+  }
+}
+
+struct ResidentCT {
+  TileDirectory device{};
+  ResidentBuffer<int> index, requests, missing;
+  ResidentBuffer<uint8_t> availability, pending_availability;
+  ResidentBuffer<uint8_t *> slab_directory;
+  std::vector<uint8_t *> slabs;
+  int used = 0;
+  int capacity = 0;
+  sheet_load_tiles load;
+  ~ResidentCT() { for (auto slab : slabs) (void)hipFree(slab); }
+
+  hipError_t init(const int *bounds, const int *volume, sheet_load_tiles loader) {
+    load = loader;
+    device.volume = make_float3(volume[0], volume[1], volume[2]);
+    device.low = make_float3(bounds[0], bounds[1], bounds[2]);
+    device.high = make_float3(bounds[3], bounds[4], bounds[5]);
+    int first[3], shape[3];
+    for (int a = 0; a < 3; ++a) {
+      int core = a == 2 ? 32 : 64;
+      first[a] = max(0,bounds[a])/core;
+      shape[a] = (min(volume[a],bounds[a+3])-1)/core-first[a]+1;
+      if (shape[a] <= 0) return hipErrorInvalidValue;
+    }
+    device.first = make_int3(first[0], first[1], first[2]);
+    device.shape = make_int3(shape[0], shape[1], shape[2]);
+    size_t size = (size_t)shape[0]*shape[1]*shape[2];
+    if (size > INT32_MAX) return hipErrorInvalidValue;
+    capacity = (int)size;
+    RES_TRY(index.alloc(size));
+    RES_TRY(requests.alloc(size));
+    RES_TRY(missing.alloc(1));
+    RES_TRY(availability.alloc(size));
+    RES_TRY(pending_availability.alloc(size));
+    RES_TRY(slab_directory.alloc((size+slab_tiles-1)/slab_tiles));
+    device.index = index.data;
+    device.requests = requests.data;
+    device.missing = missing.data;
+    device.slabs = slab_directory.data;
+    device.availability = availability.data;
+    RES_TRY(hipMemset(index.data, 0xff, size*sizeof(int)));
+    return hipMemset(missing.data, 0, sizeof(int));
+  }
+
+  hipError_t service(int count) {
+    if (!count) return hipSuccess;
+    if (count < 0 || count > capacity-used) return hipErrorInvalidValue;
+    std::vector<int> ids(count);
+    std::vector<uint8_t> available(count);
+    RES_TRY(requests.download(ids.data(), count));
+    std::vector<int> keys(3*slab_tiles);
+    std::vector<uint8_t> tiles((size_t)slab_tiles*tile_bytes);
+    int first_slot = used;
+    for (int begin = 0; begin < count;) {
+      int offset = used%slab_tiles;
+      if (!offset) {
+        uint8_t *slab;
+        RES_TRY(hipMalloc(&slab, (size_t)slab_tiles*tile_bytes));
+        slabs.push_back(slab);
+        RES_TRY(hipMemcpy(device.slabs+used/slab_tiles, &slab,
+                           sizeof(slab), hipMemcpyHostToDevice));
+      }
+      int n = min(count-begin, slab_tiles-offset);
+      for (int i = 0; i < n; ++i) {
+        int id = ids[begin+i];
+        keys[3*i] = id%device.shape.x + device.first.x;
+        id /= device.shape.x;
+        keys[3*i+1] = id%device.shape.y + device.first.y;
+        keys[3*i+2] = id/device.shape.y + device.first.z;
+      }
+      if (load(keys.data(), n, tiles.data(), available.data()+begin)) return hipErrorUnknown;
+      RES_TRY(hipMemcpy(slabs.back()+offset*tile_bytes, tiles.data(),
+                         (size_t)n*tile_bytes, hipMemcpyHostToDevice));
+      used += n;
+      begin += n;
+    }
+    RES_TRY(pending_availability.upload(available.data(), count));
+    publish_tiles<<<(count-1)/128+1,128>>>(device,pending_availability.data,count,first_slot);
+    RES_TRY(hipGetLastError());
+    return hipMemsetAsync(missing.data, 0, sizeof(int));
+  }
+};
+
+struct ChartGrid {
+  float3 *xyz, *normal;
+  uint8_t *valid;
+  int h, w;
+};
+
+static __device__ float3 subtract(float3 a, float3 b) {
+  return add(a,mul(b,-1));
+}
+
+static __device__ float3 difference_axis(const float3 *p, int index, int count, int stride) {
+  int before = max(0,index-1), after = min(count-1,index+1);
+  return mul(subtract(p[after*stride],p[before*stride]), after-before == 2 ? 0.5f : 1);
+}
+
+static __device__ float3 smooth_line(const float3 *p, int i, int count, int stride,
+                                     float sigma, int radius, bool reflect = false) {
+  float3 sum = make_float3(0,0,0);
+  float total = 0;
+  for (int d = -radius; d <= radius; ++d) {
+    int j = i+d;
+    if (reflect) while (j < 0 || j >= count) j = j < 0 ? -j-1 : 2*count-j-1;
+    j = min(max(j,0),count-1);
+    float weight = expf(-0.5f*d*d/(sigma*sigma));
+    sum = add(sum,mul(p[j*stride],weight));
+    total += weight;
+  }
+  return mul(sum,1/total);
+}
+
+struct Front {
+  float3 *point, *previous, *normal, *smooth, *along, *predict, *spring;
+  float3 *measured, *next, *next_normal;
+  float *shift, *diagonal, *correction;
+  uint8_t *live, *hit, *next_live;
+  int *gap;
+};
+
+struct MarchState {
+  int step, left, right, hits, threshold, stopped, blocked;
+};
+
+static __global__ void align_seed(ChartGrid grid, int *signs) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= grid.h*grid.w || !grid.valid[i]) return;
+  int y = i/grid.w, x = i%grid.w;
+  float3 u = difference_axis(grid.xyz+y*grid.w,x,grid.w,1);
+  float3 v = difference_axis(grid.xyz+x,y,grid.h,grid.w);
+  atomicAdd(signs + (dot(cross(u,v),grid.normal[i]) < 0), 1);
+}
+
+static __global__ void init_front(ChartGrid seed, Front row, int sign,
+                                   MarchState *state, int *counts) {
+  int y = blockIdx.x*blockDim.x+threadIdx.x, x = sign < 0 ? 0 : seed.w-1;
+  if (y >= seed.h) return;
+  int i = y*seed.w+x;
+  row.point[y] = seed.xyz[i];
+  row.previous[y] = seed.xyz[i-sign];
+  row.normal[y] = seed.normal[i];
+  row.live[y] = seed.valid[i] && seed.valid[i-sign];
+  row.gap[y] = 0;
+  if (seed.valid[i]) atomicAdd(counts,1);
+  if (!y) {
+    state->step = state->stopped = state->hits = state->blocked = 0;
+  }
+}
+
+static __global__ void front_threshold(MarchState *state, const int *count) {
+  state->threshold = max(2,*count/4);
+}
+
+static __device__ bool advancing(const MarchState *state, TileDirectory ct, int budget) {
+  return !state->stopped && state->step < budget && !*ct.missing;
+}
+
+static __global__ void smooth_front(Front row, int h, MarchState *state, TileDirectory ct,
+                                    int budget) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i < h && advancing(state,ct,budget))
+    row.smooth[i] = smooth_line(row.point,i,h,1,1.5f,6);
+}
+
+static __global__ void predict_front(Front row, int h, float length,
+                                     MarchState *state, TileDirectory ct, int budget) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= h || !advancing(state,ct,budget)) return;
+  float3 n = row.normal[i], tangent = unit(subtract(row.point[i],row.previous[i]));
+  float3 v = unit(project(difference_axis(row.point,i,h,1),n));
+  float3 azimuth = unit(cross(v,n));
+  float orient = dot(azimuth,tangent);
+  float3 transverse = unit(project(tangent,v));
+  float3 direction = unit(add(mul(transverse,0.2f),mul(azimuth,0.8f*((orient>0)-(orient<0)))));
+  float3 front = unit(project(difference_axis(row.smooth,i,h,1),n));
+  tangent = unit(cross(front,n));
+  if (dot(tangent,direction) < 0) tangent = mul(tangent,-1);
+  tangent = unit(add(mul(tangent,0.55f),mul(unit(project(direction,n)),0.45f)));
+  row.along[i] = front;
+  row.predict[i] = add(row.point[i],mul(tangent,length));
+}
+
+static __global__ void front_springs(Front row, int h, MarchState *state, TileDirectory ct,
+                                     int budget) {
+  if (!advancing(state,ct,budget)) return;
+  float previous = 0;
+  // Thomas elimination of the regularized one-dimensional spring system.
+  for (int i = 0; i < h; ++i) {
+    float e = i+1 == h ? 0 : 1-dot(subtract(row.predict[i+1],row.predict[i]),
+                                      unit(add(row.along[i],row.along[i+1])));
+    float diagonal = i == 0 || i+1 == h ? 1.08f : 2.08f;
+    float rhs = previous-e;
+    if (i) {
+      diagonal -= row.diagonal[i-1];
+      rhs += row.shift[i-1];
+    }
+    row.diagonal[i] = 1/diagonal;
+    row.shift[i] = rhs/diagonal;
+    previous = e;
+  }
+  for (int i = h-2; i >= 0; --i)
+    row.shift[i] += row.diagonal[i]*row.shift[i+1];
+}
+
+static __global__ void apply_front_springs(Front row, int h, MarchState *state,
+                                           TileDirectory ct, int budget) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i < h && advancing(state,ct,budget))
+    row.spring[i] = add(row.predict[i],mul(row.along[i],fminf(0.2f,fmaxf(-0.2f,row.shift[i]))));
+}
+
+static __device__ float3 limit_turn(float3 old, float3 n) {
+  n = unit(n);
+  if (dot(old,n) < 0) n = mul(n,-1);
+  float angle = acosf(fminf(1,fmaxf(-1,dot(old,n))));
+  float scale = fminf(1,0.348166f/fmaxf(angle,1e-7f));
+  return unit(add(mul(old,1-scale),mul(n,scale)));
+}
+
+static __global__ void sample_front(Front row, int h, MarchState *state, TileDirectory ct,
+                                    int budget) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  // All rows must report their tile faults even after another row misses.
+  if (i >= h || state->stopped || state->step >= budget || state->blocked) return;
+  float3 p = row.spring[i], n = row.normal[i];
+  if (i && i+1 < h) {
+    float3 delta = subtract(smooth_line(row.spring,i,h,1,0.85f,3),p);
+    p = add(p,project(project(delta,row.along[i]),n));
+  }
+  float3 q = p, measured = n;
+  float strength = 0;
+  if (row.live[i]) resident_ridge(ct,p,n,2,q,measured,strength);
+  row.predict[i] = p;
+  row.hit[i] = strength < 0 ? 2 : strength > 0;
+  row.measured[i] = strength > 0 ? limit_turn(n,measured) : n;
+  row.correction[i] = strength > 0 ? dot(subtract(q,p),measured) : 0;
+}
+
+static __device__ bool inside(float3 p, float3 low, float3 high) {
+  return p.x >= low.x && p.x < high.x && p.y >= low.y && p.y < high.y
+      && p.z >= low.z && p.z < high.z;
+}
+
+static __global__ void finish_front(Front row, int h, MarchState *state, TileDirectory ct,
+                                    int budget, float3 low, float3 high) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= h || !advancing(state,ct,budget)) return;
+  float correction = 0, weight = 0, total = 0;
+  for (int j = -8; j <= 8; ++j) {
+    int k = min(max(i+j,0),h-1);
+    float w = expf(-0.125f*j*j);
+    correction += w*row.correction[k];
+    weight += w*(row.hit[k] == 1);
+    total += w;
+  }
+  correction = fminf(0.45f,fmaxf(-0.45f,correction/fmaxf(weight,0.35f*total)));
+  row.next[i] = add(row.predict[i],mul(row.normal[i],correction));
+  row.next_normal[i] = limit_turn(row.normal[i],unit(smooth_line(row.measured,i,h,1,1.4f,6)));
+  bool in_roi = inside(row.next[i],low,high);
+  bool hit = row.hit[i] == 1 && in_roi;
+  row.gap[i] = hit ? 0 : row.gap[i]+1;
+  row.next_live[i] = row.live[i] && in_roi && row.gap[i] <= 6 && row.hit[i] != 2;
+  if (hit && row.next_live[i]) atomicAdd(&state->hits,1);
+}
+
+static __global__ void commit_front(Front row, ChartGrid expanded, int sign,
+                                     int seed_start, int seed_width, MarchState *state,
+                                     TileDirectory ct, int budget) {
+  int y = blockIdx.x*blockDim.x+threadIdx.x;
+  if (y >= expanded.h || !advancing(state,ct,budget) || state->hits < state->threshold)
+    return;
+  int x = sign < 0 ? seed_start-1-state->step : seed_start+seed_width+state->step;
+  int i = y*expanded.w+x;
+  expanded.xyz[i] = row.next[y];
+  expanded.normal[i] = row.next_normal[y];
+  expanded.valid[i] = row.next_live[y];
+  row.previous[y] = row.point[y];
+  row.point[y] = row.next[y];
+  row.normal[y] = row.next_normal[y];
+  row.live[y] = row.next_live[y];
+}
+
+static __global__ void advance_step(MarchState *state, TileDirectory ct, int budget, int sign) {
+  if (*ct.missing) state->blocked = 1;
+  if (!advancing(state,ct,budget)) return;
+  if (state->hits < state->threshold) state->stopped = 1;
+  else ++state->step;
+  if (sign < 0) state->left = state->step;
+  else state->right = state->step;
+  state->hits = 0;
+}
+
+static __global__ void resume_front(MarchState *state) {
+  state->blocked = 0;
+}
+
+static hipError_t march_chart(ChartGrid seed, ChartGrid expanded, ResidentCT &ct,
+                              int left_budget, int capacity, int steps, int spacing,
+                              const int *bounds, MarchState &result) {
+  ResidentBuffer<float3> vectors;
+  ResidentBuffer<float> scalars;
+  ResidentBuffer<uint8_t> masks;
+  ResidentBuffer<int> gap, count;
+  ResidentBuffer<MarchState> state;
+  int h = seed.h, blocks = (h-1)/128+1;
+  RES_TRY(vectors.alloc(10ull*h));
+  RES_TRY(scalars.alloc(3ull*h));
+  RES_TRY(masks.alloc(3ull*h));
+  RES_TRY(gap.alloc(h));
+  RES_TRY(count.alloc(1));
+  RES_TRY(state.alloc(1));
+  RES_TRY(hipMemsetAsync(state.data,0,sizeof(MarchState)));
+  float3 *v = vectors.data;
+  Front row = {v,v+h,v+2*h,v+3*h,v+4*h,v+5*h,v+6*h,v+7*h,v+8*h,v+9*h,
+               scalars.data,scalars.data+h,scalars.data+2*h,
+               masks.data,masks.data+h,masks.data+2*h,gap.data};
+  float3 low = make_float3(bounds[0],bounds[1],bounds[2]);
+  float3 high = make_float3(bounds[3],bounds[4],bounds[5]);
+  for (int sign = -1; sign <= 1; sign += 2) {
+    int budget = sign < 0 ? left_budget : min(steps, capacity-result.left);
+    if (!budget) continue;
+    RES_TRY(hipMemsetAsync(count.data,0,sizeof(int)));
+    init_front<<<blocks,128>>>(seed,row,sign,state.data,count.data);
+    front_threshold<<<1,1>>>(state.data,count.data);
+    do {
+      for (int i = 0; i < min(16,budget); ++i) {
+        smooth_front<<<blocks,128>>>(row,h,state.data,ct.device,budget);
+        predict_front<<<blocks,128>>>(row,h,spacing,state.data,ct.device,budget);
+        front_springs<<<1,1>>>(row,h,state.data,ct.device,budget);
+        apply_front_springs<<<blocks,128>>>(row,h,state.data,ct.device,budget);
+        sample_front<<<blocks,128>>>(row,h,state.data,ct.device,budget);
+        finish_front<<<blocks,128>>>(row,h,state.data,ct.device,budget,low,high);
+        commit_front<<<blocks,128>>>(row,expanded,sign,left_budget,seed.w,state.data,ct.device,budget);
+        advance_step<<<1,1>>>(state.data,ct.device,budget,sign);
+      }
+      RES_TRY(hipGetLastError());
+      RES_TRY(state.download(&result,1));
+      int missing;
+      RES_TRY(ct.missing.download(&missing,1));
+      RES_TRY(ct.service(missing));
+      if (missing) resume_front<<<1,1>>>(state.data);
+    } while (!result.stopped && result.step < budget);
+  }
+  return hipSuccess;
+}
+
+static __global__ void subdivide_chart(ChartGrid seed, ChartGrid grown, ChartGrid fine,
+                                        int left, int start, int spacing,
+                                        const int *alignment) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= fine.h*fine.w) return;
+  int y = i/fine.w, column = i%fine.w;
+  int x = column/spacing, remainder = column%spacing;
+  int sign = alignment[1] > alignment[0] ? -1 : 1;
+  float3 point[2], normal[2];
+  bool valid[2];
+  for (int k = 0; k < 2; ++k) {
+    int c = x+(remainder ? k : 0)-left;
+    ChartGrid src = c >= 0 && c < seed.w ? seed : grown;
+    int j = y*src.w + (src.xyz == seed.xyz ? c : c+start);
+    point[k] = src.xyz[j];
+    normal[k] = src.normal[j];
+    valid[k] = src.valid[j];
+  }
+  float t = (float)remainder/spacing;
+  fine.xyz[i] = add(point[0],mul(subtract(point[1],point[0]),t));
+  fine.normal[i] = mul(unit(add(mul(normal[0],1-t),mul(normal[1],t))),sign);
+  fine.valid[i] = valid[0] && valid[1];
+}
+
+static __global__ void decimate_chart(ChartGrid fine, ChartGrid coarse, int stride) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= coarse.h*coarse.w) return;
+  int y = min((i/coarse.w)*stride,fine.h-1), x = min((i%coarse.w)*stride,fine.w-1);
+  int j = y*fine.w+x;
+  coarse.xyz[i] = fine.xyz[j];
+  coarse.normal[i] = fine.normal[j];
+  bool valid = fine.valid[j];
+  for (int yy = max(0,(i/coarse.w-1)*stride); yy <= min(y+stride,fine.h-1); ++yy)
+    valid &= fine.valid[yy*fine.w+x];
+  for (int xx = max(0,(i%coarse.w-1)*stride); xx <= min(x+stride,fine.w-1); ++xx)
+    valid &= fine.valid[y*fine.w+xx];
+  // At stride one the original solver keeps every valid vertex.
+  coarse.valid[i] = stride == 1 ? fine.valid[j] : valid;
+}
+
+static __global__ void masked_normals(ChartGrid chart, float3 *output) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i < chart.h*chart.w)
+    output[i] = mul(chart.normal[i],chart.valid[i] != 0);
+}
+
+static __global__ void smooth_chart(const float3 *input, float3 *output, int h, int w,
+                                    bool horizontal, float sigma, int radius, bool reflect) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= h*w) return;
+  output[i] = horizontal ? smooth_line(input+(i/w)*w,i%w,w,1,sigma,radius,reflect)
+                         : smooth_line(input+i%w,i/w,h,w,sigma,radius,reflect);
+}
+
+static __global__ void prepare_frames(ChartGrid coarse, const float3 *smooth,
+                                      float3 *normal, bool welded) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= coarse.h*coarse.w || !coarse.valid[i]) return;
+  float3 reference = coarse.normal[i];
+  if (welded) {
+    normal[i] = unit(add(reference,unit(smooth[i])));
+    return;
+  }
+  int y = i/coarse.w, x = i%coarse.w;
+  float3 u = difference_axis(smooth+y*coarse.w,x,coarse.w,1);
+  float3 v = difference_axis(smooth+x,y,coarse.h,coarse.w);
+  float3 n = unit(cross(u,v));
+  if (dot(n,reference) < 0) n = mul(n,-1);
+  normal[i] = unit(add(n,mul(reference,0.35f)));
+}
+
+static __global__ void coarse_delta(ChartGrid fine, ChartGrid coarse, int stride) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= coarse.h*coarse.w) return;
+  int y = min((i/coarse.w)*stride,fine.h-1), x = min((i%coarse.w)*stride,fine.w-1);
+  coarse.xyz[i] = subtract(coarse.xyz[i],fine.xyz[y*fine.w+x]);
+}
+
+static __global__ void sample_chart(ChartGrid chart, TileDirectory ct, float3 *offset,
+                                    float3 *normal) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= chart.h*chart.w) return;
+  float3 p = chart.xyz[i], n = chart.normal[i], q = p, measured = n;
+  float strength = 0;
+  if (chart.valid[i]) resident_ridge(ct,p,n,1,q,measured,strength);
+  offset[i] = make_float3(strength > 0 ? dot(subtract(q,p),n) : 0,strength > 0,0);
+  normal[i] = mul(measured,chart.valid[i] != 0);
+}
+
+static __global__ void apply_chart_snap(ChartGrid chart, const float3 *offset,
+                                        const float3 *normal) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= chart.h*chart.w || !chart.valid[i]) return;
+  float3 n = chart.normal[i];
+  chart.xyz[i] = add(chart.xyz[i],mul(n,offset[i].x/fmaxf(offset[i].y,0.4f)));
+  chart.normal[i] = unit(add(n,mul(unit(normal[i]),0.25f)));
+}
+
+static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations, bool welded) {
+  size_t count = (size_t)fine.h*fine.w;
+  int blocks = (count-1)/128+1;
+  ResidentBuffer<float3> points, reference, solver, temp, smooth, normals;
+  ResidentBuffer<float> scalar;
+  ResidentBuffer<uint8_t> mask;
+  RES_TRY(points.alloc(count));
+  RES_TRY(reference.alloc(count));
+  RES_TRY(normals.alloc(count));
+  RES_TRY(solver.alloc(6*count));
+  RES_TRY(temp.alloc(count));
+  RES_TRY(smooth.alloc(count));
+  RES_TRY(mask.alloc(count));
+  RES_TRY(scalar.alloc(3));
+  for (int stride = 8; stride >= 1; stride /= 2) {
+    int h = (fine.h-2)/stride+2, w = (fine.w-2)/stride+2;
+    int coarse_blocks = (h*w-1)/128+1;
+    ChartGrid coarse = {points.data,reference.data,mask.data,h,w};
+    for (int iter = 0; iter < (stride == 1 ? 12 : 3); ++iter) {
+      decimate_chart<<<coarse_blocks,128>>>(fine,coarse,stride);
+      if (welded) masked_normals<<<coarse_blocks,128>>>(coarse,normals.data);
+      float3 *input = welded ? normals.data : coarse.xyz;
+      float sigma = welded ? 1.5f : 2.5f;
+      int radius = welded ? 6 : 10;
+      smooth_chart<<<coarse_blocks,128>>>(input,temp.data,h,w,false,sigma,radius,welded);
+      smooth_chart<<<coarse_blocks,128>>>(temp.data,smooth.data,h,w,true,sigma,radius,welded);
+      prepare_frames<<<coarse_blocks,128>>>(coarse,smooth.data,normals.data,welded);
+      RES_TRY(arap_device(coarse.xyz,normals.data,coarse.valid,h,w,stride,iterations,
+                          stride == 1 ? 1.0f : 0.35f,solver.data,scalar.data));
+      coarse_delta<<<coarse_blocks,128>>>(fine,coarse,stride);
+      prolong_tangent<<<blocks,128>>>(fine.h,fine.w,stride,fine.normal,fine.valid,coarse.xyz,fine.xyz);
+    }
+    int missing;
+    do {
+      sample_chart<<<blocks,128>>>(fine,ct.device,points.data,reference.data);
+      RES_TRY(hipGetLastError());
+      RES_TRY(ct.missing.download(&missing,1));
+      RES_TRY(ct.service(missing));
+    } while (missing);
+    smooth_chart<<<blocks,128>>>(points.data,temp.data,fine.h,fine.w,false,1.8f,7,true);
+    smooth_chart<<<blocks,128>>>(temp.data,smooth.data,fine.h,fine.w,true,1.8f,7,true);
+    smooth_chart<<<blocks,128>>>(reference.data,temp.data,fine.h,fine.w,false,1.8f,7,true);
+    smooth_chart<<<blocks,128>>>(temp.data,normals.data,fine.h,fine.w,true,1.8f,7,true);
+    apply_chart_snap<<<blocks,128>>>(fine,smooth.data,normals.data);
+  }
+  return hipGetLastError();
+}
+
+extern "C" int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
+                               int h, int w, int spacing, int steps, int iterations, int welded,
+                               const int *bounds, const int *volume, sheet_load_tiles load,
+                               float *output, uint8_t *mask, int *output_width) {
+  if (h < 2 || w < 2 || h > INT32_MAX/w || (spacing != 1 && spacing != 4) ||
+      steps < 0 || iterations < 1 || !load) return hipErrorInvalidValue;
+  ResidentCT ct;
+  RES_TRY(ct.init(bounds,volume,load));
+  ResidentBuffer<float3> seed_xyz, seed_normal, grown_xyz, grown_normal, points, directions;
+  ResidentBuffer<uint8_t> seed_mask, grown_mask, fine_mask;
+  size_t count = (size_t)h*w;
+  RES_TRY(seed_xyz.alloc(count));
+  RES_TRY(seed_xyz.upload((const float3 *)xyz,count));
+  RES_TRY(seed_normal.alloc(count));
+  RES_TRY(seed_normal.upload((const float3 *)normals,count));
+  RES_TRY(seed_mask.alloc(count));
+  RES_TRY(seed_mask.upload(valid,count));
+  ChartGrid fine = {seed_xyz.data,seed_normal.data,seed_mask.data,h,w};
+  if (!welded) {
+    ChartGrid seed = fine;
+    int capacity = max(0,(spacing == 4 ? 512 : 2048)-w);
+    int left = min(steps/spacing,capacity/2);
+    int grown_width = w+left+min(capacity,steps/spacing);
+    size_t grown_size = (size_t)h*grown_width;
+    RES_TRY(grown_xyz.alloc(grown_size));
+    RES_TRY(grown_normal.alloc(grown_size));
+    RES_TRY(grown_mask.alloc(grown_size));
+    ChartGrid grown = {grown_xyz.data,grown_normal.data,grown_mask.data,h,grown_width};
+    MarchState march = {};
+    RES_TRY(march_chart(seed,grown,ct,left,capacity,steps/spacing,spacing,bounds,march));
+    fine.w = min(2048,(w+march.left+march.right-1)*spacing+1);
+    count = (size_t)h*fine.w;
+    if (count > INT32_MAX) return hipErrorInvalidValue;
+    RES_TRY(points.alloc(count));
+    RES_TRY(directions.alloc(count));
+    RES_TRY(fine_mask.alloc(count));
+    fine.xyz = points.data;
+    fine.normal = directions.data;
+    fine.valid = fine_mask.data;
+    ResidentBuffer<int> alignment;
+    RES_TRY(alignment.alloc(2));
+    RES_TRY(hipMemsetAsync(alignment.data,0,2*sizeof(int)));
+    align_seed<<<(h*w-1)/128+1,128>>>(seed,alignment.data);
+    subdivide_chart<<<(count-1)/128+1,128>>>(seed,grown,fine,march.left,left,spacing,alignment.data);
+    RES_TRY(hipGetLastError());
+    RES_TRY(hipStreamSynchronize(0));
+  }
+  RES_TRY(relax_resident(fine,ct,iterations,welded != 0));
+  RES_TRY(hipMemcpy(output,fine.xyz,count*sizeof(float3),hipMemcpyDeviceToHost));
+  RES_TRY(hipMemcpy(mask,fine.valid,count,hipMemcpyDeviceToHost));
+  *output_width = fine.w;
+  return hipSuccess;
+}

@@ -1,6 +1,7 @@
 #include "hip_sheet_geometry.h"
 #include <hip/hip_runtime.h>
 #include <math.h>
+#include <vector>
 
 static __host__ __device__ float3 add(float3 a, float3 b) {
   return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
@@ -90,22 +91,15 @@ static __device__ float3 tensor_normal(const uint8_t *t, int w, int h, float3 p,
   return winner;
 }
 
-static __global__ void ridge_kernel(const uint8_t *tiles, int d, int h, int w,
-                                    const int *ids, const float3 *xyz,
-                                    const float3 *ref, int count, float search,
-                                    float3 *snapped, float3 *normals,
-                                    float *strength) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count)
+static __device__ void find_ridge(const uint8_t *t, int d, int h, int w,
+                                  float3 p, float3 old, float search,
+                                  float3 &snapped, float3 &normal, float &strength) {
+  snapped = p;
+  normal = old;
+  strength = 0;
+  if (!(p.x >= 10 && p.y >= 10 && p.z >= 10 && p.x < w - 10 &&
+        p.y < h - 10 && p.z < d - 10))
     return;
-  float3 p = xyz[i], old = ref[i];
-  snapped[i] = p;
-  normals[i] = old;
-  strength[i] = 0;
-  if (ids[i] < 0 || p.x < 10 || p.y < 10 || p.z < 10 || p.x >= w - 10 ||
-      p.y >= h - 10 || p.z >= d - 10)
-    return;
-  const uint8_t *t = tiles + (size_t)ids[i] * d * h * w;
   float coherence;
   float3 n = tensor_normal(t, w, h, p, &coherence);
   if (coherence < 0.52f)
@@ -142,9 +136,26 @@ static __global__ void ridge_kernel(const uint8_t *tiles, int d, int h, int w,
   }
   if (best_strength == 0)
     return;
-  snapped[i] = add(p, mul(n, offset));
-  normals[i] = n;
-  strength[i] = best_strength;
+  snapped = add(p, mul(n, offset));
+  normal = n;
+  strength = best_strength;
+}
+
+static __global__ void ridge_kernel(const uint8_t *tiles, int d, int h, int w,
+                                    const int *ids, const float3 *xyz,
+                                    const float3 *ref, int count, float search,
+                                    float3 *snapped, float3 *normals,
+                                    float *strength) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  float3 p = xyz[i], old = ref[i];
+  snapped[i] = p;
+  normals[i] = old;
+  strength[i] = 0;
+  if (ids[i] >= 0)
+    find_ridge(tiles + (size_t)ids[i] * d * h * w, d, h, w, p, old,
+               search, snapped[i], normals[i], strength[i]);
 }
 
 #define HIP_TRY(call)                                                          \
@@ -413,30 +424,17 @@ static __global__ void polish(int h, int w, float spacing, const uint8_t *valid,
   output[i] = add(xyz[i], mul(delta, -spacing * step));
 }
 
-extern "C" int sheet_arap_step(const float *xyz, const float *normals,
-                               const uint8_t *valid, int h, int w,
-                               float spacing, int iterations, float max_step,
-                               float *output) {
-  if (h < 2 || w < 2 || h > INT32_MAX / w || iterations < 1 || spacing <= 0 ||
-      max_step <= 0)
-    return hipErrorInvalidValue;
+static hipError_t arap_device(float3 *points, const float3 *n, const uint8_t *mask,
+                              int h, int w, float spacing, int iterations, float max_step,
+                              float3 *work, float *scalar) {
   int count = h * w, blocks = (count - 1) / 128 + 1;
-  size_t bytes = (size_t)count * sizeof(float3);
   hipError_t status = hipSuccess;
-  float3 *points = NULL, *n = NULL, *work = NULL;
-  uint8_t *mask = NULL;
-  float *scalar = NULL;
-  UPLOAD(points, xyz, bytes);
-  UPLOAD(n, normals, bytes);
-  UPLOAD(mask, valid, (size_t)count);
-  HIP_TRY(hipMalloc((void **)&work, 6 * bytes));
-  HIP_TRY(hipMalloc((void **)&scalar, 3 * sizeof(float)));
   {
     float3 *u = work, *v = u + count, *r = v + count, *p = r + count,
            *ap = p + count, *x = ap + count;
     float *rr = scalar, *next = scalar + 1, *denom = scalar + 2;
-    HIP_TRY(hipMemset(x, 0, bytes));
-    HIP_TRY(hipMemset(rr, 0, sizeof(float)));
+    HIP_TRY(hipMemsetAsync(x, 0, (size_t)count * sizeof(float3)));
+    HIP_TRY(hipMemsetAsync(rr, 0, sizeof(float)));
     frames<<<blocks, 128>>>(h, w, mask, points, n, u, v);
     rhs<<<blocks, 128>>>(h, w, spacing, mask, points, n, u, v, r, p, rr);
     for (int k = 0; k < iterations; ++k) {
@@ -458,6 +456,30 @@ extern "C" int sheet_arap_step(const float *xyz, const float *normals,
                               polish_limit, points);
     }
   }
+  HIP_TRY(hipGetLastError());
+done:
+  return status;
+}
+
+extern "C" int sheet_arap_step(const float *xyz, const float *normals,
+                               const uint8_t *valid, int h, int w,
+                               float spacing, int iterations, float max_step,
+                               float *output) {
+  if (h < 2 || w < 2 || h > INT32_MAX / w || iterations < 1 || spacing <= 0 ||
+      max_step <= 0)
+    return hipErrorInvalidValue;
+  int count = h * w;
+  size_t bytes = (size_t)count * sizeof(float3);
+  hipError_t status = hipSuccess;
+  float3 *points = NULL, *n = NULL, *work = NULL;
+  uint8_t *mask = NULL;
+  float *scalar = NULL;
+  UPLOAD(points, xyz, bytes);
+  UPLOAD(n, normals, bytes);
+  UPLOAD(mask, valid, (size_t)count);
+  HIP_TRY(hipMalloc((void **)&work, 6 * bytes));
+  HIP_TRY(hipMalloc((void **)&scalar, 3 * sizeof(float)));
+  HIP_TRY(arap_device(points, n, mask, h, w, spacing, iterations, max_step, work, scalar));
   HIP_TRY(hipGetLastError());
   HIP_TRY(hipMemcpy(output, points, bytes, hipMemcpyDeviceToHost));
 done:
@@ -513,3 +535,5 @@ done:
   (void)hipFree(delta);
   return status;
 }
+
+#include "hip_sheet_resident.inc"

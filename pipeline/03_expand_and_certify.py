@@ -2,6 +2,8 @@
 
 import ctypes as C
 import json
+from itertools import product
+from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
@@ -23,173 +25,101 @@ G = module("02_grow_vertical")
 
 
 class Relaxer:
+    tile_loader = C.CFUNCTYPE(C.c_int, C.POINTER(C.c_int), C.c_int, C.c_void_p, C.c_void_p)
+
     def __init__(self, reader, iterations):
         self.field = G.S.RidgeField(reader)
         self.iterations = iterations
-        lib = library("libhip_sheet_geometry.so")
-        self.function = lib.sheet_arap_step
-        self.function.argtypes = [C.c_void_p] * 3 + [
-            C.c_int, C.c_int, C.c_float, C.c_int, C.c_float, C.c_void_p,
-        ]
-        self.prolong = lib.sheet_prolong_tangent
-        self.prolong.argtypes = [C.c_void_p] * 3 + [
-            C.c_int, C.c_int, C.c_void_p, C.c_int,
+        self.resident = library("libhip_sheet_geometry.so").sheet_resident
+        self.resident.argtypes = [C.c_void_p] * 3 + [C.c_int] * 6 + [
+            C.c_void_p, C.c_void_p, self.tile_loader, C.c_void_p, C.c_void_p,
+            C.POINTER(C.c_int),
         ]
 
-    def snap(self, xyz, normals, valid, search):
-        offset = np.zeros(valid.shape, np.float32)
-        support = np.zeros(valid.shape, np.float32)
-        measured = normals.copy()
-        for row in range(0, len(xyz), 64):
-            region = np.s_[row:row + 64]
-            mask = valid[region]
-            original = xyz[region][mask]
-            reference = normals[region][mask]
-            points, directions, score = self.field.query(original, reference, search)
-            hit = score > 0
-            offset[region][mask] = np.sum((points - original) * reference, axis=-1) * hit
-            support[region][mask] = hit
-            measured[region][mask] = directions
-        # Fit one smooth ridge correction field, so fiber-scale CT peaks
-        # cannot corrugate an otherwise orthogonal chart one vertex at a time.
-        weight = ndi.gaussian_filter(support, 1.8)
-        correction = ndi.gaussian_filter(offset, 1.8) / np.maximum(weight, 0.4)
-        output = xyz + correction[..., None] * normals * valid[..., None]
-        smooth = ndi.gaussian_filter(measured * valid[..., None], (1.8, 1.8, 0))
-        normals = G.unit(normals + 0.25 * G.unit(smooth))
-        return output, normals
+    def cached_tiles(self, keys):
+        field = self.field
+        try:
+            return field.tile_batch(keys), np.full(len(keys), 255, np.uint8)
+        except FileNotFoundError:
+            if not field.reader.offline:
+                raise
+        # Read the available pieces of tiles that straddle the cache edge.
+        # The device checks the availability bits before sampling any voxel.
+        reader = field.reader
+        shape = tuple((field.core + 2 * field.halo)[::-1])
+        tiles = np.zeros((len(keys), *shape), np.uint8)
+        availability = np.zeros(len(keys), np.uint8)
+        bounds, regions = [], []
+        for i, key in enumerate(keys):
+            if tuple(key) in field.tiles:
+                tiles[i] = field.tiles[tuple(key)]
+                availability[i] = 255
+                continue
+            origin = key * field.core - field.halo
+            low = np.maximum(origin, 0)
+            high = np.minimum(origin + shape[::-1], reader.shape[::-1])
+            first, last = low // 128, (high - 1) // 128
+            for index in product(*(range(a, b + 1) for a, b in zip(first, last))):
+                name = ",".join(map(str, index[::-1]))
+                record = reader.manifest.get("records", {}).get(name)
+                if not record or not (reader.cache / record["path"]).is_file():
+                    continue
+                xyz = np.asarray(index)
+                left = np.maximum(low, xyz * 128)
+                right = np.minimum(high, (xyz + 1) * 128)
+                region = tuple(slice(a, b) for a, b in zip((left - origin)[::-1],
+                                                          (right - origin)[::-1]))
+                bounds.append((left, right))
+                regions.append((i, region))
+                availability[i] |= 1 << int((xyz - first) @ [1, 2, 4])
+        for (i, region), values in zip(regions, reader.read_many(bounds)):
+            tiles[i][region] = values
+        return tiles, availability
 
-    def step(self, xyz, normals, valid, spacing, max_step):
+    def relax_chart(self, xyz, normals, valid, cfg, *, spacing=1, steps=0, welded=False):
+        """March and relax in one native call, servicing only CT cache faults."""
         xyz = np.ascontiguousarray(xyz, np.float32)
         normals = np.ascontiguousarray(normals, np.float32)
-        mask = np.ascontiguousarray(valid, np.uint8)
-        result = np.empty_like(xyz)
-        check(self.function(
-            ptr(xyz), ptr(normals), ptr(mask), *mask.shape, spacing,
-            self.iterations, max_step, ptr(result),
-        ))
-        return result
-
-    @staticmethod
-    def tangent_normals(xyz, tensor_normals):
-        smooth = ndi.gaussian_filter(xyz, (2.5, 2.5, 0), mode="nearest")
-        chart = G.normals(smooth)
-        chart *= np.where((chart * tensor_normals).sum(axis=-1, keepdims=True) < 0, -1, 1)
-        return G.unit(chart + 0.35 * tensor_normals)
-
-    def relax(self, xyz, normals, valid, spacing):
-        alignment = (G.normals(xyz) * normals).sum(axis=-1)
-        if np.median(alignment[valid]) < 0:
-            normals = -normals
-        xyz, normals, valid = subdivide(xyz, normals, valid, spacing)
-        return self.relax_chart(xyz, normals, valid), valid
-
-    def relax_chart(self, xyz, normals, valid, *, welded=False):
-        """Relax a unit-sampled chart without imposing the patch width limit."""
+        valid = np.ascontiguousarray(valid, np.uint8)
+        x0, y0, x1, y1 = cfg["xy_bounds"]
+        z0, z1 = cfg["z_bounds"]
+        bounds = np.array([x0, y0, z0, x1, y1, z1], np.int32)
+        volume = np.array(self.field.reader.shape[::-1], np.int32)
+        h, w = valid.shape
         if welded:
-            xyz = xyz.copy(order="C")
-            mask = np.ascontiguousarray(valid, np.uint8)
-        for factor in (8, 4, 2, 1):
-            rows = np.arange(0, xyz.shape[0], factor)
-            cols = np.arange(0, xyz.shape[1], factor)
-            if rows[-1] != xyz.shape[0] - 1:
-                rows = np.r_[rows, xyz.shape[0] - 1]
-            if cols[-1] != xyz.shape[1] - 1:
-                cols = np.r_[cols, xyz.shape[1] - 1]
-            coarse_valid = valid[np.ix_(rows, cols)].copy()
-            if factor > 1:
-                # A decimated edge may not bridge across an invalid run.
-                for ri in range(len(rows) - 1):
-                    path = valid[rows[ri]:rows[ri + 1] + 1, :][:, cols]
-                    connected = path.all(axis=0)
-                    coarse_valid[ri] &= connected
-                    coarse_valid[ri + 1] &= connected
-                for ci in range(len(cols) - 1):
-                    path = valid[:, cols[ci]:cols[ci + 1] + 1][rows, :]
-                    connected = path.all(axis=1)
-                    coarse_valid[:, ci] &= connected
-                    coarse_valid[:, ci + 1] &= connected
-            if factor > 1 and not welded:
-                yy = np.interp(np.arange(xyz.shape[0]), rows, np.arange(len(rows)))
-                xx = np.interp(np.arange(xyz.shape[1]), cols, np.arange(len(cols)))
-                iy, ix = np.meshgrid(yy, xx, indexing="ij")
-            for _ in range(3 if factor > 1 else 12):
-                coarse = xyz[np.ix_(rows, cols)]
-                reference = normals[np.ix_(rows, cols)]
-                if welded:
-                    # Welded masks can have internal gaps and arbitrary padding.
-                    # Smooth directions rather than differentiating padded XYZ.
-                    smooth = ndi.gaussian_filter(
-                        reference * coarse_valid[..., None], (1.5, 1.5, 0),
-                    )
-                    coarse_n = G.unit(reference + G.unit(smooth))
-                else:
-                    coarse_n = self.tangent_normals(coarse, reference)
-                proposed = self.step(coarse, coarse_n, coarse_valid, factor,
-                                     0.35 if factor > 1 else 1.0)
-                delta = proposed - coarse
-                if welded:
-                    check(self.prolong(ptr(xyz), ptr(normals), ptr(mask), *mask.shape,
-                                       ptr(delta), factor))
-                    continue
-                prolonged = delta if factor == 1 else np.stack([
-                    ndi.map_coordinates(delta[..., k], [iy, ix], order=1, mode="nearest")
-                    for k in range(3)
-                ], axis=-1)
-                xyz += G.S.tangent_part(prolonged, normals) * valid[..., None]
-            xyz, normals = self.snap(xyz, normals, valid, 1)
-        return xyz
+            width = w
+        else:
+            capacity = max(0, (512 if spacing == 4 else 2048) - w)
+            width = min(2048, (w + min(capacity, 2 * (steps // spacing)) - 1) * spacing + 1)
+        # Native outputs are packed at the actual width after both fronts stop.
+        points = np.empty((h * width, 3), np.float32)
+        mask = np.empty(h * width, bool)
+        actual = C.c_int()
+        tile_error = None
 
+        @self.tile_loader
+        def load_tiles(keys, count, destination, availability):
+            nonlocal tile_error
+            try:
+                keys = np.ctypeslib.as_array(keys, shape=(count * 3,)).reshape(count, 3)
+                tiles, available = self.cached_tiles(keys)
+                C.memmove(destination, tiles.ctypes.data, tiles.nbytes)
+                C.memmove(availability, available.ctypes.data, available.nbytes)
+                return 0
+            except BaseException as error:
+                tile_error = error
+                return 1
 
-def subdivide(xyz, normals, valid, spacing):
-    """Split each existing chart cell uniformly, keeping its topology."""
-    columns = np.arange(min(2048, (xyz.shape[1] - 1) * spacing + 1))
-    left, remainder = divmod(columns, spacing)
-    right = np.minimum(left + 1, xyz.shape[1] - 1)
-    fraction = remainder[None, :, None] / spacing
-    points = xyz[:, left] * (1 - fraction) + xyz[:, right] * fraction
-    directions = G.unit(normals[:, left] * (1 - fraction) + normals[:, right] * fraction)
-    mask = valid[:, left] & (valid[:, right] | (remainder == 0))
-    return points.astype(np.float32), directions.astype(np.float32), mask
-
-
-def expand(field, xyz, normals, valid, cfg, spacing):
-    """March U on the tensor tangent plane, across bounded CT gaps."""
-    halves = []
-    remaining = max(0, 512 - xyz.shape[1]) if spacing == 4 else max(0, 2048 - xyz.shape[1])
-    for sign in (-1, 1):
-        index, inner = (0, 1) if sign < 0 else (-1, -2)
-        base, previous = xyz[:, index], xyz[:, inner]
-        n = normals[:, index]
-        live = valid[:, index] & valid[:, inner]
-        gaps = np.zeros(len(base), np.int32)
-        columns = []
-        budget = min(cfg["expand_steps"] // spacing, remaining // 2 if sign < 0 else remaining)
-        for _ in range(budget):
-            tangent = G.unit(base - previous)
-            vertical = G.unit(G.S.tangent_part(np.gradient(base, axis=0), n))
-            azimuth = G.unit(np.cross(vertical, n))
-            orientation = np.sign((azimuth * tangent).sum(axis=1, keepdims=True))
-            transverse = G.unit(tangent - (tangent * vertical).sum(axis=1, keepdims=True) * vertical)
-            direction = G.unit(0.2 * transverse + 0.8 * orientation * azimuth)
-            # This front spans vertical rows, which remain one voxel apart;
-            # `spacing` is only the circumferential advance along U.
-            proposed, measured, hit = G.ridge_front(
-                field, base, n, direction, spacing, 2, 1, reparameterize=False
-            )
-            measured, turn_ok = G.limit_normal_turn(n, measured)
-            hit &= turn_ok
-            hit &= G.in_bounds(proposed, cfg)
-            gaps = np.where(hit, 0, gaps + 1)
-            live = live & G.in_bounds(proposed, cfg) & (gaps <= 6)
-            if (live & hit).sum() < max(2, int(valid[:, index].sum() * 0.25)):
-                break
-            columns.append((proposed, measured, live.copy()))
-            previous, base, n = base, proposed, measured
-        remaining -= len(columns)
-        halves.append(columns)
-    columns = halves[0][::-1] + list(zip(xyz.swapaxes(0, 1), normals.swapaxes(0, 1), valid.T)) + halves[1]
-    return tuple(np.stack(parts, axis=1) for parts in zip(*columns))
+        status = self.resident(
+            ptr(xyz), ptr(normals), ptr(valid), h, w, spacing, steps, self.iterations,
+            welded, ptr(bounds), ptr(volume), load_tiles, ptr(points), ptr(mask),
+            C.byref(actual),
+        )
+        if tile_error is not None:
+            raise tile_error
+        check(status)
+        return (points[:h * actual.value].reshape(h, actual.value, 3),
+                mask[:h * actual.value].reshape(h, actual.value))
 
 
 def overlap_triangles(tri, low, high):
@@ -232,12 +162,16 @@ def certify_clearance(candidates, cfg):
         grid.close()
 
 
-def geometry_metrics(xyz, valid, *, mask_reference=False):
+def geometry_metrics(xyz, valid, *, mask_reference=False, quad_rows=None):
+    # In slab audits the halo contributes to orientation references only.
+    first, stop = quad_rows or (0, len(valid) - 1)
+    core = slice(first, stop)
+    vertex_rows = slice(first, stop + (stop == len(valid) - 1))
     du = np.diff(xyz, axis=1)
     dv = np.diff(xyz, axis=0)
     lu, lv = np.linalg.norm(du, axis=-1), np.linalg.norm(dv, axis=-1)
     u, v = valid[:, :-1] & valid[:, 1:], valid[:-1] & valid[1:]
-    spacing = np.r_[lu[u], lv[v]]
+    spacing = np.r_[lu[vertex_rows][u[vertex_rows]], lv[core][v[core]]]
     cells = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
     cross = np.cross(du[:-1], dv[:, :-1])
     area = np.linalg.norm(cross, axis=-1)
@@ -255,17 +189,19 @@ def geometry_metrics(xyz, valid, *, mask_reference=False):
     cosine = np.abs(
         np.sum(du[:-1] * dv[:, :-1], axis=-1) / np.maximum(lu[:-1] * lv[:, :-1], 1e-8)
     )
+    cells = cells[core]
     return dict(
-        valid_pixels=int(valid.sum()),
+        valid_pixels=int(valid[vertex_rows].sum()),
         valid_quads=int(cells.sum()),
+        valid_edges=int(spacing.size),
         spacing_min=float(spacing.min()) if len(spacing) else 0.0,
         spacing_max=float(spacing.max()) if len(spacing) else 0.0,
         unit_spacing_pass=bool(
             len(spacing) and ((spacing >= 0.45) & (spacing <= 1.85)).all()
         ),
-        positive_local_jacobian=bool(cells.any() and (jacobian[cells] > 1e-6).all()),
-        minimum_quad_area=float(area[cells].min()) if cells.any() else 0.0,
-        maximum_abs_uv_cosine=float(cosine[cells].max()) if cells.any() else 1.0,
+        positive_local_jacobian=bool(cells.any() and (jacobian[core][cells] > 1e-6).all()),
+        minimum_quad_area=float(area[core][cells].min()) if cells.any() else 0.0,
+        maximum_abs_uv_cosine=float(cosine[core][cells].max()) if cells.any() else 1.0,
     )
 
 
@@ -286,7 +222,9 @@ def trim_boundary_shear(xyz, valid):
                         np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
         cells = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
         cross = np.cross(du[:-1], dv[:, :-1])
-        local_reference = G.unit(ndi.gaussian_filter(cross, (2, 2, 0)))
+        local_reference = G.unit(ndi.gaussian_filter(
+            np.where(cells[..., None], cross, 0), (2, 2, 0),
+        ))
         diagonal = xyz[1:, 1:] - xyz[:-1, :-1]
         jacobian = np.minimum(
             np.sum(np.cross(du[:-1], diagonal) * local_reference, axis=-1),
@@ -379,6 +317,8 @@ def fill_interior_holes(xyz, valid, field, cfg, *, max_vertices=12, max_quads=12
 
 
 def main():
+    start = perf_counter()
+    resident_seconds = 0.0
     out = stage_output()
     cfg = configuration(out)
     report = json.loads((out / "02_report.json").read_text())
@@ -393,13 +333,22 @@ def main():
         normal_path = prefix.with_name(name + "_normals.npy")
         normals = np.load(normal_path) if normal_path.exists() else G.normals(xyz)
         spacing = record.get("column_spacing", 4)
-        xyz, normals, valid = expand(relaxer.field, xyz, normals, valid, cfg, spacing)
-        print(f"{name}: relaxing {(xyz.shape[0], (xyz.shape[1] - 1) * spacing + 1)}", flush=True)
-        xyz, valid = relaxer.relax(xyz, normals, valid, spacing)
+        print(f"{name}: marching and relaxing on HIP", flush=True)
+        before = perf_counter()
+        xyz, valid = relaxer.relax_chart(
+            xyz, normals, valid, cfg, spacing=spacing, steps=cfg["expand_steps"],
+        )
+        resident_seconds += perf_counter() - before
         valid = trim_boundary_shear(xyz, valid)
         valid &= G.in_bounds(xyz, cfg)
-        filled = fill_interior_holes(xyz, valid, relaxer.field, cfg)
-        metrics = geometry_metrics(xyz, valid)
+        filled_mask = valid.copy()
+        filled = fill_interior_holes(xyz, filled_mask, relaxer.field, cfg)
+        metrics = geometry_metrics(xyz, filled_mask, mask_reference=True)
+        if not metrics["positive_local_jacobian"] and filled["holes"]:
+            metrics = geometry_metrics(xyz, valid, mask_reference=True)
+            filled = dict(holes=0, quads=0)
+        else:
+            valid = filled_mask
         metrics["interior_fill"] = filled
         metric_pass = (
             metrics["unit_spacing_pass"]
@@ -460,7 +409,12 @@ def main():
         ))
         reports.append(certificate)
         print(f"{sheet['id']}: certified={sheet['certified']}, pixels={valid.sum()}", flush=True)
-    atomic_json(out / "03_report.json", dict(ct_only=True, sheets=reports))
+    atomic_json(out / "03_report.json", dict(
+        ct_only=True, sheets=reports, timing=dict(
+            backend="hip_resident", stage_seconds=perf_counter() - start,
+            march_and_relax_seconds=resident_seconds,
+        ),
+    ))
     if not any(report["certified"] for report in reports):
         print("No charts passed the final geometry certificate; inspect 03_report.json", flush=True)
         raise SystemExit(NO_PATCH_GEOMETRY)

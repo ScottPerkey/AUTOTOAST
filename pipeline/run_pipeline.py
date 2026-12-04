@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = "/home/arch/.conda/envs/vesuvius-rocm/bin/python"
 PRELOAD = "/opt/rocm/lib/libhsa-runtime64.so"
 NO_PATCH_GEOMETRY = 2
+ASSEMBLY_UV_PITCH = 2
 STAGES = (
     "01_stream_and_seed",
     "02_grow_vertical",

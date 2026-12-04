@@ -1,4 +1,4 @@
-"""Assemble certified CT charts using local surface overlap and native-pitch UVs."""
+"""Assemble certified CT charts using local surface overlap and two-voxel UVs."""
 
 import argparse
 import ctypes as C
@@ -13,14 +13,14 @@ import numpy as np
 from scipy import ndimage as ndi
 
 from run_pipeline import (
-    PYTHON, ROOT, atomic_json, check, configuration, ensure_environment, environment, library, module, ptr,
+    ASSEMBLY_UV_PITCH as UV_PITCH, PYTHON, ROOT, atomic_json, check, configuration, ensure_environment, environment, library, module, ptr,
 )
 
 MAX_SURFACE_DISTANCE = 2.2
 MIN_NORMAL_ALIGNMENT = 0.92
 SEARCH_RADIUS = 2 * MAX_SURFACE_DISTANCE
-MAX_CERTIFIED_SPACING = 1.85
-MATCH_CELL = SEARCH_RADIUS + 2 * MAX_CERTIFIED_SPACING
+MIN_SPACING, MAX_SPACING = 0.45 * UV_PITCH, 1.85 * UV_PITCH
+MATCH_CELL = SEARCH_RADIUS + 2 * 1.85
 VOXEL_MM = 0.002399
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.85
@@ -138,8 +138,8 @@ class StitchHIP:
         self.lib = library("libhip_stitch.so")
         p, i, f = C.c_void_p, C.c_int, C.c_float
         self.lib.stitch_match_surface.argtypes = [p, i, i, p, p, i, p, i, f, f, p]
-        self.lib.stitch_uv_raster.argtypes = [p, p, p, i, i, i, i, f, p, p]
-        self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f]
+        self.lib.stitch_uv_raster.argtypes = [p, p, p, i, i, i, i, f, p, p, p]
+        self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f, f, f]
 
     def match_surface(self, chart, queries, lo, hi):
         xyz = np.ascontiguousarray(chart.xyz, np.float32)
@@ -167,12 +167,13 @@ class StitchHIP:
         xyz = np.ascontiguousarray(chart.xyz, np.float32)
         valid = np.ascontiguousarray(chart.valid)
         output = np.empty((*shape, 3), np.float32)
+        normals = np.empty_like(output)
         status = np.empty(shape, np.uint8)
         check(self.lib.stitch_uv_raster(
             ptr(xyz), ptr(projected), ptr(valid), *valid.shape, *shape,
-            MAX_SURFACE_DISTANCE, ptr(output), ptr(status),
+            MAX_SURFACE_DISTANCE, ptr(output), ptr(normals), ptr(status),
         ))
-        return output, status
+        return output, normals, status
 
 
 def shared_quads(valid):
@@ -199,31 +200,36 @@ def overlap_for_pair(a, b, hip):
         pairs = result[hit]
         distances.append(pairs[:, 0])
         target_normal = target.tangent_normals(pairs[:, 2:4], pairs[:, 4:7])
-        alignments.append(np.clip(np.abs(np.sum(normal[nearby][hit] * target_normal, axis=1)), 0, 1))
+        alignments.append(np.clip(np.sum(normal[nearby][hit] * target_normal, axis=1), -1, 1))
         first.append(uv[nearby][hit])
         second.append(pairs[:, 2:4])
 
     if not distances or sum(map(len, distances)) < 3:
         return None
     distance = float(np.median(np.concatenate(distances)))
-    alignment = float(np.mean(np.concatenate(alignments)))
-    if distance > MAX_SURFACE_DISTANCE or alignment < MIN_NORMAL_ALIGNMENT:
+    dots = np.concatenate(alignments)
+    alignment = float(np.abs(dots).mean())
+    signed_alignment = float(dots.mean())
+    if distance > MAX_SURFACE_DISTANCE or alignment < MIN_NORMAL_ALIGNMENT or signed_alignment == 0:
         return None
     base = np.concatenate(uv_a) * a.uv_pitch
     patch = np.concatenate(uv_b) * b.uv_pitch
-    transform, shift, residual = fit_uv(base, patch)
+    polarity = 1 if signed_alignment > 0 else -1
+    transform, shift, residual = fit_uv(base, patch, polarity)
     return dict(matches=len(base), median_distance_voxels=distance,
-                mean_normal_alignment=alignment, uv_residual_voxels=residual,
+                mean_normal_alignment=alignment, mean_signed_normal_alignment=signed_alignment,
+                normal_polarity=polarity, uv_residual_voxels=residual,
                 transform=transform.tolist(), shift=shift.tolist(),
                 base_center=np.median(base, axis=0).tolist())
 
 
-def fit_uv(base, patch):
+def fit_uv(base, patch, polarity):
     """Robust rigid fit between metric UV coordinates of shared tangent points."""
     weights = np.ones(len(base))
     for _ in range(6):
         a, b = (np.average(uv, axis=0, weights=weights) for uv in (base, patch))
         u, _, vh = np.linalg.svd((patch - b).T @ (weights[:, None] * (base - a)))
+        u[:, -1] *= polarity * np.sign(np.linalg.det(u @ vh))
         rotation = u @ vh
         shift = a - b @ rotation
         errors = np.linalg.norm(patch @ rotation + shift - base, axis=1)
@@ -246,6 +252,7 @@ def audit(chart):
         result = geometry.geometry_metrics(
             chart.xyz[region], chart.valid[region], mask_reference=True,
             quad_rows=(row - start, stop - start),
+            spacing_bounds=(MIN_SPACING, MAX_SPACING),
         )
         quads = result["valid_quads"]
         if ((result["valid_edges"] and not result["unit_spacing_pass"])
@@ -288,8 +295,8 @@ def metric_violations(chart, max_cosine, *, orientation_only=False):
         cosine = np.abs(np.sum(u[:-1] * w[:, :-1], axis=-1)
                         / np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
         bad_cells |= cells & (cosine > max_cosine)
-        bad_u = v[:, :-1] & v[:, 1:] & ((lu < 0.45) | (lu > MAX_CERTIFIED_SPACING))
-        bad_v = v[:-1] & v[1:] & ((lv < 0.45) | (lv > MAX_CERTIFIED_SPACING))
+        bad_u = v[:, :-1] & v[:, 1:] & ((lu < MIN_SPACING) | (lu > MAX_SPACING))
+        bad_v = v[:-1] & v[1:] & ((lv < MIN_SPACING) | (lv > MAX_SPACING))
         count = len(bad_cells[core])
         local = remove[row:row + count + 1]
         local[:-1, :-1] |= bad_cells[core] | bad_u[core] | bad_v[core, :-1]
@@ -302,11 +309,10 @@ def metric_violations(chart, max_cosine, *, orientation_only=False):
     return remove
 
 
-def crop(chart):
-    rows = np.flatnonzero(chart.valid.any(axis=1))
-    cols = np.flatnonzero(chart.valid.any(axis=0))
-    region = np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
-    return Chart(chart.xyz[region], chart.valid[region], chart.name)
+def crop_region(valid):
+    rows = np.flatnonzero(valid.any(axis=1))
+    cols = np.flatnonzero(valid.any(axis=0))
+    return np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
 
 
 def surface_normals(chart):
@@ -334,10 +340,11 @@ def surface_normals(chart):
     return normals
 
 
-def relax_welded(chart, conflict, cfg, relaxer, hip):
+def relax_welded(chart, normals, conflict, cfg, relaxer, hip):
     geometry = module("03_expand_and_certify")
-    normals = surface_normals(chart)
-    proposed, _ = relaxer.relax_chart(chart.xyz, normals, chart.valid, cfg, welded=True)
+    proposed, _ = relaxer.relax_chart(
+        chart.xyz, normals, chart.valid, cfg, spacing=UV_PITCH, welded=True,
+    )
     delta = proposed - chart.xyz
     valid = chart.valid
     # Keep the full update unless it introduces defects where the input was
@@ -372,15 +379,16 @@ def relax_welded(chart, conflict, cfg, relaxer, hip):
     raise failure
 
 
-def clean_weld(candidate, valid, conflict, cfg, relaxer, hip):
+def clean_weld(candidate, valid_before, conflict, cfg, relaxer, hip):
     geometry = module("03_expand_and_certify")
-    mask = np.ascontiguousarray(valid & geometry.G.in_bounds(candidate.xyz, cfg))
+    before_pixels = int(valid_before.sum())
+    mask = np.ascontiguousarray(valid_before & geometry.G.in_bounds(candidate.xyz, cfg))
     fill = np.empty(mask.shape, np.uint8)
     for _ in range(3):
         folds = metric_violations(Chart(candidate.xyz, mask, candidate.name), MAX_UV_COSINE,
                                   orientation_only=True)
         check(hip.lib.stitch_clean(ptr(candidate.xyz), ptr(mask), ptr(folds), ptr(fill),
-                                   *mask.shape, MAX_UV_COSINE))
+                                   *mask.shape, MAX_UV_COSINE, MIN_SPACING, MAX_SPACING))
         # Export a single edge-connected triangle mesh. Vertex-only bridges
         # in the input mask do not connect the incident faces in the OBJ.
         quads, count = ndi.label(shared_quads(mask))
@@ -397,14 +405,6 @@ def clean_weld(candidate, valid, conflict, cfg, relaxer, hip):
         mask = surface
         if metrics is not None and metrics["maximum_abs_uv_cosine"] <= MAX_UV_COSINE:
             break
-        if mask.sum() < MIN_RETENTION * valid.sum():
-            break
-    retention = mask.sum() / valid.sum()
-    if retention < MIN_RETENTION:
-        raise WeldedGeometryError(
-            f"Post-ARAP cleanup retained {retention:.2%} of the projected mask "
-            f"(required {MIN_RETENTION:.0%})"
-        )
 
     # Recheck the four-connected rim after removing any source fragments.
     rows, cols = np.nonzero(
@@ -419,7 +419,7 @@ def clean_weld(candidate, valid, conflict, cfg, relaxer, hip):
     supported = ((strength > 0) & ((measured * reference).sum(axis=1) >= 0.9)
                  & (np.linalg.norm(snapped - points, axis=1) <= 0.75)
                  & geometry.G.in_bounds(points, cfg))
-    pruned = int(valid.sum() - mask.sum())
+    pruned = before_pixels - int(mask.sum())
     mask[rows[supported], cols[supported]] = True
     metrics = audit(candidate)
     if (metrics is None or metrics["maximum_abs_uv_cosine"] > MAX_UV_COSINE
@@ -433,10 +433,18 @@ def clean_weld(candidate, valid, conflict, cfg, relaxer, hip):
         raise WeldedGeometryError(
             f"Post-ARAP maximum UV cosine {metrics['maximum_abs_uv_cosine']:.6f} exceeds {MAX_UV_COSINE}"
         )
+    after_pixels = int(mask.sum())
+    retention = after_pixels / max(1, before_pixels)
+    if retention < MIN_RETENTION:
+        raise WeldedGeometryError(
+            f"Post-ARAP cleanup retained {retention:.2%} of the projected union mask "
+            f"({after_pixels}/{before_pixels}, required {MIN_RETENTION:.0%})"
+        )
     rows, cols = rows[supported], cols[supported]
     quads = sum(int(mask[rows + dy, cols + dx].sum())
                 for dy in (-1, 1) for dx in (-1, 1))
-    metrics.update(pruned_vertices=pruned, mask_retention=float(retention),
+    metrics.update(pruned_vertices=pruned, mask_retention=retention,
+                   valid_before=before_pixels, valid_after=after_pixels,
                    interior_fill=dict(holes=len(rows), quads=quads))
     return candidate, metrics
 
@@ -524,6 +532,10 @@ def component_placements(group, edges, charts):
                 transforms[i] = rotation.T @ transforms[j]
             break
 
+    for i, j, data in links:
+        if np.sign(np.linalg.det(transforms[i] @ transforms[j])) != data["normal_polarity"]:
+            raise WeldedGeometryError("Inconsistent normal polarity around a welded chart cycle")
+
     angles = np.array([np.arctan2(*transforms[k][0, ::-1]) for k in range(len(group))])
     handedness = np.array([np.sign(np.linalg.det(transforms[k])) for k in range(len(group))])
     matrix = np.zeros((len(links), len(group)))
@@ -548,7 +560,8 @@ def component_placements(group, edges, charts):
         offsets[1:] = np.linalg.lstsq(matrix[:, 1:], rhs, rcond=None)[0]
     return [
         dict(patch=charts[i].name, rotation=rotation.tolist(),
-             offset_uv_voxels=offset.tolist(), input_uv_pitch_voxels=charts[i].uv_pitch.tolist())
+             offset_uv_voxels=offset.tolist(), normal_polarity=int(np.sign(np.linalg.det(rotation))),
+             input_uv_pitch_voxels=charts[i].uv_pitch.tolist())
         for i, rotation, offset in zip(group, rotations, offsets)
     ]
 
@@ -561,7 +574,7 @@ def project_chart(chart, placement, *, bounds_only=False):
     transform = np.asarray(placement["rotation"]) * chart.uv_pitch[:, None]
     offset = np.asarray(placement["offset_uv_voxels"])
     y, x = np.nonzero(chart.valid)
-    uv = np.column_stack((x, y)) @ transform + offset
+    uv = (np.column_stack((x, y)) @ transform + offset) / UV_PITCH
     low = np.ceil(uv.min(axis=0) - 1e-8).astype(int)
     high = np.floor(uv.max(axis=0) + 1e-8).astype(int)
     if bounds_only:
@@ -578,37 +591,40 @@ def composite_component(group, placements, charts, hip):
     high = np.max([box[1] for box in bounds], axis=0)
     shape = tuple((high - low + 1)[::-1])
     xyz = np.zeros((*shape, 3), np.float32)
+    normals = np.zeros_like(xyz)
     anchor = np.zeros_like(xyz)
-    weight = np.zeros(shape, np.float32)
+    clearance = np.zeros(shape, np.float32)
     conflict = np.zeros(shape, bool)
+    owner = np.full(shape, -1, np.int32)
     for i, placement in zip(group, placements):
         chart = charts[i]
         projected, start, stop = project_chart(chart, placement)
         if np.any(start > stop):
             continue
-        raster, status = hip.raster(chart, projected, tuple((stop - start + 1)[::-1]))
+        raster, raster_normals, status = hip.raster(chart, projected, tuple((stop - start + 1)[::-1]))
         x0, y0 = start - low
         x1, y1 = stop - low + 1
         region = np.s_[y0:y1, x0:x1]
         supported = status == 1
-        occupied = weight[region] > 0
+        occupied = clearance[region] > 0
         common = supported & occupied & ~conflict[region]
         delta = raster[common] - anchor[region][common]
         conflict[region][common] = np.linalg.norm(delta, axis=1) > MAX_SURFACE_DISTANCE
         conflict[region] |= status == 2
-        supported &= ~conflict[region]
         anchor[region][supported & ~occupied] = raster[supported & ~occupied]
-        patch_weight = np.minimum(32, ndi.distance_transform_edt(
-            np.pad(supported, 1))[1:-1, 1:-1]).astype(np.float32)
-        xyz[region] += raster * patch_weight[..., None]
-        weight[region] += patch_weight
+        distance = ndi.distance_transform_edt(np.pad(supported, 1))[1:-1, 1:-1].astype(np.float32)
+        take = distance > clearance[region]
+        xyz[region][take] = raster[take]
+        normals[region][take] = raster_normals[take] * placement["normal_polarity"]
+        clearance[region][take] = distance[take]
+        owner[region][take] = i
         placement["raster_pixels"] = int(supported.sum())
-    valid = (weight > 0) & ~conflict
-    np.divide(xyz, weight[..., None], out=xyz, where=valid[..., None])
-    xyz[~valid] = 0
+    # Multiple welded charts can cover a UV pixel with different XYZ.
+    # Keep the max-clearance sample and let the mesh audit evaluate its seam.
+    valid = owner >= 0
     if not shared_quads(valid).any():
         raise WeldedGeometryError("Component has no rasterized certified quads")
-    return Chart(xyz, valid, "connected_sheet"), conflict, low.tolist()
+    return Chart(xyz, valid, "connected_sheet"), normals, owner, conflict, low.tolist()
 
 
 def main():
@@ -653,7 +669,7 @@ def main():
     for group, diagnostic in zip(groups, diagnostics["components"]):
         try:
             placements = component_placements(group, edges, charts)
-            chart, conflict, origin = composite_component(group, placements, charts, hip)
+            chart, normals, owner, conflict, origin = composite_component(group, placements, charts, hip)
             potential_fill = (~chart.valid & ~conflict
                               & (ndi.convolve(chart.valid.astype(np.uint8), RIM,
                                               mode="constant") == 4))
@@ -665,15 +681,19 @@ def main():
             if upper_bound <= best_pixels:
                 continue
             if args.require_full_sheet and (min(chart.valid.shape) < 1800
-                    or (min(chart.valid.shape) - 1) * MAX_CERTIFIED_SPACING * VOXEL_MM < 15):
+                    or (min(chart.valid.shape) - 1) * MAX_SPACING * VOXEL_MM < 15):
                 raise WeldedGeometryError("Projected canvas cannot reach the full-sheet size target")
             spans = physical_spans(chart)
             diagnostic.update(projected_width_mm=spans[0], projected_height_mm=spans[1])
             print(f"Component of {len(group)} charts on {chart.valid.shape}, "
                   f"projected span {spans[0]:.3f} × {spans[1]:.3f} mm, "
                   f"{conflict.sum()} conflicting UV pixels", flush=True)
-            chart, metrics = relax_welded(chart, conflict, cfg, relaxer, hip)
-            chart = crop(chart)
+            chart, metrics = relax_welded(chart, normals, conflict, cfg, relaxer, hip)
+            region = crop_region(chart.valid)
+            chart = Chart(chart.xyz[region], chart.valid[region], chart.name)
+            retained = np.bincount(owner[region][chart.valid] + 1, minlength=len(charts) + 1)
+            for i, placement in zip(group, placements):
+                placement["retained_source_pixels"] = int(retained[i + 1])
             spans = physical_spans(chart)
             target = min(chart.valid.shape) >= 1800 and min(spans) >= 15
             pixels = int(chart.valid.sum())
@@ -682,7 +702,11 @@ def main():
             if args.require_full_sheet and not target:
                 raise WeldedGeometryError("Assembly falls short of the full-sheet size target")
             if pixels > best_pixels:
-                best = chart, placements, metrics, spans, target
+                reference = normals[region]
+                normals = surface_normals(chart)
+                flip = chart.valid & (np.sum(normals * reference, axis=-1) < 0)
+                normals[flip] *= -1
+                best = chart, normals, placements, metrics, spans, target
                 best_pixels = pixels
         except WeldedGeometryError as error:
             rejected.append(dict(patches=diagnostic["patches"], reason=str(error)))
@@ -690,12 +714,11 @@ def main():
     if not charts:
         rejected.append(dict(reason="No certified CT-only charts"))
     if best is not None:
-        chart, joins, metrics, (width_mm, height_mm), target = best
+        chart, normals, joins, metrics, (width_mm, height_mm), target = best
         h, w = chart.valid.shape
         dest = out / "stitched" / f"assembly_{len(reports) + 1:04d}"
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "stitch_report.json").unlink(missing_ok=True)
-        normals = surface_normals(chart)
         np.save(dest / "xyz.npy", chart.xyz)
         np.save(dest / "normals.npy", normals)
         np.save(dest / "valid.npy", chart.valid)
@@ -707,7 +730,9 @@ def main():
         )
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
-            uv_width=w, uv_height=h, uv_pixel_pitch_voxels=1.0, uv_pixel_pitch_um=2.399,
+            uv_width=w, uv_height=h, uv_pixel_pitch_voxels=float(UV_PITCH), uv_pixel_pitch_um=UV_PITCH * VOXEL_MM * 1000,
+            uv_extent_width_mm=(w - 1) * UV_PITCH * VOXEL_MM,
+            uv_extent_height_mm=(h - 1) * UV_PITCH * VOXEL_MM,
             chart_width_mm=width_mm, chart_height_mm=height_mm,
             target_size_reached=target,
             ct_only=True, artifacts=str(dest),

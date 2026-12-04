@@ -1,4 +1,4 @@
-// Rasterize the certified triangles on a one-voxel UV lattice.
+// Rasterize the certified triangles on a regular UV lattice.
 // A second pass rejects multiple world-space layers at the same canvas pixel.
 static __device__ void uv_triangle(int id, int width, int *vertices) {
   int a = (id / 2 / (width - 1)) * width + id / 2 % (width - 1);
@@ -64,25 +64,30 @@ static __global__ void uv_raster(const float3 *xyz, const float2 *uv,
 
 static __global__ void uv_resolve(const float3 *source, const float2 *uv,
                                        int sw, int h, int w, const int *owner,
-                                       const int *conflict, float3 *xyz, uint8_t *status) {
+                                       const int *conflict, float3 *xyz, float3 *normals, uint8_t *status) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= h*w) return;
   xyz[i] = make_float3(0,0,0);
+  normals[i] = make_float3(0,0,0);
   status[i] = conflict[i] ? 2 : owner[i] < 0x7f7f7f7f;
   if (status[i] != 1) return;
   int v[3];
   uv_triangle(owner[i], sw, v);
+  float3 normal = area_vector(difference(source[v[1]],source[v[0]]),
+                              difference(source[v[2]],source[v[0]]));
+  float scale = rsqrtf(fmaxf(inner(normal,normal),1e-16f));
+  normals[i] = make_float3(normal.x*scale,normal.y*scale,normal.z*scale);
   xyz[i] = uv_point(source, uv, v, make_float2(i%w,i/w));
 }
 
 extern "C" int stitch_uv_raster(const float *xyz, const float *uv, const uint8_t *mask,
                                      int sh, int sw, int h, int w, float layer_distance,
-                                     float *result, uint8_t *status) {
+                                     float *result, float *normals, uint8_t *status) {
   if (sh < 2 || sw < 2 || sh > 0x7f7f7f7f/2/sw ||
       h <= 0 || w <= 0 || h > INT32_MAX/w || layer_distance <= 0)
     return hipErrorInvalidValue;
   const int triangles = 2*(sh-1)*(sw-1), count = h*w;
-  Buffer<float3> points, output;
+  Buffer<float3> points, output, directions;
   Buffer<float2> projected;
   Buffer<uint8_t> valid, flags;
   Buffer<int> owner, conflict;
@@ -92,6 +97,7 @@ extern "C" int stitch_uv_raster(const float *xyz, const float *uv, const uint8_t
   HIP_CHECK(owner.allocate(count));
   HIP_CHECK(conflict.allocate(count));
   HIP_CHECK(output.allocate(count));
+  HIP_CHECK(directions.allocate(count));
   HIP_CHECK(flags.allocate(count));
   HIP_CHECK(hipMemsetAsync(owner.ptr, 0x7f, (size_t)count*sizeof(int)));
   HIP_CHECK(hipMemsetAsync(conflict.ptr, 0, (size_t)count*sizeof(int)));
@@ -102,8 +108,9 @@ extern "C" int stitch_uv_raster(const float *xyz, const float *uv, const uint8_t
                                          sw, triangles, h, w, owner.ptr, conflict.ptr, layer_distance);
   HIP_CHECK(hipGetLastError());
   uv_resolve<<<(count-1)/256+1,256>>>(points.ptr, projected.ptr, sw, h, w, owner.ptr,
-                                       conflict.ptr, output.ptr, flags.ptr);
+                                       conflict.ptr, output.ptr, directions.ptr, flags.ptr);
   HIP_CHECK(hipGetLastError());
   HIP_CHECK(output.download((float3 *)result, count));
+  HIP_CHECK(directions.download((float3 *)normals, count));
   return flags.download(status, count);
 }

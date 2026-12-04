@@ -525,7 +525,7 @@ static __global__ void apply_chart_snap(ChartGrid chart, const float3 *offset,
   chart.normal[i] = unit(add(n,mul(unit(normal[i]),0.25f)));
 }
 
-static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations, bool welded) {
+static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations, bool welded, int pitch) {
   size_t count = (size_t)fine.h*fine.w;
   int blocks = (count-1)/128+1;
   ResidentBuffer<float3> points, reference, solver, temp, smooth, normals;
@@ -552,7 +552,7 @@ static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations,
       smooth_chart<<<coarse_blocks,128>>>(input,temp.data,h,w,false,sigma,radius,welded);
       smooth_chart<<<coarse_blocks,128>>>(temp.data,smooth.data,h,w,true,sigma,radius,welded);
       prepare_frames<<<coarse_blocks,128>>>(coarse,smooth.data,normals.data,welded);
-      RES_TRY(arap_device(coarse.xyz,normals.data,coarse.valid,h,w,stride,iterations,
+      RES_TRY(arap_device(coarse.xyz,normals.data,coarse.valid,h,w,stride*pitch,iterations,
                           stride == 1 ? 1.0f : 0.35f,solver.data,scalar.data));
       coarse_delta<<<coarse_blocks,128>>>(fine,coarse,stride);
       prolong_tangent<<<blocks,128>>>(fine.h,fine.w,stride,fine.normal,fine.valid,coarse.xyz,fine.xyz);
@@ -577,7 +577,7 @@ extern "C" int sheet_resident(const float *xyz, const float *normals, const uint
                                int h, int w, int spacing, int steps, int iterations, int welded,
                                const int *bounds, const int *volume, sheet_load_tiles load,
                                float *output, uint8_t *mask, int *output_width) {
-  if (h < 2 || w < 2 || h > INT32_MAX/w || (spacing != 1 && spacing != 4) ||
+  if (h < 2 || w < 2 || h > INT32_MAX/w || (spacing != 1 && spacing != (welded ? 2 : 4)) ||
       steps < 0 || iterations < 1 || !load) return hipErrorInvalidValue;
   ResidentCT ct;
   RES_TRY(ct.init(bounds,volume,load));
@@ -620,7 +620,7 @@ extern "C" int sheet_resident(const float *xyz, const float *normals, const uint
     RES_TRY(hipGetLastError());
     RES_TRY(hipStreamSynchronize(0));
   }
-  RES_TRY(relax_resident(fine,ct,iterations,welded != 0));
+  RES_TRY(relax_resident(fine,ct,iterations,welded != 0,welded ? spacing : 1));
   RES_TRY(hipMemcpy(output,fine.xyz,count*sizeof(float3),hipMemcpyDeviceToHost));
   RES_TRY(hipMemcpy(mask,fine.valid,count,hipMemcpyDeviceToHost));
   *output_width = fine.w;

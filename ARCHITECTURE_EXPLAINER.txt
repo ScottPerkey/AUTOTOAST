@@ -329,8 +329,10 @@ Cache integrity errors still propagate.
    Write float TIFF probabilities with invalid pixels zero. For display
    map the valid 2nd and 98th percentiles linearly to 0 and 255, clipping
    and rounding. The left panel is CLAHE (clip limit 2, 8-by-8 tiles) of
-   max_{d=-3..3} I_d. Concatenate CLAHE, Reverse and Forward at native UV
-   size and black out invalid pixels.
+   max_{d=-3..3} I_d. Local histograms and clipping use valid pixels only,
+   including genuine zero-intensity CT values. Empty tiles borrow the nearest
+   populated transfer curve. Interpolate the curves at valid pixels and leave
+   invalid pixels black in all three panels.
 
 05 — Patch discovery, registration, welded geometry and export
 -------------------------------------------------------------
@@ -356,26 +358,32 @@ Cache integrity errors still propagate.
    product of paired unit normals is at least 0.92. Estimate normals with
    centered four-voxel UV offsets, using smaller valid stencils or the
    incident triangle normal near boundaries. Apply the same tests within
-   and across XY and Z windows.
+   and across XY and Z windows. Preserve the mean signed dot product to
+   determine relative normal polarity on every link.
 3. Calibrate the two native chart axes using their median 3D neighbor
    spacing. Fit rigid 2D transforms to the paired tangent-plane UV points
    with robust weights. Synchronize orientations through the overlap graph
    and solve canvas translations at the overlap centers by weighted least
-   squares. Each connected component shares a lattice at one native CT voxel
-   per pixel (2.399 micrometers). HIP rasterizes the certified triangles on
-   this lattice by barycentric interpolation.
-4. Blend consistent XYZ samples using distance to the chart mask boundary,
-   capped at 32 pixels. Mask inconsistent world-space projections and exclude
-   those pixels from pinhole filling.
+   squares. Propagate the sign from signed overlap normals through each
+   component and reject contradictory cycles. The normal sign also sets the
+   handedness of the chart's UV transform. HIP rasterizes the certified
+   triangles at two native voxels per UV pixel (4.798 micrometers), returning
+   barycentric XYZ and oriented triangle normals.
+4. Select XYZ and the sign-corrected normal from the chart with the greatest
+   interior distance to its raster boundary. Within-chart layer conflicts
+   cannot contribute samples. Record inter-chart projection conflicts for
+   seam diagnostics and exclude conflicts from pinhole filling. The mesh
+   audit checks the selected XYZ across seams.
 5. Run resident HIP ARAP over the whole composite at strides 8, 4, 2 and 1,
    with tangent projection and local CT ridge snapping. Backtrack new metric
    or ROI defects. Native nine-color pruning removes spacing, shear and
    orientation defects while preserving the connectivity of retained vertices. The
    pinhole pass proposes enclosed vertices that restore one to four quads.
-   Check the proposals against CT. Require at least 85% retention of the
-   projected mask before pinhole fills, one edge-connected triangle mesh,
-   positive local Jacobians, allowable edge spacing and maximum absolute UV cosine at most
-   0.35.
+   Check the proposals against CT. Divide the final valid vertex count by
+   the projected valid union count before cleanup and require at least 85%.
+   Require one edge-connected triangle mesh, positive local Jacobians, spacing
+   of 0.90 to 3.70 native voxels and maximum absolute UV cosine at most 0.35.
+   Align final mesh normals to the source polarity before recto sampling.
 6. Select the passing component with the most retained UV pixels. A raster
    whose projected support and possible pinhole fills cannot exceed the
    leading candidate can skip relaxation. Crop to the retained mask. Measure
@@ -385,7 +393,8 @@ Cache integrity errors still propagate.
    samples and 15 mm of arc. A passing assembly writes native XYZ positions
    and UVs ((u+0.5)/W, 1-(v+0.5)/H) to surface.obj. Stage 4 writes 65 registered
    TIFF layers and a native-size three-panel PNG. Stage 5 records its graph,
-   canvas dimensions, measured spans and any rejections in 05_report.json.
+   retained source contributions, UV dimensions, nominal UV extents, measured
+   uninterrupted XYZ arc spans and rejections in 05_report.json.
    Source patches carry the Stage 3 clearance certificates.
 
 Example expanded run:
@@ -407,7 +416,8 @@ hip_stitch.hip and hip_stitch_uv.inc
   residual, barycentric UV and a unit normal for the closest triangle.
 - uv_raster assigns the lowest covering triangle index to each integer
   canvas site. A second pass compares the XYZ interpolation of all covering
-  triangles and marks inconsistent layers. uv_resolve emits consistent XYZ.
+  triangles and marks inconsistent layers. uv_resolve emits consistent XYZ
+  and the source triangle unit normal.
 
 hip_sheet_geometry.hip
 
@@ -698,3 +708,36 @@ projected mask before pinhole fills. Eleven CT-supported pinholes restored
 42 quads. Verification counted 3,073,938 OBJ faces, checked all 65 TIFFs
 at 1681 x 1677 pixels and decoded the 5043 x 1677 three-panel PNG. The
 clean six-library HIP build and pipeline Python compilation passed.
+
+GFX1201 TWO-VOXEL STAGE 5 VERIFICATION
+-------------------------------------
+
+The direct offline run loaded all 93 CT-only charts from 20 cached windows
+in outputs/recto_15mm_verify/patches over Z=[6000,12144). There were 21 local
+overlap links in 73 transitive components and one cross-Z link. That link
+joined windows [9072,11120) and [10096,12144). Its rigid fit had a median UV
+residual of 47.451034632234524 native voxels and 102,696 conflicting
+projections on the two-voxel lattice. The final cleanup attempt retained
+305,022 of 849,215 union-mask pixels (35.92%). The 85% gate rejected the
+cross-Z candidate. Separate seam-centered rigid-fit trials also fell short.
+With two-voxel rasterization alone, the largest connected quad components
+of the two individual charts contained 82.45% and 71.41% of their quads,
+respectively. The saved input did not yield a certified multi-Z assembly.
+
+The largest certified export, assembly_0001, has 765 x 1131 UV pixels at
+4.798 micrometers per UV pixel. Its center-to-center UV extents are exactly
+3.665672 x 5.421740 mm. Its longest uninterrupted XYZ arcs measure
+2.28493857100102 x 1.9512176341106184 mm along U and V, respectively.
+The mesh has 426,756 valid vertices, 388,561 quads and a maximum absolute
+UV cosine of 0.3498423099517822. The run records its measurements and
+component rejections in outputs/recto_15mm_verify/05_report.json.
+
+The export used sheet_0002 from the Z=[8048,10096) window. Whole-assembly
+HIP ARAP ran at strides 8, 4, 2 and 1. The accepted locally backtracked
+update and HIP cleanup retained 426,756 of 485,969 union-mask pixels
+(87.81547794200865%). CT verification accepted 59 pinhole proposals that
+restored 225 quads. Verification counted 777,122 OBJ faces, decoded all
+65 TIFF layers at 765 x 1131, and verified the 2295 x 1131 PNG at pixel
+level, including zero background and valid-mask-only CLAHE and percentile
+scaling. The clean six-library HIP build, Python compilation and synthetic
+HIP raster, polarity and one-through-four-quad pinhole checks passed.

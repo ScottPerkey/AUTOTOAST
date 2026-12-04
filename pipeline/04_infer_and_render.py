@@ -16,6 +16,7 @@ import tifffile
 from scipy import ndimage as ndi
 
 from run_pipeline import (
+    ASSEMBLY_UV_PITCH,
     PYTHON,
     ROOT,
     atomic_json,
@@ -197,6 +198,53 @@ def percentile_image(values, valid):
     return image, [float(low), float(high)]
 
 
+def masked_clahe(values, valid, clip_limit=2.0, tiles=8):
+    """Equalize local uint8 histograms and interpolate their transfer curves."""
+    h, w = valid.shape
+    rows, cols = (np.linspace(0, size, min(size, tiles) + 1, dtype=int)
+                  for size in (h, w))
+    luts = np.zeros((len(rows) - 1, len(cols) - 1, 256), np.float32)
+    occupied = np.zeros(luts.shape[:2], bool)
+    levels = np.arange(256)
+    for y, (top, bottom) in enumerate(zip(rows, rows[1:])):
+        for x, (left, right) in enumerate(zip(cols, cols[1:])):
+            tile = np.s_[top:bottom, left:right]
+            pixels = values[tile][valid[tile]]
+            if not pixels.size:
+                continue
+            occupied[y, x] = True
+            histogram = np.bincount(pixels, minlength=256)
+            limit = max(1, int(clip_limit * pixels.size / 256))
+            clipped = np.minimum(histogram, limit)
+            batch, remainder = divmod(int((histogram - clipped).sum()), 256)
+            clipped += batch
+            if remainder:
+                clipped[levels[::256 // remainder][:remainder]] += 1
+            luts[y, x] = np.cumsum(clipped) * (255 / pixels.size)
+    image = np.zeros_like(values)
+    if not occupied.any():
+        return image
+    # Empty tiles borrow a transfer curve made entirely from valid pixels.
+    nearest = ndi.distance_transform_edt(~occupied, return_distances=False, return_indices=True)
+    luts = luts[tuple(nearest)]
+
+    def interpolation(bounds, size):
+        centers = (bounds[:-1] + bounds[1:] - 1) / 2
+        t = np.interp(np.arange(size), centers, np.arange(len(centers)))
+        low = t.astype(np.intp)
+        return low, np.minimum(low + 1, len(centers) - 1), t - low
+
+    y0, y1, dy = interpolation(rows, h)
+    x0, x1, dx = interpolation(cols, w)
+    for y in range(h):
+        x = np.flatnonzero(valid[y])
+        p = values[y, x]
+        top = luts[y0[y], x0[x], p] * (1 - dx[x]) + luts[y0[y], x1[x], p] * dx[x]
+        bottom = luts[y1[y], x0[x], p] * (1 - dx[x]) + luts[y1[y], x1[x], p] * dx[x]
+        image[y, x] = np.rint(top * (1 - dy[y]) + bottom * dy[y]).astype(np.uint8)
+    return image
+
+
 def infer_slide(stack, valid, nearest, tiles, window, shift, reverse, model, torch, functional):
     h, w = valid.shape
     accumulated = np.zeros((max(256, h), max(256, w)), np.float32)
@@ -235,7 +283,7 @@ def local_sharpness(probability, nearest, support):
     return ndi.gaussian_filter(laplacian, 2.0) / support
 
 
-def infer_surface(folder, model, torch, functional):
+def infer_surface(folder, model, torch, functional, *, uv_pitch=1):
     valid = np.load(folder / "inference_valid.npy")
     h, w = valid.shape
     nearest = ndi.distance_transform_edt(
@@ -280,8 +328,7 @@ def infer_surface(folder, model, torch, functional):
         ranges.append(limits)
 
     fibers = tifffile.imread(folder / "fibers7.tif")
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(fibers.max(axis=0))
-    clahe[~valid] = 0
+    clahe = masked_clahe(fibers.max(axis=0), valid)
     if not cv2.imwrite(str(folder / "three_panel.png"), np.concatenate([clahe, *panels], axis=1)):
         raise OSError("PNG export failed")
     return dict(
@@ -292,7 +339,7 @@ def infer_surface(folder, model, torch, functional):
         percentile_ranges_reverse_forward=ranges,
         probability_fusion="local Gaussian-Laplacian sharpness-weighted maximum",
         sliding_offsets=SLIDES,
-        pixels_per_native_voxel=1,
+        pixels_per_native_voxel=1 / uv_pitch,
         invalid_probability_zero=True,
         image=str((folder / "three_panel.png").resolve()),
     )
@@ -340,7 +387,7 @@ def main():
         .to("cuda")
     )
     results = [
-        infer_surface(folder, model, torch, functional)
+        infer_surface(folder, model, torch, functional, uv_pitch=ASSEMBLY_UV_PITCH if args.assembly else 1)
         for folder in folders
     ]
     atomic_json(

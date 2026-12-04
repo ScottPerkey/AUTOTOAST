@@ -162,7 +162,8 @@ def certify_clearance(candidates, cfg):
         grid.close()
 
 
-def geometry_metrics(xyz, valid, *, mask_reference=False, quad_rows=None):
+def geometry_metrics(xyz, valid, *, mask_reference=False, quad_rows=None,
+                     spacing_bounds=(0.45, 1.85)):
     # In slab audits the halo contributes to orientation references only.
     first, stop = quad_rows or (0, len(valid) - 1)
     core = slice(first, stop)
@@ -197,7 +198,7 @@ def geometry_metrics(xyz, valid, *, mask_reference=False, quad_rows=None):
         spacing_min=float(spacing.min()) if len(spacing) else 0.0,
         spacing_max=float(spacing.max()) if len(spacing) else 0.0,
         unit_spacing_pass=bool(
-            len(spacing) and ((spacing >= 0.45) & (spacing <= 1.85)).all()
+            len(spacing) and ((spacing >= spacing_bounds[0]) & (spacing <= spacing_bounds[1])).all()
         ),
         positive_local_jacobian=bool(cells.any() and (jacobian[core][cells] > 1e-6).all()),
         minimum_quad_area=float(area[core][cells].min()) if cells.any() else 0.0,

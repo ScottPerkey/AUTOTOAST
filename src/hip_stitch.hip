@@ -134,10 +134,10 @@ extern "C" int stitch_match_surface(const float *xyz, int count, int width,
   return out.download(result,7ull*nq);
 }
 
-static __device__ bool spacing_ok(float3 a, float3 b) {
+static __device__ bool spacing_ok(float3 a, float3 b, float min_sq, float max_sq) {
   float3 edge = difference(a, b);
   float squared = inner(edge, edge);
-  return squared >= 0.45f*0.45f && squared <= 1.85f*1.85f;
+  return squared >= min_sq && squared <= max_sq;
 }
 
 static __device__ bool shear_ok(float3 a, float3 b, float3 d, float cosine) {
@@ -152,12 +152,12 @@ static __device__ bool present(const uint8_t *mask, int h, int w, int y, int x) 
 
 static __device__ bool bad_geometry(const float3 *xyz, const uint8_t *mask,
                                     const uint8_t *fold,
-                                      int h, int w, int y, int x, float cosine) {
+                                      int h, int w, int y, int x, float cosine, float min_sq, float max_sq) {
   int i = y*w+x;
   for (int direction = -1; direction <= 1; direction += 2) {
-    if (present(mask,h,w,y,x+direction) && !spacing_ok(xyz[i],xyz[i+direction]))
+    if (present(mask,h,w,y,x+direction) && !spacing_ok(xyz[i],xyz[i+direction],min_sq,max_sq))
       return true;
-    if (present(mask,h,w,y+direction,x) && !spacing_ok(xyz[i],xyz[i+direction*w]))
+    if (present(mask,h,w,y+direction,x) && !spacing_ok(xyz[i],xyz[i+direction*w],min_sq,max_sq))
       return true;
   }
   for (int yy = max(0,y-1); yy <= min(y,h-2); ++yy)
@@ -175,12 +175,12 @@ static __device__ bool bad_geometry(const float3 *xyz, const uint8_t *mask,
 // connectivity of any two retained vertices, including narrow bridges.
 static __global__ void peel_boundary(uint8_t *mask, const float3 *xyz,
                                      const uint8_t *fold, int h, int w,
-                                     int cy, int cx, float cosine, int *removed) {
+                                     int cy, int cx, float cosine, float min_sq, float max_sq, int *removed) {
   int stride = (w+2)/3;
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   int x = (i%stride)*3+cx, y = (i/stride)*3+cy;
   if (x >= w || y >= h || !mask[y*w+x] ||
-      !bad_geometry(xyz,mask,fold,h,w,y,x,cosine)) return;
+      !bad_geometry(xyz,mask,fold,h,w,y,x,cosine,min_sq,max_sq)) return;
   unsigned ring = 0;
   const int dy[] = {-1,-1,0,1,1,1,0,-1};
   const int dx[] = {0,1,1,1,0,-1,-1,-1};
@@ -204,7 +204,7 @@ static __device__ bool pinhole_center(const uint8_t *mask, int h, int w, int y, 
 }
 
 static __global__ void isolated_pinhole(float3 *xyz, const uint8_t *mask,
-                                         uint8_t *fill, int h, int w, float cosine) {
+                                         uint8_t *fill, int h, int w, float cosine, float min_sq, float max_sq) {
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= h*w) return;
   fill[i] = 0;
@@ -218,8 +218,8 @@ static __global__ void isolated_pinhole(float3 *xyz, const uint8_t *mask,
   float3 p = make_float3((left.x+right.x+up.x+down.x)*0.25f,
                          (left.y+right.y+up.y+down.y)*0.25f,
                          (left.z+right.z+up.z+down.z)*0.25f);
-  if (!spacing_ok(p,left) || !spacing_ok(p,right) ||
-      !spacing_ok(p,up) || !spacing_ok(p,down)) return;
+  if (!spacing_ok(p,left,min_sq,max_sq) || !spacing_ok(p,right,min_sq,max_sq) ||
+      !spacing_ok(p,up,min_sq,max_sq) || !spacing_ok(p,down,min_sq,max_sq)) return;
   float3 normal = area_vector(difference(right,left), difference(down,up));
   const int cells[] = {i-w-1, i-w, i-1, i};
   const int diagonal[] = {i-w-1, i-w+1, i+w-1, i+w+1};
@@ -240,9 +240,10 @@ static __global__ void isolated_pinhole(float3 *xyz, const uint8_t *mask,
 }
 
 extern "C" int stitch_clean(float *xyz, uint8_t *valid, const uint8_t *fold,
-                             uint8_t *pinhole, int h, int w, float cosine) {
-  if (h < 2 || w < 2 || h > INT32_MAX/w || !(cosine > 0 && cosine < 1))
+                             uint8_t *pinhole, int h, int w, float cosine, float min_spacing, float max_spacing) {
+  if (h < 2 || w < 2 || h > INT32_MAX/w || !(cosine > 0 && cosine < 1) || !(min_spacing > 0 && max_spacing >= min_spacing))
     return hipErrorInvalidValue;
+  float min_sq = min_spacing*min_spacing, max_sq = max_spacing*max_spacing;
   int count = h*w, blocks = (count-1)/256+1;
   int color_blocks = (((h+2)/3)*((w+2)/3)-1)/256+1;
   Buffer<float> points;
@@ -257,13 +258,13 @@ extern "C" int stitch_clean(float *xyz, uint8_t *valid, const uint8_t *fold,
     HIP_CHECK(hipMemsetAsync(changed.ptr, 0, sizeof(int)));
     for (int y = 0; y < 3; ++y)
       for (int x = 0; x < 3; ++x)
-        peel_boundary<<<color_blocks,256>>>(mask.ptr,(float3 *)points.ptr,folds.ptr,h,w,y,x,cosine,changed.ptr);
+        peel_boundary<<<color_blocks,256>>>(mask.ptr,(float3 *)points.ptr,folds.ptr,h,w,y,x,cosine,min_sq,max_sq,changed.ptr);
     HIP_CHECK(hipGetLastError());
     int removed;
     HIP_CHECK(changed.download(&removed, 1));
     if (!removed) break;
   }
-  isolated_pinhole<<<blocks,256>>>((float3 *)points.ptr,mask.ptr,fill.ptr,h,w,cosine);
+  isolated_pinhole<<<blocks,256>>>((float3 *)points.ptr,mask.ptr,fill.ptr,h,w,cosine,min_sq,max_sq);
   HIP_CHECK(hipGetLastError());
   HIP_CHECK(points.download(xyz, 3ull*count));
   HIP_CHECK(mask.download(valid, count));

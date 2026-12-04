@@ -118,6 +118,36 @@ def run_stage(stage, out, extra=()):
     )
 
 
+def completed_patch(path):
+    """Validate the Stage 3 completion marker and the arrays it certifies."""
+    try:
+        report = json.loads((path / "03_report.json").read_text())
+        if report["ct_only"] is not True or not isinstance(report["sheets"], list):
+            return False
+        for sheet in report["sheets"]:
+            name = sheet["id"]
+            if not name.startswith("sheet_") or Path(name).name != name:
+                return False
+            if sheet["certified"] is not True:
+                if sheet["certified"] is False:
+                    continue
+                return False
+            folder = path / "surfaces" / name
+            cert = json.loads((folder / "geometry_certificate.json").read_text())
+            if cert != sheet or cert["ct_only"] is not True or cert["metrics"]["valid_pixels"] <= 0:
+                return False
+            valid = np.load(folder / "valid.npy", mmap_mode="r")
+            if valid.ndim != 2 or valid.dtype != np.bool_:
+                return False
+            for filename in ("xyz.npy", "normals.npy"):
+                array = np.load(folder / filename, mmap_mode="r")
+                if array.shape != (*valid.shape, 3) or array.dtype != np.float32:
+                    return False
+        return bool(report["sheets"])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError):
+        return False
+
+
 def tiled_patches(out, cfg, stages):
     x0, y0, x1, y1 = cfg["xy_bounds"]
     windows = product(
@@ -127,6 +157,12 @@ def tiled_patches(out, cfg, stages):
     )
     for (za, zb), (ya, yb), (xa, xb) in windows:
         patch = out / "patches" / f"z{za}_{zb}_y{ya}_{yb}_x{xa}_{xb}"
+        if completed_patch(patch):
+            print(f"Reusing Stage 3 results: {patch}", flush=True)
+            if 4 in stages and not any(stage < 4 for stage in stages):
+                run_stage(4, patch)
+            yield patch
+            continue
         if any(stage < 5 for stage in stages):
             atomic_json(patch / "run_config.json", dict(
                 cfg, xy_bounds=[xa, ya, xb, yb], z_bounds=[za, zb],
@@ -141,10 +177,8 @@ def tiled_patches(out, cfg, stages):
                     print(f"Patch has no usable geometry: {patch}", flush=True)
                     break
             else:
-                if (patch / "03_report.json").exists():
+                if completed_patch(patch):
                     yield patch
-        elif (patch / "03_report.json").exists():
-            yield patch
 
 
 def main():

@@ -20,6 +20,14 @@ int sample_recto_depth_stack_hip(
     int32_t th, int32_t tw, const double *offsets, int32_t n_offsets,
     uint8_t *stack, uint8_t *coverage, int32_t side);
 
+/* Produce 65 unshifted, 68 reverse, and 68 forward layers in one pass.
+   The caller destroys the workspace even if creation returns an error. */
+int assembly_sampler_create(void **handle);
+void assembly_sampler_destroy(void *handle);
+int assembly_sample_tile(void *handle, const uint8_t *ct, int vz, int vy, int vx,
+                         const double *points, const double *normals, const uint8_t *valid,
+                         int n, uint8_t *stack, uint32_t *missing);
+
 #ifdef __cplusplus
 }
 #endif

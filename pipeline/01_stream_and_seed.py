@@ -5,11 +5,16 @@ interpreted as the source-declared fill value. Existing chunks are never evicted
 """
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import ctypes as C
+import fcntl
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
+from threading import Lock
 import time
 import urllib.error
 import urllib.request
@@ -63,6 +68,9 @@ class NativeCT:
         self.chunks = np.array(self.meta["chunks"])
         self.offline = offline
         self.memory = OrderedDict()
+        self.lock = Lock()
+        self.workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ct-chunk")
+        self.chunk_bytes = int(np.prod(self.chunks))
         self.url = (
             "https://vesuvius-challenge-open-data.s3.amazonaws.com/"
             + SOURCE.split("/", 3)[3]
@@ -88,14 +96,20 @@ class NativeCT:
 
     def flush(self):
         if self.dirty:
+            directory = os.open(self.cache / "chunks", os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
             atomic_json(self.manifest_path, self.manifest)
             self.dirty = False
 
     def chunk(self, index):
         key = ",".join(map(str, index))
-        if key in self.memory:
-            self.memory.move_to_end(key)
-            return self.memory[key]
+        with self.lock:
+            if key in self.memory:
+                self.memory.move_to_end(key)
+                return self.memory[key]
         name = "chunks/" + "_".join(map(str, index)) + ".chunk"
         path = self.cache / self.manifest["chunks"].get(key, name)
         record = self.manifest.get("records", {}).get(key)
@@ -106,12 +120,13 @@ class NativeCT:
         if not exists or (interrupted and not self.offline):
             if self.offline:
                 raise FileNotFoundError(f"Missing native CT chunk {key} (offline)")
-            if not self.live_checked:
-                if json.loads(self.request(".zarray")) != self.meta:
-                    raise ValueError(
-                        "Live Zarr metadata differs from the pinned source"
-                    )
-                self.live_checked = True
+            with self.lock:
+                if not self.live_checked:
+                    if json.loads(self.request(".zarray")) != self.meta:
+                        raise ValueError(
+                            "Live Zarr metadata differs from the pinned source"
+                        )
+                    self.live_checked = True
             suffix = self.meta["dimension_separator"].join(map(str, index))
             try:
                 data = self.request(suffix)
@@ -121,7 +136,7 @@ class NativeCT:
                 data = np.full(
                     tuple(self.chunks), self.meta["fill_value"], np.uint8
                 ).tobytes()
-            if len(data) != int(np.prod(self.chunks)):
+            if len(data) != self.chunk_bytes:
                 raise ValueError(f"Unexpected native CT chunk size: {key}")
             if interrupted and path.read_bytes() != data:
                 raise ValueError(f"Interrupted CT chunk differs from the pinned source: {key}")
@@ -130,55 +145,97 @@ class NativeCT:
             )
             if not interrupted:
                 temporary = path.with_suffix(".partial")
-                temporary.write_bytes(data)
+                with temporary.open("wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 temporary.replace(path)
-            self.manifest["chunks"][key] = name
-            self.manifest.setdefault("records", {})[key] = record
-            self.downloaded += 1
-            self.dirty = True
-        if not record:
-            raise ValueError(f"No integrity record for CT chunk {key}")
-        data = path.read_bytes()
-        if (
-            len(data) != int(np.prod(self.chunks))
-            or hashlib.sha256(data).hexdigest() != record["sha256"]
-        ):
-            raise ValueError(f"Native CT chunk size/hash mismatch: {path}")
+            with self.lock:
+                self.manifest["chunks"][key] = name
+                self.manifest.setdefault("records", {})[key] = record
+                self.downloaded += 1
+                self.dirty = True
+        else:
+            if not record:
+                raise ValueError(f"No integrity record for CT chunk {key}")
+            data = path.read_bytes()
+            if len(data) != self.chunk_bytes or hashlib.sha256(data).hexdigest() != record["sha256"]:
+                raise ValueError(f"Native CT chunk size/hash mismatch: {path}")
         result = np.frombuffer(data, dtype=np.uint8).reshape(tuple(self.chunks))
-        self.memory[key] = result
-        while len(self.memory) > 32:
-            self.memory.popitem(last=False)
+        with self.lock:
+            self.memory[key] = result
+            while len(self.memory) > 32:
+                self.memory.popitem(last=False)
         return result
 
     def read(self, low, high):
-        """Read half-open XYZ bounds into a uint8 ZYX array (<=64 Mi voxels)."""
-        low, high = np.asarray(low, int)[::-1], np.asarray(high, int)[::-1]
-        if np.any(low < 0) or np.any(high > self.shape) or np.any(high <= low):
-            raise ValueError(f"CT bounds outside source: {low[::-1]} .. {high[::-1]}")
-        if np.prod(high - low, dtype=np.int64) > 256 * 1024 * 1024:
-            raise MemoryError("Read a smaller CT slab: limit is 64 Mi voxels per read")
-        result = np.empty(tuple(high - low), np.uint8)
-        ranges = [
-            range(int(a // c), int((b - 1) // c) + 1)
-            for a, b, c in zip(low, high, self.chunks)
-        ]
-        try:
+        """Read half-open XYZ bounds into a uint8 ZYX array."""
+        return self.read_many([(low, high)])[0]
+
+    def read_many(self, bounds):
+        """Group ROI transfers by chunk, with a 256 Mi-voxel output limit."""
+        jobs = {}
+        results = []
+        voxels = 0
+        for low, high in bounds:
+            low, high = np.asarray(low, int)[::-1], np.asarray(high, int)[::-1]
+            if np.any(low < 0) or np.any(high > self.shape) or np.any(high <= low):
+                raise ValueError(f"CT bounds outside source: {low[::-1]} .. {high[::-1]}")
+            voxels += int(np.prod(high - low, dtype=np.int64))
+            if voxels > 256 * 1024 * 1024:
+                raise MemoryError("Read smaller CT slabs: limit is 256 Mi voxels per read")
+            result = np.empty(tuple(high - low), np.uint8)
+            results.append(result)
+            ranges = [
+                range(int(a // c), int((b - 1) // c) + 1)
+                for a, b, c in zip(low, high, self.chunks)
+            ]
             for key in itertools.product(*ranges):
-                chunk = self.chunk(key)
                 origin = np.array(key) * self.chunks
-                left, right = np.maximum(low, origin), np.minimum(
-                    high, origin + self.chunks
-                )
-                dst = tuple(
-                    slice(int(a), int(b)) for a, b in zip(left - low, right - low)
-                )
-                src = tuple(
-                    slice(int(a), int(b)) for a, b in zip(left - origin, right - origin)
-                )
-                result[dst] = chunk[src]
-        finally:
-            self.flush()
-        return result
+                left = np.maximum(low, origin)
+                right = np.minimum(high, origin + self.chunks)
+                dst = tuple(slice(a, b) for a, b in zip(left - low, right - low))
+                src = tuple(slice(a, b) for a, b in zip(left - origin, right - origin))
+                jobs.setdefault(key, []).append((result, dst, src))
+        keys = list(jobs)
+
+        def missing(index):
+            key = ",".join(map(str, index))
+            record = self.manifest.get("records", {}).get(key)
+            return not record or not (self.cache / self.manifest["chunks"][key]).is_file()
+
+        # Only cache misses hold the process-wide writer lock. Reload under
+        # that lock so an overlapping process can reuse already-published CT.
+        write = not self.offline and any(missing(key) for key in keys)
+        with ((self.cache / ".chunks.lock").open("a") if write else nullcontext()) as lock:
+            if write:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if self.manifest_path.is_file():
+                    self.manifest = json.loads(self.manifest_path.read_text())
+            try:
+                # Keep at most eight pending payloads, independently of ROI size.
+                for start in range(0, len(keys), 8):
+                    batch = keys[start:start + 8]
+                    with self.lock:
+                        names = [",".join(map(str, key)) for key in batch]
+                        cached = [self.memory.get(name) for name in names]
+                        for name, data in zip(names, cached):
+                            if data is not None:
+                                self.memory.move_to_end(name)
+                    futures = [self.workers.submit(self.chunk, key) if data is None else None
+                               for key, data in zip(batch, cached)]
+                    try:
+                        for key, data, future in zip(batch, cached, futures):
+                            chunk = future.result() if future is not None else data
+                            for result, dst, src in jobs[key]:
+                                result[dst] = chunk[src]
+                    finally:
+                        for future in futures:
+                            if future is not None:
+                                future.exception()
+            finally:
+                self.flush()
+        return results
 
 
 class RidgeField:
@@ -191,26 +248,36 @@ class RidgeField:
     def __init__(self, reader):
         self.reader = reader
         self.tiles = OrderedDict()
+        self.prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ct-ridge-tiles")
         self.function = library("libhip_sheet_geometry.so").sheet_ridges
         self.function.argtypes = (
             [C.c_void_p] + [C.c_int] * 4 + [C.c_void_p] * 3
             + [C.c_int, C.c_float] + [C.c_void_p] * 3
         )
 
-    def tile(self, key):
-        if key not in self.tiles:
+    def tile_batch(self, keys):
+        keys = [tuple(key) for key in keys]
+        missing, bounds = [], []
+        for key in keys:
+            if key in self.tiles:
+                continue
             lo = np.asarray(key) * self.core - self.halo
             hi = lo + self.core + 2 * self.halo
             left = np.maximum(lo, 0)
             right = np.minimum(hi, self.reader.shape[::-1])
-            tile = np.zeros(tuple((hi - lo)[::-1]), np.uint8)
             region = tuple(slice(a, b) for a, b in zip((left-lo)[::-1], (right-lo)[::-1]))
-            tile[region] = self.reader.read(left, right)
+            missing.append((key, region))
+            bounds.append((left, right))
+        for (key, region), ct in zip(missing, self.reader.read_many(bounds)):
+            tile = np.zeros(tuple((self.core + 2*self.halo)[::-1]), np.uint8)
+            tile[region] = ct
             self.tiles[key] = tile
-            if len(self.tiles) > 512:
-                self.tiles.popitem(last=False)
-        self.tiles.move_to_end(key)
-        return self.tiles[key]
+        result = np.stack([self.tiles[key] for key in keys])
+        for key in keys:
+            self.tiles.move_to_end(key)
+        while len(self.tiles) > 512:
+            self.tiles.popitem(last=False)
+        return result
 
     def query(self, xyz, reference=None, search=1.0):
         xyz = np.ascontiguousarray(xyz, np.float32)
@@ -227,13 +294,16 @@ class RidgeField:
         )
         order = np.argsort(inverse, kind="stable")
         offsets = np.searchsorted(inverse[order], np.arange(len(keys) + 1))
+        pending = None
         for start in range(0, len(keys), self.tiles_per_batch):
             end = min(start + self.tiles_per_batch, len(keys))
+            tiles = self.tile_batch(keys[start:end]) if pending is None else pending.result()
+            if end < len(keys):
+                pending = self.prefetch.submit(self.tile_batch, keys[end:end + self.tiles_per_batch])
             selected = order[offsets[start]:offsets[end]]
             rows = usable[selected]
             ids = np.ascontiguousarray(inverse[selected] - start, np.int32)
             origins = keys[inverse[selected]] * self.core - self.halo
-            tiles = np.stack([self.tile(tuple(key)) for key in keys[start:end]])
             local = np.ascontiguousarray(xyz[rows] - origins, np.float32)
             reference = np.ascontiguousarray(ref[rows])
             points, directions = np.empty_like(local), np.empty_like(local)

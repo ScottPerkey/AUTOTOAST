@@ -2,6 +2,8 @@
 #include <hip/hip_runtime.h>
 #include <limits.h>
 #include <math.h>
+#include <new>
+#include <string.h>
 
 static __device__ double trilinear(const uint8_t *vol, int vz, int vy, int vx,
                                    double wx, double wy, double wz) {
@@ -33,22 +35,13 @@ static __device__ double at_offset(const uint8_t *vol, int vz, int vy, int vx,
                    point[1] + offset * normal[1], point[2] + offset * normal[2]);
 }
 
-__global__ void recto_offsets_kernel(
-    const uint8_t *vol, int vz, int vy, int vx, const double *pts,
-    const double *norms, const uint8_t *valid, size_t count, int side,
-    double *center) {
-  size_t pix = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (pix >= count)
-    return;
-  center[pix] = 0.0;
-  if (!valid[pix])
-    return;
-
+static __device__ double recto_center(const uint8_t *vol, int vz, int vy, int vx,
+                                      const double *p, const double *n, int side) {
   // Compare half-voxel shoulders around each candidate. Search the outward
   // density drop on this face only. Keep the ridge as fallback for flat CT.
   double profile[22];
   for (int i = 0; i < 22; ++i)
-    profile[i] = at_offset(vol, vz, vy, vx, pts + 3 * pix, norms + 3 * pix,
+    profile[i] = at_offset(vol, vz, vy, vx, p, n,
                            side * (i - 2) * 0.25);
   double drop[18];
   for (int i = 0; i < 18; ++i)
@@ -65,8 +58,19 @@ __global__ void recto_offsets_kernel(
     double curvature = drop[best - 1] - 2.0 * strength + drop[best + 1];
     double refinement = curvature < -1e-6
         ? 0.5 * (drop[best - 1] - drop[best + 1]) / curvature : 0.0;
-    center[pix] = side * 0.25 * (best + fmin(0.5, fmax(-0.5, refinement)));
+    return side * 0.25 * (best + fmin(0.5, fmax(-0.5, refinement)));
   }
+  return 0;
+}
+
+__global__ void recto_offsets_kernel(
+    const uint8_t *vol, int vz, int vy, int vx, const double *pts,
+    const double *norms, const uint8_t *valid, size_t count, int side,
+    double *center) {
+  size_t pix = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (pix < count)
+    center[pix] = valid[pix] ? recto_center(vol, vz, vy, vx, pts + 3*pix,
+                                          norms + 3*pix, side) : 0;
 }
 
 __global__ void trilinear_depth_stack_kernel(
@@ -231,3 +235,113 @@ extern "C" int sample_recto_depth_stack_hip(
   return sample_stack(vol, vz, vy, vx, pts, norms, valid, th, tw, offsets,
                       n_offsets, stack, coverage, side);
 }
+
+/* Each block shares 32 welded grid positions and the two measured face centers. */
+__global__ void assembly_stack_kernel(const uint8_t *vol, int vz, int vy, int vx,
+                                      const double *points, const double *normals,
+                                      const uint8_t *valid, int n, uint8_t *stack,
+                                      uint32_t *missing) {
+  __shared__ double reverse[32], forward[32];
+  int lane = threadIdx.x % 32;
+  int pixel = blockIdx.x * 32 + lane;
+  bool sample = pixel < n && valid[pixel];
+  if (threadIdx.x < 32 && sample) {
+    reverse[lane] = recto_center(vol, vz, vy, vx, points+3*pixel, normals+3*pixel, -1);
+    forward[lane] = recto_center(vol, vz, vy, vx, points+3*pixel, normals+3*pixel, 1);
+  }
+  __syncthreads();
+  if (pixel >= n) return;
+  for (int k = threadIdx.x / 32; k < 201; k += blockDim.x / 32) {
+    double value = NAN;
+    if (sample) {
+      double depth = k < 65 ? k - 32 : (k < 133 ? k - 99 + reverse[lane]
+                                                            : k - 167 + forward[lane]);
+      value = at_offset(vol, vz, vy, vx, points+3*pixel, normals+3*pixel, depth);
+      if (!isfinite(value)) atomicOr(missing + pixel, 1u << (k < 65 ? 0 : k < 133 ? 1 : 2));
+    }
+    stack[(size_t)k*n + pixel] = isfinite(value) ? (uint8_t)(value + 0.5) : 0;
+  }
+}
+
+struct AssemblySampler {
+  uint8_t *host_ct = nullptr, *device_ct = nullptr;
+  uint8_t *host_stack = nullptr, *device_stack = nullptr, *valid = nullptr;
+  uint32_t *host_missing = nullptr, *missing = nullptr;
+  double *points = nullptr, *normals = nullptr;
+  size_t ct_capacity = 0;
+  hipStream_t stream = nullptr;
+  ~AssemblySampler() {
+    if (stream) (void)hipStreamSynchronize(stream);
+    if (host_ct) (void)hipHostFree(host_ct);
+    if (host_stack) (void)hipHostFree(host_stack);
+    if (host_missing) (void)hipHostFree(host_missing);
+    if (device_ct) (void)hipFree(device_ct);
+    if (device_stack) (void)hipFree(device_stack);
+    if (valid) (void)hipFree(valid);
+    if (missing) (void)hipFree(missing);
+    if (points) (void)hipFree(points);
+    if (normals) (void)hipFree(normals);
+    if (stream) (void)hipStreamDestroy(stream);
+  }
+};
+
+#define SAMPLE_TRY(call) do { status = (call); if (status != hipSuccess) return status; } while (0)
+extern "C" void assembly_sampler_destroy(void *handle) {
+  delete (AssemblySampler *)handle;
+}
+
+extern "C" int assembly_sampler_create(void **handle) {
+  AssemblySampler *s = new (std::nothrow) AssemblySampler;
+  if (!s) return hipErrorOutOfMemory;
+  *handle = s;  // The caller owns a partially created workspace on failure.
+  hipError_t status;
+  SAMPLE_TRY(hipStreamCreateWithFlags(&s->stream, hipStreamNonBlocking));
+  SAMPLE_TRY(hipHostMalloc(&s->host_stack, 201*1024));
+  SAMPLE_TRY(hipHostMalloc(&s->host_missing, 1024*sizeof(uint32_t)));
+  SAMPLE_TRY(hipMalloc(&s->device_stack, 201*1024));
+  SAMPLE_TRY(hipMalloc(&s->valid, 1024));
+  SAMPLE_TRY(hipMalloc(&s->missing, 1024*sizeof(uint32_t)));
+  SAMPLE_TRY(hipMalloc(&s->points, 3*1024*sizeof(double)));
+  SAMPLE_TRY(hipMalloc(&s->normals, 3*1024*sizeof(double)));
+  return hipSuccess;
+}
+
+extern "C" int assembly_sample_tile(void *handle, const uint8_t *ct, int vz, int vy, int vx,
+                                    const double *points, const double *normals,
+                                    const uint8_t *valid, int n, uint8_t *stack, uint32_t *missing) {
+  AssemblySampler *s = (AssemblySampler *)handle;
+  if (!s || n <= 0 || n > 1024 || vx <= 0 || vy <= 0 || vz <= 0) return hipErrorInvalidValue;
+  size_t ct_bytes = (size_t)vx*vy*vz;
+  hipError_t status;
+  if (ct_bytes > s->ct_capacity) {
+    if (s->host_ct) {
+      SAMPLE_TRY(hipHostFree(s->host_ct));
+      s->host_ct = nullptr;
+    }
+    if (s->device_ct) {
+      SAMPLE_TRY(hipFree(s->device_ct));
+      s->device_ct = nullptr;
+    }
+    SAMPLE_TRY(hipHostMalloc(&s->host_ct, ct_bytes));
+    SAMPLE_TRY(hipMalloc(&s->device_ct, ct_bytes));
+    s->ct_capacity = ct_bytes;
+  }
+  memcpy(s->host_ct, ct, ct_bytes);
+  SAMPLE_TRY(hipMemcpyAsync(s->device_ct, s->host_ct, ct_bytes, hipMemcpyHostToDevice, s->stream));
+  SAMPLE_TRY(hipMemcpyAsync(s->points, points, 3*n*sizeof(double), hipMemcpyHostToDevice, s->stream));
+  SAMPLE_TRY(hipMemcpyAsync(s->normals, normals, 3*n*sizeof(double), hipMemcpyHostToDevice, s->stream));
+  SAMPLE_TRY(hipMemcpyAsync(s->valid, valid, n, hipMemcpyHostToDevice, s->stream));
+  SAMPLE_TRY(hipMemsetAsync(s->missing, 0, n*sizeof(uint32_t), s->stream));
+  hipLaunchKernelGGL(assembly_stack_kernel, dim3((n+31)/32), dim3(256), 0, s->stream,
+                     s->device_ct, vz, vy, vx, s->points, s->normals, s->valid, n,
+                     s->device_stack, s->missing);
+  SAMPLE_TRY(hipGetLastError());
+  SAMPLE_TRY(hipMemcpyAsync(s->host_stack, s->device_stack, 201*n, hipMemcpyDeviceToHost, s->stream));
+  SAMPLE_TRY(hipMemcpyAsync(s->host_missing, s->missing, n*sizeof(uint32_t),
+                           hipMemcpyDeviceToHost, s->stream));
+  SAMPLE_TRY(hipStreamSynchronize(s->stream));
+  memcpy(stack, s->host_stack, 201*n);
+  memcpy(missing, s->host_missing, n*sizeof(uint32_t));
+  return hipSuccess;
+}
+#undef SAMPLE_TRY

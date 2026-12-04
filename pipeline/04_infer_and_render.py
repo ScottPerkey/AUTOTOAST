@@ -2,10 +2,13 @@
 
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as C
 import json
 from pathlib import Path
 import subprocess
 import sys
+from time import perf_counter
 
 import cv2
 import numpy as np
@@ -16,16 +19,118 @@ from run_pipeline import (
     PYTHON,
     ROOT,
     atomic_json,
+    check,
     configuration,
     ensure_environment,
     environment,
     module,
+    library,
+    ptr,
 )
 
 
 SLIDES = tuple(range(-3, 4))
 MODEL_OFFSETS = np.arange(-31, 31)
 SLIDING_OFFSETS = np.arange(-34, 34)
+
+
+def cpu_assembly_tile(ct, xyz, normals, mask):
+    """SciPy reference for the three fused stacks, including recto offsets."""
+    points, directions = xyz[mask], normals[mask]
+
+    def sample(depth):
+        coordinates = points[None, :, :] + depth[..., None] * directions[None, :, :]
+        return ndi.map_coordinates(
+            ct, coordinates[..., ::-1].transpose(2, 0, 1), order=1,
+            prefilter=False, output=np.float64, cval=np.nan,
+        )
+
+    stacks = [sample(np.arange(-32, 33)[:, None])]
+    for side in (-1, 1):
+        profile = sample(side * (np.arange(22)[:, None] - 2) * 0.25)
+        drops = profile[:-4] - profile[4:]
+        search = np.where(np.isfinite(drops[1:17]), drops[1:17], -np.inf)
+        best = 1 + search.argmax(axis=0)
+        ix = np.arange(len(best))
+        strength = drops[best, ix]
+        left, right = drops[best - 1, ix], drops[best + 1, ix]
+        curvature = left - 2 * strength + right
+        refinement = np.divide(0.5 * (left - right), curvature, out=np.zeros_like(curvature),
+                               where=curvature < -1e-6)
+        center = np.where(strength > 0, side * 0.25 * (best + refinement.clip(-0.5, 0.5)), 0)
+        stacks.append(sample(SLIDING_OFFSETS[:, None] + center))
+    return np.concatenate(stacks)
+
+
+def sample_assembly(folder, reader, xyz, normal, valid, geometry):
+    paths, stacks = [], []
+    if folder is not None:
+        paths = [folder / name for name in
+                 (".unshifted.tif", "reverse_recto_depth68.tif", "forward_recto_depth68.tif")]
+        stacks = [tifffile.memmap(path, shape=(depth, *valid.shape), dtype=np.uint8,
+                                 bigtiff=True, photometric="minisblack")
+                  for path, depth in zip(paths, (65, 68, 68))]
+    lib = library("libhip_surface_sampler.so")
+    p = C.c_void_p
+    lib.assembly_sampler_create.argtypes = [C.POINTER(p)]
+    lib.assembly_sampler_destroy.argtypes = [p]
+    lib.assembly_sampler_destroy.restype = None
+    lib.assembly_sample_tile.argtypes = [p, p] + [C.c_int] * 3 + [p] * 3 + [C.c_int, p, p]
+    handle = p()
+    inference = np.zeros_like(valid) if folder is not None else None
+    benchmark = dict(tiles=0, valid_pixels=0, cpu_seconds=0.0, hip_seconds=0.0)
+    try:
+        check(lib.assembly_sampler_create(C.byref(handle)))
+        tiles = geometry.sampling_tiles(reader, xyz, normal, valid, -39, 38)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ct-assembly-tiles") as prefetch:
+            pending = prefetch.submit(next, tiles, None)
+            while (tile := pending.result()) is not None:
+                pending = prefetch.submit(next, tiles, None)
+                sl, ct, points, normals, mask = tile
+                pixels = mask.size
+                result = np.empty((201, *mask.shape), np.uint8)
+                missing = np.empty(mask.shape, np.uint32)
+                start = perf_counter()
+                check(lib.assembly_sample_tile(
+                    handle, ptr(ct), *ct.shape, ptr(points), ptr(normals), ptr(mask), pixels,
+                    ptr(result), ptr(missing),
+                ))
+                hip_seconds = perf_counter() - start
+                active = mask.view(bool)
+                if benchmark["tiles"] < 8 and np.count_nonzero(active) >= 128:
+                    start = perf_counter()
+                    reference = cpu_assembly_tile(ct, points, normals, active)
+                    benchmark["cpu_seconds"] += perf_counter() - start
+                    benchmark["hip_seconds"] += hip_seconds
+                    benchmark["tiles"] += 1
+                    benchmark["valid_pixels"] += int(active.sum())
+                    rounded = np.nan_to_num(reference + 0.5).astype(np.uint8)
+                    # The CPU and HIP may round opposite ways at an exact half-step.
+                    np.testing.assert_allclose(result[:, active].astype(np.int16), rounded, atol=1, rtol=0)
+                if folder is None:
+                    if benchmark["tiles"] == 8:
+                        break
+                    continue
+                current = active.copy()
+                for bit, stack, source in zip((1, 2, 4), stacks, (result[:65], result[65:133], result[133:])):
+                    current &= (missing & bit) == 0
+                    source[:, ~current] = 0
+                    stack[(slice(None), *sl)] = source
+                inference[sl] = current
+    finally:
+        lib.assembly_sampler_destroy(handle)
+    if folder is not None:
+        volume = folder / "surface_volume"
+        volume.mkdir(exist_ok=True)
+        for i, layer in enumerate(stacks[0]):
+            tifffile.imwrite(volume / f"{i:02d}.tif", layer)
+        tifffile.imwrite(folder / "fibers7.tif", stacks[0][29:36])
+        for stack in stacks:
+            stack.flush()
+        paths[0].unlink()
+    if benchmark["tiles"]:
+        benchmark["speedup"] = benchmark["cpu_seconds"] / benchmark["hip_seconds"]
+    return inference, benchmark
 
 
 def sample_worker(out, folder, assembly):
@@ -39,38 +144,35 @@ def sample_worker(out, folder, assembly):
     xyz = np.load(folder / "xyz.npy", mmap_mode="r")
     normal = np.load(folder / "normals.npy", mmap_mode="r")
     valid = np.load(folder / "valid.npy")
-    offsets = np.arange(-32, 33) if assembly else MODEL_OFFSETS
-    stack, coverage = geometry.sample_points(reader, xyz, normal, valid, offsets)
-    valid &= coverage
-    stack[:, ~valid] = 0
+    benchmark = None
     if assembly:
-        volume = folder / "surface_volume"
-        volume.mkdir(exist_ok=True)
-        for i, layer in enumerate(stack):
-            tifffile.imwrite(volume / f"{i:02d}.tif", layer)
+        valid, benchmark = sample_assembly(folder, reader, xyz, normal, valid, geometry)
     else:
-        tifffile.imwrite(folder / "depth62.tif", stack)
-    zero = abs(offsets[0])
-    tifffile.imwrite(folder / "fibers7.tif", stack[zero - 3:zero + 4])
-    del stack
-    for name, side in (("reverse", -1), ("forward", 1)):
-        stack = tifffile.memmap(
-            folder / f"{name}_recto_depth68.tif",
-            shape=(len(SLIDING_OFFSETS), *valid.shape), dtype=np.uint8,
-            bigtiff=True, photometric="minisblack",
-        )
-        _, coverage = geometry.sample_points(
-            reader, xyz, normal, valid, SLIDING_OFFSETS, side=side, stack=stack,
-        )
+        stack, coverage = geometry.sample_points(reader, xyz, normal, valid, MODEL_OFFSETS)
         valid &= coverage
-        stack.flush()
+        stack[:, ~valid] = 0
+        tifffile.imwrite(folder / "depth62.tif", stack)
+        tifffile.imwrite(folder / "fibers7.tif", stack[28:35])
+        del stack
+        for name, side in (("reverse", -1), ("forward", 1)):
+            stack = tifffile.memmap(
+                folder / f"{name}_recto_depth68.tif",
+                shape=(len(SLIDING_OFFSETS), *valid.shape), dtype=np.uint8,
+                bigtiff=True, photometric="minisblack",
+            )
+            _, coverage = geometry.sample_points(
+                reader, xyz, normal, valid, SLIDING_OFFSETS, side=side, stack=stack,
+            )
+            valid &= coverage
+            stack.flush()
     if not valid.any():
         raise RuntimeError(f"{folder.name}: full sliding-stack CT coverage is empty")
     np.save(folder / "inference_valid.npy", valid)
     atomic_json(
         folder / "sampling_report.json",
         dict(
-            device="HIP GPU trilinear",
+            device="HIP GPU fused trilinear" if assembly else "HIP GPU trilinear",
+            benchmark=benchmark,
             recto_faces={"reverse": -1, "forward": 1},
             recto_search="outward CT density drop with quarter-voxel sampling and quadratic peak refinement",
             texture_offsets=SLIDES,

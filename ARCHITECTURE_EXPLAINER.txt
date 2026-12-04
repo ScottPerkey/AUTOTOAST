@@ -122,7 +122,7 @@ CURRENT IMPLEMENTATION WALKTHROUGH — STAGES 01 THROUGH 05
 =======================================================
 
 This walkthrough supersedes the historical stage descriptions and file counts
-above. The current build has five HIP libraries and the pipeline has five numbered
+above. The current build has six HIP libraries and the pipeline has five numbered
 stages plus its launcher. The active tracker uses the 3D tensor ridge kernel.
 The profile6 fitter and the older profile-based circumferential kernel remain
 buildable entry points. Their equations and interfaces are described below.
@@ -149,10 +149,13 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    contributes the source fill value. Other transport and integrity errors
    stop the stage. If a process was interrupted between publishing a chunk
    and saving its integrity record, online mode compares the stranded bytes
-   with the pinned source before recording them. RidgeField groups XYZ queries
-   by 64-by-64-by-32 core tile,
-   packs up to 32 tiles with a ten-voxel halo in one GPU call, then restores
-   tile origins. It caches up to 512 haloed tiles on the host.
+   with the pinned source before recording them. Up to eight workers read or
+   fetch disjoint chunks for each ROI. Cached memory hits bypass the workers.
+   Processes share the same disk cache. A writer lock and manifest reload let
+   overlapping readers reuse chunks published by another process. Raw bytes
+   are synchronized before the integrity record is committed. RidgeField groups
+   XYZ queries into batches of up to 32 haloed tiles, groups their ROIs by
+   chunk, and prefetches one batch while HIP processes the current batch. It keeps up to 512 tiles on the host.
 2. The ridge kernel takes one query per thread. Compute central differences
    g=(I(x+1)-I(x-1), I(y+1)-I(y-1), I(z+1)-I(z-1)) in a 5-cubed window
    around the rounded query. Form J=sum_r w(r) g(r)g(r)^T, with separable
@@ -289,6 +292,12 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    Sample raw center depths -31..30 for a patch or -32..32 for an assembly.
    In both cases save the seven center layers -3..3 as fibers7.tif. Write
    an assembly's 65 unshifted layers individually, numbered 00 through 64.
+   The assembly sampler uploads each CT brick once. Its fused HIP kernel
+   computes both face centers and samples the 65 unshifted and 136 shifted
+   layers in one launch. The workspace reuses pinned CT and output buffers
+   across tiles. The host prefetches the next brick during sampling. TIFF and
+   model input stacks are written on disk by UV tile. The separate Torch
+   process uses the existing recto inference and PNG path.
 2. Sample the recto-aligned stack for each face (Reverse uses side -1,
    Forward +1). The GPU finds a sub-voxel surface-face center along each
    normal, then samples all 68 offsets -34..33 from it. Keep a pixel for
@@ -318,13 +327,17 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    overlapping windows up to 3000 by 3000 XY and 2048 Z. Along each axis
    divide the excess span (span minus window width) evenly between
    adjacent starts, maintaining at least 1024 voxels of overlap.
-   Run each window at its central seed Z and keep its certified charts.
-   Empty or uncertifiable windows are skipped. CT, runtime and other
+   Run each unfinished window at its central seed Z. A valid 03_report.json
+   with matching per-sheet certificates and readable arrays reuses the Stage 3
+   results. Empty or uncertifiable windows are skipped. CT, runtime and other
    failures propagate. Stage 5 can also accept repeated --patch-dir
-   arguments pointing to certified charts or pipeline runs.
+   arguments pointing to certified charts or pipeline runs. Discovery walks
+   patches/*/surfaces/sheet_* and checks the per-sheet certified and ct_only
+   fields directly.
 2. For each prospective patch take XYZ samples on a four-pixel UV grid.
-   Query a KD tree of base vertices in the nearby world bounding box for
-   correspondences within 1.5 voxels. Vote for integer (v,u) translations
+   Sort base vertices in the nearby world bounding box by packed XYZ cell
+   coordinate. HIP searches the adjacent 27 cells for correspondences within
+   1.5 voxels and reduces squared distances and counts of overlap outliers. Vote for integer (v,u) translations
    under all four axis-flip combinations. Evaluate up to eight strongest
    offsets per orientation. A match needs at least 256 common vertices,
    a four-connected overlap of at least 256 quads and spans of at least
@@ -339,17 +352,17 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    24 nearest controls). Reject outlier control residuals, limit spline
    evaluation to within 12 UV pixels of the nearest control and fade it
    smoothly over the 16-to-64-pixel distance band. Smooth the 4-pixel
-   evaluation lattice, bilinearly lift it, then inverse-warp XYZ. Retain
-   only samples whose bilinear interpolation is supported by the patch
-   mask, and recheck agreement in native XYZ. Trim isolated overlap
+   evaluation lattice. A HIP kernel bilinearly lifts the correction and
+   inverse-warps the composite grid, including its support mask. Recheck
+   agreement in native XYZ before welding. Trim isolated overlap
    outliers under the bounds in warp_registration.
 4. Greedily choose the lowest RMS join, using overlap size to break ties.
    Weld to a shared integer UV lattice. On the overlap let a and b be the
    patches' distances to their respective mask boundaries, capped at 32.
    Store P=(a*P_base+b*P_patch)/(a+b) at each common vertex. Extend with
-   available positions where just one patch covers a pixel. A warped
-   candidate may prune vertices involved in spacing or orientation
-   failures when it preserves at least 98% and the retained overlap passes.
+   available positions where just one patch covers a pixel. A candidate
+   may iteratively prune spacing or orientation failures when it preserves
+   at least 98% of the welded mask. Check the retained overlap again.
 5. After all joins, crop the chart once. Form oriented vertex normals by
    accumulating area-weighted incident triangle normals and normalizing.
    Borrow the nearest nonzero normal for valid vertices without a complete
@@ -366,6 +379,8 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    along each UV axis, multiplied by voxel pitch. A required full sheet
    needs both dimensions >=1800 pixels and both physical extents >=15 mm.
    These are connected chart extents, measured along the curved CT surface.
+   Reject undersized grid dimensions before relaxation when even the upper
+   bound from the maximum certified spacing falls short.
    Z bounds [6000,12144) span 6144 voxel pitches, or 14.739456 mm along
    the world Z axis. Reaching 15 mm depends on the traced surface arc and
    actual recoverable coverage. At one voxel per interval, 15 mm takes
@@ -548,3 +563,36 @@ hip_fused_fitter.hip — retained two-phase profile6 interface
   projection. It returns the primary winner index and both perturbed
   solutions and losses for caller-side stability evaluation. The host
   workspace reserves reusable input/output and optimizer buffers.
+
+GFX1201 STAGE 5 VALIDATION
+--------------------------
+
+The initial recto_15mm_verify resume reused ten Stage 3 reports and discovered
+45 CT-only certified charts. The saved native ROI generates 20 windows with
+the current tiling formula. The cache contained 36 truncated raw chunks after
+the interruption. Each recovered chunk matched its existing SHA-256 record
+before replacement.
+
+On the first ten windows, 05_report.json recorded these CPU and HIP wall times.
+Registration timing includes host preprocessing, allocation, and transfer.
+Sampling timing covers the same prepared bricks on each device, excluding
+Zarr reads, TIFF writes, model inference, and PNG encoding.
+
+  Nearest correspondence, 1,827,548 base points and 114,682 queries:
+  0.3786 s CPU, 0.1372 s HIP, 2.76x.
+  Overlap RMS and pruning, 1,822,035 vertex pairs:
+  0.02531 s CPU, 0.00544 s HIP, 4.65x.
+  Fused CT sampling, eight input-chart tiles and 6,190 valid UV pixels:
+  0.06375 s CPU, 0.00486 s HIP, 13.11x across all 201 output layers.
+
+A separate CT-only stitch of three saved test charts produced a 620 x 370 UV
+assembly. OBJ, all 65 TIFF layer dimensions, and the 1860 x 370 three-panel PNG
+were verified. The first ten verification windows produced one weld, whose
+1765 x 1639 grid fell short of the full-sheet gate.
+
+Tiles 11 and 12 each certified five additional CT-only charts. The strict
+Stage 5 run on the resulting 55 charts accepted one weld from 14 candidates.
+Its grid was 1765 x 1639 UV pixels, with pre-relaxation extents of
+2.696 x 1.909 mm. The 15 mm gate rejected it. The rerun measured nearest
+correspondence at 3.12x on the large case and 0.72x on the small case,
+overlap RMS and outlier pruning at 5.55x, and fused CT sampling at 8.55x.

@@ -102,6 +102,32 @@ def sample_points(reader, xyz, normal, valid, offsets, *, side=0, stack=None):
     if stack is None:
         stack = np.zeros((len(offsets), h, w), np.uint8)
     coverage = np.zeros((h, w), bool)
+    for sl, ct, local, norms, mask in sampling_tiles(reader, xyz, normal, valid, lower, upper):
+        result = np.empty((len(offsets), *mask.shape), np.uint8)
+        good = np.empty_like(result)
+        check(
+            function(
+                ptr(ct),
+                *ct.shape,
+                ptr(local),
+                ptr(norms),
+                ptr(mask),
+                *mask.shape,
+                ptr(offsets),
+                len(offsets),
+                ptr(result),
+                ptr(good),
+                *([side] if side else []),
+            )
+        )
+        stack[:, sl[0], sl[1]] = result
+        coverage[sl] = good.all(axis=0)
+    return stack, coverage
+
+
+def sampling_tiles(reader, xyz, normal, valid, lower, upper):
+    """Yield a CT support brick and local geometry for each covered UV tile."""
+    h, w = valid.shape
     for y in range(0, h, 32):
         for x in range(0, w, 32):
             sl = np.s_[y : y + 32, x : x + 32]
@@ -132,26 +158,7 @@ def sample_points(reader, xyz, normal, valid, offsets, *, side=0, stack=None):
                 continue
             ct = reader.read(lo, hi)
             local = np.ascontiguousarray(points - lo, np.float64)
-            result = np.empty((len(offsets), *mask.shape), np.uint8)
-            good = np.empty_like(result)
-            check(
-                function(
-                    ptr(ct),
-                    *ct.shape,
-                    ptr(local),
-                    ptr(norms),
-                    ptr(mask),
-                    *mask.shape,
-                    ptr(offsets),
-                    len(offsets),
-                    ptr(result),
-                    ptr(good),
-                    *([side] if side else []),
-                )
-            )
-            stack[:, sl[0], sl[1]] = result
-            coverage[sl] = good.all(axis=0)
-    return stack, coverage
+            yield sl, ct, local, norms, mask
 
 
 class Corridor:

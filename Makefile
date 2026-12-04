@@ -9,6 +9,7 @@ build:
 build/libfused_branch_adam_profile6.so: src/hip_fused_fitter.hip include/hip_fused_fitter.h | build
 	$(HIPCC) $(CPPFLAGS) $(HIPFLAGS) $< -o $@
 build/libhip_sheet_geometry.so: src/hip_sheet_resident.inc
+build/libhip_stitch.so: src/hip_stitch_spiral.inc
 build/libhip_%.so: src/hip_%.hip include/hip_%.h | build
 	$(HIPCC) $(CPPFLAGS) $(HIPFLAGS) $< -o $@
 clean:

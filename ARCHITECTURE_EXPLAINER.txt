@@ -346,62 +346,54 @@ Cache integrity errors still propagate.
    arguments pointing to certified charts or pipeline runs. Discovery walks
    patches/*/surfaces/sheet_* and checks the per-sheet certified and ct_only
    fields directly.
-2. For each prospective patch take XYZ samples on a four-pixel UV grid.
-   Sort base vertices in the nearby world bounding box by packed XYZ cell
-   coordinate. HIP searches the adjacent 27 cells for correspondences within
-   1.5 voxels and reduces squared distances and counts of overlap outliers. Vote for integer (v,u) translations
-   under all four axis-flip combinations. Evaluate up to eight strongest
-   offsets per orientation. A match needs at least 256 common vertices,
-   a four-connected overlap of at least 256 quads and spans of at least
-   8 by 32 quads in either order. Check sqrt(mean(||P_base-P_patch||^2))
-   < 1.5, maximum distance <=4.5 and exclusive eroded interior on both
-   charts. These checks reject duplicate coverage and point contacts.
-3. If translation fails, bin correspondences in UV, average within each
-   bin and fit an affine inverse map q_patch=(q_base-center)A+b by least
-   squares. Accept singular values of A in [0.6,1.65]. Fit binned residuals
-   with a local smoothed thin-plate radial basis interpolator
-   (basis phi(r)=r^2 log(r), affine polynomial tail, smoothing 2, up to
-   24 nearest controls). Reject outlier control residuals, limit spline
-   evaluation to within 12 UV pixels of the nearest control and fade it
-   smoothly over the 16-to-64-pixel distance band. Smooth the 4-pixel
-   evaluation lattice. A HIP kernel bilinearly lifts the correction and
-   inverse-warps the composite grid, including its support mask. Recheck
-   agreement in native XYZ before welding. Trim isolated overlap
-   outliers under the bounds in warp_registration.
-4. Greedily choose the lowest RMS join, using overlap size to break ties.
-   Weld to a shared integer UV lattice. On the overlap let a and b be the
-   patches' distances to their respective mask boundaries, capped at 32.
-   Store P=(a*P_base+b*P_patch)/(a+b) at each common vertex. Extend with
-   available positions where just one patch covers a pixel.
-5. Before accepting each weld, form area-weighted oriented normals and
-   run the resident stride 8,4,2,1 ARAP and CT snap over the whole merged
-   grid. Use mask-smoothed oriented normals in the local solve and the GPU
-   tangent prolongation below. Halve updates near newly introduced metric
-   violations or ROI exits. HIP then peels spacing outliers and quads
-   with absolute UV cosine above 0.35 at the boundary or in the weld
-   overlap. Nine disjoint vertex colors let the kernel remove only
-   vertices whose four-connected neighbors stay locally connected. A
-   second HIP kernel proposes harmonic interpolation of a missing vertex
-   enclosed on four sides. A proposal restores one to four quads and
-   cannot share a newly completed quad with another proposal. It tests spacing, shear and
-   orientation before the caller verifies the CT ridge and ROI.
-   Require at least 98% mask retention, a verified retained overlap, and
-   a final audit of connectivity, spacing, positive Jacobians and
-   maximum absolute UV cosine <=0.35.
-6. Crop to the retained mask and report UV size and the longest
-   uninterrupted polyline along each UV axis. Sum the Euclidean distances
-   between consecutive valid XYZ points and multiply by the native voxel
-   pitch. A required full sheet needs each axis to reach 1800 pixels
-   and 15 mm of measured 3D arc length.
-   Z bounds [6000,12144) span 6144 voxel pitches, or 14.739456 mm along
-   the world Z axis. Reaching 15 mm depends on the traced surface arc and
-   actual recoverable coverage. At one voxel per interval, 15 mm takes
-   at least 6253 intervals (6254 samples). Write vertices in native XYZ
-   and texture coordinates ((u+0.5)/W, 1-(v+0.5)/H) in surface.obj with
-   shared vertex, texture and normal indices. Then run stage 4 on this
-   chart to write its 65 TIFF layers and native-size three-panel PNG.
-   The stitched audit measures local geometry and connectivity after
-   welding. Clearance certificates apply to the source patch runs.
+2. Fit a common center to the XYZ samples in axial bands. In each band
+   the circular model gives each chart its own nuisance radius. Centering
+   the equations within that chart eliminates the radius. Fit the resulting
+   XY system with robust residual weights, then smooth both coordinates
+   along Z. A chart's angular branch cut lies in its largest sampled empty
+   sector. Validate continuity along both chart axes before rasterization.
+3. Across intersecting world bounds, the HIP spatial hash searches the
+   neighboring 27 cells for XYZ correspondences within 2.5 native voxels.
+   The overlap needs at least 64 matches, support in two projected
+   directions, and radial agreement. The tests apply across both XY and
+   Z tile boundaries. Lift chart angles into a common branch with integer
+   multiples of 2*pi and check that the lifts agree around overlap cycles.
+   Weighted least squares fits continuous corrections in arc and Z
+   coordinates from the median residuals of the world correspondences.
+4. Place each provisional component on a one-voxel lattice with rows in
+   Z and columns at s_theta = r_ref * theta_unwrap. The reference radius
+   is the median of the component's chart radii. HIP rasterizes each
+   certified XYZ quad as two triangles using barycentric interpolation.
+   Compare co-projected radii between every pair in the component. At
+   least 16 lattice samples with radial disagreement above 2.5 voxels
+   make a pair incompatible. Process the strongest overlap links first
+   and prevent any union containing an incompatible pair.
+5. Select the component with the most certified input pixels and rasterize
+   its common canvas. Use distance to each chart's valid boundary, capped
+   at 32 pixels, to blend compatible XYZ samples. Each contributor must
+   lie within 1.25 voxels of the first observation at that pixel. Mask
+   ambiguous projections and block pinhole fills at those sites.
+6. Run the resident HIP ARAP pass for strides 8, 4, 2 and 1 over the
+   composite, using tangent projection and local CT ridge snapping.
+   Backtrack newly invalid metric or ROI updates. Native nine-color
+   pruning preserves the connectivity of retained vertices as it removes
+   boundary and seam spacing or shear defects. The HIP pinhole pass
+   proposes enclosed vertices that restore one to four quads. Verify
+   proposals against CT. Require 98% retention of the projected mask,
+   one connected output, positive local Jacobians, allowed edge
+   spacing and maximum absolute UV cosine <=0.35.
+7. Crop to the retained mask and measure the longest uninterrupted XYZ
+   polyline along each UV axis. Sum Euclidean lengths and multiply by the
+   native voxel pitch. A required full sheet needs each axis to reach
+   1800 pixels and 15 mm of measured arc length. The [6000,12144) ROI
+   spans 14.739456 mm along world Z. The physical target depends on
+   surface arc length and continuous chart coverage. A passing assembly
+   writes native XYZ positions and UVs ((u+0.5)/W, 1-(v+0.5)/H) to
+   surface.obj. Stage 4 then writes 65 registered TIFF layers and the
+   native-size stitched three-panel PNG. The Stage 5 report records the
+   centerline, overlap correspondences and radial conflicts, canvas dimensions, physical
+   spans and any rejection. Source patches carry the Stage 3 clearance
+   certificates.
 
 Example expanded run:
   PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
@@ -413,6 +405,15 @@ For already generated tiled patches, run the same output directory with
 
 HIP KERNEL REFERENCE
 --------------------
+
+hip_stitch.hip and hip_stitch_spiral.inc
+
+- nearest_kernel scans the 27 sorted XYZ cells within the search bound
+  and returns the nearest point index for each query.
+- spiral_raster assigns the lowest covering triangle index to each
+  integer canvas site. A second pass compares the XYZ interpolation of
+  all covering triangles and marks inconsistent layers. spiral_resolve
+  emits only consistent XYZ samples for assembly.
 
 hip_sheet_geometry.hip
 
@@ -654,3 +655,28 @@ Synthetic HIP checks also covered one through four restored quads,
 shear pruning with a protected narrow bridge, and arc length on an
 oblique XYZ grid. The clean six-library build and compilation of
 pipeline/*.py passed.
+
+GFX1201 WINDING-INDEXED STAGE 5 VERIFICATION
+-------------------------------------------
+
+The strict offline Stage 5 run read the 93 certified charts in
+outputs/recto_15mm_verify/patches. The XYZ correspondence pass found
+53 candidate overlap links, including 18 across Z windows. Comparing
+co-projected radial layers flagged 60 incompatible chart pairs and left
+84 winding components. The largest by summed certified input pixels
+contained two charts from the Z=[7024,9072) window. The final clustering
+left no component connected across Z windows in this cache.
+
+The dominant component rasterized to 1568 x 1449 UV pixels. Its longest
+uninterrupted pre-ARAP arcs were 1.711 mm circumferentially and 1.505 mm
+axially. At the certified spacing ceiling of 1.85 native voxels, the
+1449-sample axis cannot exceed 6.43 mm on this canvas. Whole-component
+ARAP and HIP cleanup retained 89.99% of the projected mask on the final
+backtracking attempt, below the 98% threshold. The
+strict run rejected the candidate and exported zero assemblies. The
+measurements and rejection are in outputs/recto_15mm_verify/05_report.json.
+
+The clean six-library build and pipeline Python compilation passed.
+Synthetic gfx1201 checks exercised a rotated chart grid with fractional
+offsets, consistent angular lifts, rejection of an adjacent winding seven
+voxels away, and masking of coincident projections from distinct layers.

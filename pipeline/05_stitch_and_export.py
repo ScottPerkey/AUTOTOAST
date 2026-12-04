@@ -1,10 +1,11 @@
-"""Register overlapping certified CT charts and export continuous UV surfaces."""
+"""Unroll a winding from certified CT charts in world-space spiral coordinates."""
 
 import argparse
 import ctypes as C
-from collections import Counter
+from collections import deque
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import combinations
 import json
 from pathlib import Path
 import subprocess
@@ -12,17 +13,18 @@ from time import perf_counter
 
 import numpy as np
 from scipy import ndimage as ndi
-from scipy.interpolate import RBFInterpolator
+from scipy.interpolate import CubicSpline, make_smoothing_spline
 from scipy.spatial import cKDTree
 
 from run_pipeline import (
     PYTHON, ROOT, atomic_json, check, configuration, ensure_environment, environment, library, module, ptr,
 )
 
-MAX_RMS = 1.5
+MATCH_RADIUS = 2.5
 VOXEL_MM = 0.002399
 MAX_UV_COSINE = 0.35
 MAX_CERTIFIED_SPACING = 1.85
+MIN_RETENTION = 0.98
 
 
 class WeldedGeometryError(ValueError):
@@ -46,10 +48,9 @@ class Chart:
             high = np.maximum(high, points.max(axis=0, initial=-np.inf))
         return low, high
 
-    def flipped(self, row_sign, col_sign):
-        return Chart(
-            self.xyz[::row_sign, ::col_sign], self.valid[::row_sign, ::col_sign], self.name,
-        )
+    @cached_property
+    def samples(self):
+        return self.xyz[::4, ::4][self.valid[::4, ::4]]
 
 
 def load_charts(paths):
@@ -58,7 +59,9 @@ def load_charts(paths):
         if (path / "geometry_certificate.json").is_file():
             folders.add(path.resolve())
             continue
-        for run in (path, *sorted((path / "patches").glob("*"))):
+        windows = sorted((path / "patches").glob("*"))
+        windows.extend(marker.parent for marker in sorted(path.glob("*/03_report.json")))
+        for run in (path, *windows):
             surfaces = run / "surfaces"
             marker = run / "03_report.json"
             sheets = None
@@ -91,22 +94,22 @@ class StitchHIP:
         self.lib = library("libhip_stitch.so")
         p, i, f = C.c_void_p, C.c_int, C.c_float
         self.lib.stitch_nearest.argtypes = [p, p, i, p, i, f, p]
-        self.lib.stitch_overlap.argtypes = [p, p, i, f, p, p, p]
-        self.lib.stitch_resample.argtypes = [p, p, i, i, p, i, i, p, i, i, p, p]
+        self.lib.stitch_spiral_raster.argtypes = [p, p, p, i, i, i, i, f, p, p]
         self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f]
         self.benchmarks = {}
-        self.joins = Counter(attempted=0, rejected_geometry=0, accepted=0)
 
     def nearest(self, points, samples):
         start = perf_counter()
-        cells = np.floor(points.astype(np.float64) / MAX_RMS).astype(np.int64) + (1 << 20)
+        points = np.ascontiguousarray(points, np.float32)
+        samples = np.ascontiguousarray(samples, np.float32)
+        cells = np.floor(points.astype(np.float64) / MATCH_RADIUS).astype(np.int64) + (1 << 20)
         keys = (cells[:, 0] << 42) | (cells[:, 1] << 21) | cells[:, 2]
         order = np.argsort(keys, kind="stable")
         sorted_points, sorted_keys = points[order], keys[order]
         matches = np.empty(len(samples), np.int32)
         check(self.lib.stitch_nearest(
             ptr(sorted_points), ptr(sorted_keys), len(points), ptr(samples), len(samples),
-            MAX_RMS, ptr(matches),
+            MATCH_RADIUS, ptr(matches),
         ))
         hit = matches >= 0
         matches[hit] = order[matches[hit]]
@@ -114,7 +117,7 @@ class StitchHIP:
         benchmark = "nearest_large" if len(points) >= 1_000_000 else "nearest_small"
         if benchmark not in self.benchmarks and len(samples) >= 1024:
             start = perf_counter()
-            distance, reference = cKDTree(points).query(samples, distance_upper_bound=MAX_RMS)
+            distance, reference = cKDTree(points).query(samples, distance_upper_bound=np.nextafter(MATCH_RADIUS, np.inf))
             cpu_seconds = perf_counter() - start
             np.testing.assert_array_equal(hit, np.isfinite(distance))
             np.testing.assert_allclose(
@@ -127,261 +130,133 @@ class StitchHIP:
             )
         return hit, matches
 
-    def overlap(self, a, b):
-        start = perf_counter()
-        flags = np.empty(len(a), np.uint8)
-        rms, count = C.c_double(), C.c_int32()
-        check(self.lib.stitch_overlap(
-            ptr(a), ptr(b), len(a), 3 * MAX_RMS, ptr(flags), C.byref(rms), C.byref(count),
+    def raster(self, chart, projected, shape):
+        xyz = np.ascontiguousarray(chart.xyz, np.float32)
+        valid = np.ascontiguousarray(chart.valid)
+        output = np.empty((*shape, 3), np.float32)
+        status = np.empty(shape, np.uint8)
+        check(self.lib.stitch_spiral_raster(
+            ptr(xyz), ptr(projected), ptr(valid), *valid.shape, *shape,
+            MATCH_RADIUS / 2, ptr(output), ptr(status),
         ))
-        hip_seconds = perf_counter() - start
-        outliers = flags.view(bool)
-        if "overlap" not in self.benchmarks and len(a) >= 1024:
-            start = perf_counter()
-            delta = a - b
-            squared = np.sum(delta * delta, axis=1)
-            cpu_rms = np.sqrt(squared.mean(dtype=np.float64))
-            cpu_flags = squared > (3 * MAX_RMS) ** 2
-            cpu_seconds = perf_counter() - start
-            np.testing.assert_allclose(rms.value, cpu_rms, atol=1e-6)
-            np.testing.assert_array_equal(outliers, cpu_flags)
-            self.benchmarks["overlap"] = dict(
-                cpu_seconds=cpu_seconds, hip_seconds=hip_seconds,
-                speedup=cpu_seconds / hip_seconds, vertices=len(a),
-            )
-        return rms.value, outliers, count.value
-
-    def resample(self, patch, correction, shape, matrix, shift):
-        xyz = np.empty((*shape, 3), np.float32)
-        valid = np.empty(shape, bool)
-        affine = np.ascontiguousarray(np.vstack((matrix, shift)), np.float64)
-        source = np.ascontiguousarray(patch.xyz, np.float32)
-        mask = np.ascontiguousarray(patch.valid)
-        correction = np.ascontiguousarray(correction)
-        check(self.lib.stitch_resample(
-            ptr(source), ptr(mask), *mask.shape, ptr(correction), *correction.shape[:2],
-            ptr(affine), *shape, ptr(xyz), ptr(valid),
-        ))
-        return xyz, valid
-
-
-def overlap_slices(base_shape, patch_shape, offset):
-    low = np.maximum(0, offset)
-    high = np.maximum(low, np.minimum(base_shape, np.asarray(offset) + patch_shape))
-    return (
-        tuple(slice(int(a), int(b)) for a, b in zip(low, high)),
-        tuple(slice(int(a - d), int(b - d)) for a, b, d in zip(low, high, offset)),
-    )
+        return output, status
 
 
 def shared_quads(valid):
     return valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
 
 
-def overlap_metrics(base, patch, offset, hip):
-    a, b = overlap_slices(base.valid.shape, patch.valid.shape, offset)
-    common = base.valid[a] & patch.valid[b]
-    if min(common.shape) < 9 or common.sum() < 256:
-        return None
-    if common.sum() >= min(base.valid.sum(), patch.valid.sum()) - 256:
-        return None  # A duplicate or contained patch cannot extend the assembly.
-    quads = shared_quads(common)
-    components, count = ndi.label(quads)
-    if not count:
-        return None
-    sizes = np.bincount(components.ravel())
-    sizes[0] = 0
-    strip = np.argwhere(components == sizes.argmax())
-    span = np.ptp(strip, axis=0) + 1
-    if strip.shape[0] < 256 or min(span) < 8 or max(span) < 32:
-        return None
-    rms, _, outlier_count = hip.overlap(base.xyz[a][common], patch.xyz[b][common])
-    if not rms < MAX_RMS or outlier_count:
-        return None
-    # A small translated copy of the same patch can satisfy the RMS limit.
-    # Require interior area exclusive to each patch beyond the shared strip.
-    for source, region in ((base, a), (patch, b)):
-        exclusive = source.valid.copy()
-        exclusive[region] &= ~common
-        if ndi.binary_erosion(exclusive, iterations=3).sum() < 64:
-            return None
-    return dict(
-        offset_vu=np.asarray(offset).tolist(), overlap_rms_voxels=rms,
-        overlap_vertices=int(common.sum()), connected_overlap_quads=len(strip),
-        overlap_span_vu=span.tolist(),
-    )
+def estimate_centerline(charts, z_bounds):
+    """Fit a common slice center with a separate radius for each CT chart."""
+    knots = np.linspace(*z_bounds, max(4, int(np.ceil(np.ptp(z_bounds) / 512)) + 1))
+    samples = [chart.xyz[::8, ::8][chart.valid[::8, ::8]] for chart in charts]
+    nonempty = [points for points in samples if len(points)]
+    if not nonempty:
+        raise WeldedGeometryError("No sampled CT points for scroll centerline estimation")
+    origin = np.median([points[:, :2].mean(axis=0) for points in nonempty], axis=0)
+    supported_z = np.concatenate([points[:, 2] for points in nonempty])
+    local_run = np.ptp(supported_z) < 0.5 * np.ptp(z_bounds)
+    if local_run:
+        # Use densely spaced knots within small cached runs.
+        knots = np.linspace(supported_z.min(), supported_z.max(), 6)
+    if np.ptp(knots) == 0:
+        raise WeldedGeometryError("Scroll centerline requires axial CT chart support")
+    centers = []
+    observed = []
+    for z in knots:
+        equations = []
+        rhs = []
+        for points in samples:
+            xy = points[np.abs(points[:, 2] - z) <= 192, :2].astype(np.float64) - origin
+            if len(xy) < 32:
+                continue
+            square = np.square(xy).sum(axis=1)
+            # Equal weight per chart. Subtraction eliminates the unknown radius.
+            weight = len(xy) ** -0.5
+            equations.append(2 * (xy - xy.mean(axis=0)) * weight)
+            rhs.append((square - square.mean()) * weight)
+        if len(equations) < (1 if local_run else 3):
+            continue
+        matrix, target = np.concatenate(equations), np.concatenate(rhs)
+        center, _, rank, _ = np.linalg.lstsq(matrix, target, rcond=None)
+        if rank < 2:
+            continue
+        for _ in range(4):
+            residual = matrix @ center - target
+            scale = max(1, 1.4826 * np.median(np.abs(residual)))
+            weight = np.sqrt(np.minimum(1, 2 * scale / np.maximum(np.abs(residual), 1e-6)))
+            center = np.linalg.lstsq(matrix * weight[:, None], target * weight, rcond=None)[0]
+        observed.append(z)
+        centers.append(center + origin)
+    if len(centers) < 2:
+        raise WeldedGeometryError("Insufficient axial CT chart support for a scroll centerline")
+    model = make_smoothing_spline if len(centers) >= 5 else CubicSpline
+    z_scaled = (np.asarray(observed) - knots[0]) / (knots[-1] - knots[0])
+    # Smooth independent XY components on a normalized axial domain.
+    centerline = tuple(model(z_scaled, component) for component in np.asarray(centers).T)
+
+    def evaluate(z):
+        t = np.clip((z - knots[0]) / (knots[-1] - knots[0]), z_scaled[0], z_scaled[-1])
+        return np.stack([spline(t) for spline in centerline], axis=-1)
+
+    return evaluate, dict(z=knots.tolist(), xy=evaluate(knots).tolist())
 
 
-def warp_registration(base, patch, base_uv, patch_uv, hip):
-    """Use a smooth inverse UV map for independently flattened overlaps."""
-    # Average correspondences within small bins to suppress nearest-vertex
-    # quantization and bound the size of the spline solve.
-    bin_size = max(8, int(np.sqrt(np.prod(np.ptp(base_uv, axis=0) + 1) / 512)))
-    _, groups = np.unique(base_uv // bin_size, axis=0, return_inverse=True)
-    counts = np.bincount(groups)
-    uv = [
-        np.column_stack([np.bincount(groups, weights=axis) / counts for axis in points.T])
-        for points in (base_uv, patch_uv)
-    ]
-    control, target = [points[counts >= 3] for points in uv]
-    if len(control) < 16 or min(np.ptp(control, axis=0)) < 12:
-        return None
-    center = control.mean(axis=0)
-    centered = control - center
-    design = np.column_stack((centered, np.ones(len(control))))
-    linear, _, _, _ = np.linalg.lstsq(design, target, rcond=None)
-    matrix, shift = linear[:2], linear[2]
-    scales = np.linalg.svd(matrix, compute_uv=False)
-    if scales.min() < 0.6 or scales.max() > 1.65:
-        return None
-    residual = target - design @ linear
-    keep = np.linalg.norm(residual, axis=1) <= max(
-        6, 3 * np.median(np.linalg.norm(residual, axis=1)),
-    )
-    control, centered, residual = control[keep], centered[keep], residual[keep]
-    if len(control) < 16:
-        return None
-    spline = RBFInterpolator(
-        centered / bin_size, residual, smoothing=2, neighbors=min(24, len(centered)),
-    )
-    patch_corners = np.array([
-        [y, x] for y in (0, patch.valid.shape[0] - 1) for x in (0, patch.valid.shape[1] - 1)
-    ])
-    corners = (patch_corners - shift) @ np.linalg.inv(matrix) + center
-    margin = int(np.max(np.abs(residual)) / scales.min()) + 16
-    if margin > 96:
-        return None
-    offset = np.floor(corners.min(axis=0)).astype(int) - margin
-    stop = np.ceil(corners.max(axis=0)).astype(int) + margin + 1
-    shape = tuple(stop - offset)
-    if np.prod(shape, dtype=np.int64) > 2 * patch.valid.size + 1_000_000:
-        return None
-
-    # Evaluate the displacement on a coarse lattice. Extend it smoothly
-    # toward the affine map beyond the measured strip.
-    step = 4
-    grid_axes = [np.arange(size // step + 2) * step + low for size, low in zip(shape, offset)]
-    grid = np.stack(np.meshgrid(*grid_axes, indexing="ij"), axis=-1)
-    flat = grid.reshape(-1, 2)
-    distance, nearest = cKDTree(control).query(flat)
-    active = distance < 64
-    correction = np.zeros_like(flat, dtype=np.float64)
-    # Outside densely covered UV, hold the nearest measured displacement and
-    # taper it with distance to avoid unconstrained spline extrapolation.
-    query = flat[active].astype(np.float64)
-    neighbors = control[nearest[active]]
-    factor = np.minimum(1, 12 / np.maximum(distance[active], 1))
-    query = neighbors + (query - neighbors) * factor[:, None]
-    taper = np.clip((64 - distance[active]) / 48, 0, 1)
-    try:
-        correction[active] = spline((query - center) / bin_size) * (
-            taper * taper * (3 - 2 * taper)
-        )[:, None]
-    except np.linalg.LinAlgError:
-        return None
-    correction = ndi.gaussian_filter(correction.reshape(grid.shape), (1, 1, 0))
-
-    xyz, valid = hip.resample(patch, correction, shape, matrix, (offset - center) @ matrix + shift)
-
-    if not valid.any():
-        return None
-    first = np.array([np.flatnonzero(valid.any(axis=i))[0] for i in (1, 0)])
-    warped = crop(Chart(xyz, valid, patch.name))
-    offset += first
-    a, b = overlap_slices(base.valid.shape, warped.valid.shape, offset)
-    common = base.valid[a] & warped.valid[b]
-    if not common.any():
-        return None
-    raw_rms, outliers, count = hip.overlap(base.xyz[a][common], warped.xyz[b][common])
-    if not raw_rms < MAX_RMS or count > 0.03 * len(outliers):
-        return None
-    retained = warped.valid.copy()
-    retained[b][common] = ~outliers
-    warped = Chart(warped.xyz, retained, warped.name)
-    metrics = overlap_metrics(base, warped, offset, hip)
-    if metrics is None:
-        return None
-    metrics["registration"] = "smooth_uv_warp"
-    metrics["inverse_uv_affine_linear"] = matrix.tolist()
-    metrics["untrimmed_overlap_rms_voxels"] = raw_rms
-    metrics["excluded_overlap_outliers"] = int(outliers.sum())
-    return warped, offset, metrics
+def cylindrical(points, centerline):
+    xy = points[..., :2] - centerline(points[..., 2])
+    return np.linalg.norm(xy, axis=-1), np.arctan2(xy[..., 1], xy[..., 0])
 
 
-def registrations(base, patch, hip):
-    """Vote for chart translations using native XYZ correspondences."""
-    base_low, base_high = base.world_bounds
-    patch_low, patch_high = patch.world_bounds
-    if np.any(base_low > patch_high + MAX_RMS) or np.any(patch_low > base_high + MAX_RMS):
-        return
-    patch_rows, patch_cols = np.nonzero(patch.valid[::4, ::4])
-    patch_uv = 4 * np.column_stack((patch_rows, patch_cols))
-    samples = patch.xyz[tuple(patch_uv.T)]
-    near_base = ((samples >= base_low - MAX_RMS) & (samples <= base_high + MAX_RMS)).all(axis=1)
-    samples, patch_uv = samples[near_base], patch_uv[near_base]
+def angular_branch(chart, centerline):
+    """Choose a chart-local angular branch using the largest empty sector."""
+    samples = chart.samples
     if not len(samples):
-        return
-    low, high = samples.min(axis=0) - 5, samples.max(axis=0) + 5
-    nearby = base.valid.copy()
-    for k in range(3):
-        nearby &= (base.xyz[..., k] >= low[k]) & (base.xyz[..., k] <= high[k])
-    base_rows, base_cols = np.nonzero(nearby)
-    if not len(base_rows):
-        return
-    hit, indices = hip.nearest(base.xyz[nearby], samples)
-    if hit.sum() < 16:
-        return
-    base_uv = np.column_stack((base_rows[indices[hit]], base_cols[indices[hit]]))
-    translation_found = False
-    for row_sign, col_sign in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
-        oriented = patch.flipped(row_sign, col_sign)
-        signs = np.array([row_sign, col_sign])
-        origin = np.where(signs < 0, np.asarray(patch.valid.shape) - 1, 0)
-        votes = base_uv - (patch_uv[hit] * signs + origin)
-        offsets, counts = np.unique(votes, axis=0, return_counts=True)
-        for i in np.argsort(-counts, kind="stable")[:8]:
-            if counts[i] < 8:
-                break
-            metrics = overlap_metrics(base, oriented, offsets[i], hip)
-            if metrics:
-                metrics["axis_signs_vu"] = signs.tolist()
-                metrics["registration"] = "uv_translation"
-                translation_found = True
-                yield oriented, offsets[i], metrics
-    if not translation_found and hit.sum() >= 128:
-        warped = warp_registration(base, patch, base_uv, patch_uv[hit], hip)
-        if warped:
-            yield warped
+        samples = chart.xyz[chart.valid]
+    radius, angle = cylindrical(samples, centerline)
+    ordered = np.sort(angle)
+    gaps = np.diff(ordered, append=ordered[0] + 2 * np.pi)
+    cut = (ordered[np.argmax(gaps)] + 0.5 * gaps.max() + np.pi) % (2 * np.pi) - np.pi
+    return float(cut), float(np.median(radius))
 
 
-def merge(base, patch, offset):
-    low = np.minimum(0, offset)
-    high = np.maximum(base.valid.shape, offset + patch.valid.shape)
-    shape = tuple(high - low)
-    if np.prod(shape, dtype=np.int64) > 80_000_000:
-        raise RuntimeError(f"Assembled UV chart exceeds 80 million pixels: {shape}")
-    xyz = np.zeros((*shape, 3), np.float32)
-    valid = np.zeros(shape, bool)
-    a = overlap_slices(shape, base.valid.shape, -low)[0]
-    b = overlap_slices(shape, patch.valid.shape, offset - low)[0]
-    xyz[a] = base.xyz
-    valid[a] = base.valid
-    # Feather only where both charts cover the same UV pixels.
-    weight = np.zeros(shape, np.float32)
-    for source, region in ((base, a), (patch, b)):
-        distance = ndi.distance_transform_edt(np.pad(source.valid, 1))[1:-1, 1:-1]
-        if source is base:
-            weight[region] = np.minimum(distance, 32)
-        else:
-            ratio = np.minimum(distance, 32)
-            ratio /= np.maximum(ratio + weight[region], 1)
-            common = valid[region] & patch.valid
-            points = xyz[region]
-            points[common] += (patch.xyz[common] - points[common]) * ratio[common, None]
-            only_patch = patch.valid & ~valid[region]
-            points[only_patch] = patch.xyz[only_patch]
-            valid[region] |= patch.valid
-    return Chart(xyz, valid, base.name)
+def overlap_for_pair(base, patch, centerline, hip):
+    lo = np.maximum(base.world_bounds[0], patch.world_bounds[0]) - MATCH_RADIUS
+    hi = np.minimum(base.world_bounds[1], patch.world_bounds[1]) + MATCH_RADIUS
+    if np.any(lo >= hi):
+        return None
+    xyz = patch.samples
+    samples = xyz[((xyz >= lo) & (xyz <= hi)).all(axis=-1)]
+    if len(samples) < 64:
+        return None
+    region = base.xyz
+    mask = base.valid & ((region >= lo) & (region <= hi)).all(axis=-1)
+    points = region[mask]
+    if len(points) < 64:
+        return None
+    hit, matches = hip.nearest(points, samples)
+    source, target = samples[hit], points[matches[hit]]
+    if len(source) < 64:
+        return None
+    source_r, source_t = cylindrical(source, centerline)
+    target_r, target_t = cylindrical(target, centerline)
+    metric_radius = np.median(source_r)
+    delta_t = (target_t - source_t + np.pi) % (2 * np.pi) - np.pi
+    t_origin = source_t[0]
+    source_t = branch_angle(source_t, t_origin - np.pi)
+    target_t = branch_angle(target_t, t_origin - np.pi)
+    local_t = (source_t - t_origin) * metric_radius
+    # Require a two-dimensional overlap away from either chart's entry point.
+    projected = np.column_stack((local_t, source[:, 2]))
+    extent = np.linalg.svd(projected - projected.mean(axis=0), compute_uv=False)
+    if extent[-1] / np.sqrt(len(source)) < 8:
+        return None
+    radial = target_r - source_r
+    if np.quantile(np.abs(radial), 0.75) > MATCH_RADIUS / 2:
+        return None
+    return dict(matches=len(source), rms=float(np.sqrt(np.mean(np.sum((source - target)**2, axis=1)))),
+                radial_delta=float(np.median(radial)), theta_delta=float(np.median(delta_t)),
+                z_delta=float(np.median(target[:, 2] - source[:, 2])),
+                source_theta=float(np.median(source_t)), target_theta=float(np.median(target_t)))
 
 
 def audit(chart):
@@ -483,7 +358,7 @@ def surface_normals(chart):
     return normals
 
 
-def relax_welded(chart, seam, cfg, relaxer, hip):
+def relax_welded(chart, seam, conflict, cfg, relaxer, hip):
     geometry = module("03_expand_and_certify")
     normals = surface_normals(chart)
     proposed, _ = relaxer.relax_chart(chart.xyz, normals, chart.valid, cfg, welded=True)
@@ -510,7 +385,7 @@ def relax_welded(chart, seam, cfg, relaxer, hip):
         if fraction is not None:
             candidate = Chart(chart.xyz + fraction * delta, valid, chart.name)
         try:
-            candidate, metrics = clean_weld(candidate, valid, seam, cfg, relaxer, hip)
+            candidate, metrics = clean_weld(candidate, valid, seam, conflict, cfg, relaxer, hip)
         except WeldedGeometryError as error:
             failure = error
             continue
@@ -521,7 +396,7 @@ def relax_welded(chart, seam, cfg, relaxer, hip):
     raise failure
 
 
-def clean_weld(candidate, valid, seam, cfg, relaxer, hip):
+def clean_weld(candidate, valid, seam, conflict, cfg, relaxer, hip):
     geometry = module("03_expand_and_certify")
     mask = np.ascontiguousarray(valid & geometry.G.in_bounds(candidate.xyz, cfg))
     fill = np.empty(mask.shape, np.uint8)
@@ -533,14 +408,18 @@ def clean_weld(candidate, valid, seam, cfg, relaxer, hip):
         sizes = np.bincount(components.ravel())
         sizes[0] = 0
         mask &= components == sizes.argmax()
-    if mask.sum() < 0.98 * valid.sum():
-        raise WeldedGeometryError("Post-ARAP cleanup retained less than 98% of the welded mask")
+    retention = mask.sum() / valid.sum()
+    if retention < MIN_RETENTION:
+        raise WeldedGeometryError(
+            f"Post-ARAP cleanup retained {retention:.2%} of the projected mask "
+            f"(required {MIN_RETENTION:.0%})"
+        )
 
     # Recheck the four-connected rim after removing any source fragments.
     rim = ndi.generate_binary_structure(2, 1)
     rim[1, 1] = False
     rows, cols = np.nonzero(
-        (fill > 0) & (ndi.convolve(mask.astype(np.uint8), rim, mode="constant") == 4)
+        (fill > 0) & ~conflict & (ndi.convolve(mask.astype(np.uint8), rim, mode="constant") == 4)
     )
     # Verify the proposal against CT while keeping its geometry-tested XYZ.
     points = candidate.xyz[rows, cols]
@@ -607,61 +486,197 @@ def export_obj(path, chart, normals):
             np.savetxt(obj, np.repeat(triangles, 3, axis=1), fmt="f %d/%d/%d %d/%d/%d %d/%d/%d")
 
 
-def stitch(charts, hip, cfg, relaxer, rejected):
-    """Greedily extend each component using the largest verified overlaps."""
-    pending = sorted(charts, key=lambda c: -int(c.valid.sum()))
+def winding_groups(charts, centerline, hip):
+    """Build winding components and constrain the angular lift with overlap cycles."""
+    neighbors = [[] for _ in charts]
+    edges = []
+    for i, j in combinations(range(len(charts)), 2):
+        evidence = overlap_for_pair(charts[i], charts[j], centerline, hip)
+        if evidence is not None:
+            neighbors[i].append(j)
+            neighbors[j].append(i)
+            edges.append((i, j, evidence))
+    groups = []
+    visited = set()
+    for i in range(len(charts)):
+        if i in visited:
+            continue
+        group = [i]
+        visited.add(i)
+        for j in group:
+            for k in neighbors[j]:
+                if k not in visited:
+                    group.append(k)
+                    visited.add(k)
+        groups.append(group)
+    sizes = [np.count_nonzero(chart.valid) for chart in charts]
+    groups.sort(key=lambda group: sum(sizes[i] for i in group), reverse=True)
+    return groups, edges
+
+
+def branch_angle(angle, cut):
+    return (angle - cut) % (2 * np.pi) + cut
+
+
+def winding_placements(group, edges, charts, centerline):
+    # The integer lift applies to the angular branch only. Relative calibration
+    # on the canvas is a weighted solve in continuous coordinates.
+    cuts, radii = zip(*(angular_branch(charts[i], centerline) for i in group))
+    radius = float(np.median(radii))
+    indices = {chart_id: i for i, chart_id in enumerate(group)}
+    constraints = []
+    neighbors = [[] for _ in group]
+    for i, j, evidence in edges:
+        if i not in indices or j not in indices:
+            continue
+        a, b = indices[i], indices[j]
+        t_a = branch_angle(evidence["target_theta"], cuts[a])
+        t_b = branch_angle(evidence["source_theta"], cuts[b])
+        turns = int(round((t_a - t_b) / (2 * np.pi)))
+        neighbors[a].append((b, turns))
+        neighbors[b].append((a, -turns))
+        constraints.append((a, b, evidence))
+
+    winding = {0: 0}
+    pending = deque([0])
     while pending:
-        base = pending.pop(0)
-        origin = np.zeros(2, dtype=int)
-        placements = [dict(patch=base.name, offset_vu=[0, 0], axis_signs_vu=[1, 1])]
-        while pending:
-            matches = [
-                (i, patch, offset, metrics)
-                for i, candidate in enumerate(pending)
-                for patch, offset, metrics in registrations(base, candidate, hip)
-            ]
-            matches.sort(key=lambda m: (m[3]["overlap_rms_voxels"], -m[3]["connected_overlap_quads"]))
-            for i, patch, offset, metrics in matches:
-                hip.joins["attempted"] += 1
-                joined = merge(base, patch, offset)
-                shift = -np.minimum(0, offset)
-                a = overlap_slices(joined.valid.shape, base.valid.shape, shift)[0]
-                b = overlap_slices(joined.valid.shape, patch.valid.shape, shift + offset)[0]
-                seam = np.zeros_like(joined.valid)
-                overlap_a, overlap_b = overlap_slices(base.valid.shape, patch.valid.shape, offset)
-                seam[a][overlap_a] = base.valid[overlap_a] & patch.valid[overlap_b]
-                seam = ndi.binary_dilation(seam, iterations=2)
-                print(f"Relaxing candidate weld of {len(placements) + 1} patches "
-                      f"on {joined.valid.shape}", flush=True)
-                try:
-                    joined, geometry = relax_welded(joined, seam, cfg, relaxer, hip)
-                    kept_base = Chart(base.xyz, base.valid & joined.valid[a], base.name)
-                    kept_patch = Chart(patch.xyz, patch.valid & joined.valid[b], patch.name)
-                    retained = overlap_metrics(kept_base, kept_patch, offset, hip)
-                    if retained is None:
-                        raise WeldedGeometryError("Post-ARAP cleanup lost the verified overlap")
-                except WeldedGeometryError as error:
-                    rejected.append(dict(patch=patch.name, base=base.name,
-                                         uv_shape=list(joined.valid.shape), reason=str(error)))
-                    print(f"Rejected weld: {error}", flush=True)
-                    hip.joins["rejected_geometry"] += 1
-                    continue
-                hip.joins["accepted"] += 1
-                metrics.update(retained)
-                metrics["offset_vu"] = (origin + offset).tolist()
-                placements.append(dict(patch=patch.name, **metrics))
-                origin += np.minimum(0, offset)
-                base = joined
-                pending.pop(i)
-                break
-            else:
-                break
-        if len(placements) > 1:
-            cropped = crop(base)
-            first_valid = np.array([np.flatnonzero(base.valid.any(axis=i))[0] for i in (1, 0)])
-            for placement in placements:
-                placement["offset_vu"] = (placement["offset_vu"] - origin - first_valid).tolist()
-            yield cropped, placements, geometry
+        a = pending.popleft()
+        for b, turns in neighbors[a]:
+            index = winding[a] + turns
+            if b not in winding:
+                winding[b] = index
+                pending.append(b)
+            elif winding[b] != index:
+                raise WeldedGeometryError("Angular lift is inconsistent across an overlap cycle")
+
+    matrix = np.zeros((len(constraints), len(group)))
+    deltas = np.empty((len(constraints), 2))
+    for k, (a, b, evidence) in enumerate(constraints):
+        weight = np.sqrt(evidence["matches"]) / max(0.5, evidence["rms"])
+        matrix[k, [a, b]] = [-weight, weight]
+        deltas[k] = weight * np.array([radius * evidence["theta_delta"], evidence["z_delta"]])
+    shifts = np.zeros((len(group), 2))
+    if constraints:
+        shifts[1:] = np.linalg.lstsq(matrix[:, 1:], deltas, rcond=None)[0]
+    placements = [
+        dict(patch=charts[i].name, angular_cut=cuts[k], winding_index=winding[k],
+             correction_sz_voxels=shifts[k].tolist())
+        for k, i in enumerate(group)
+    ]
+    return placements, radius
+
+
+def project_chart(chart, placement, radius, centerline, *, bounds_only=False):
+    points = chart.xyz[chart.valid]
+    _, angle = cylindrical(points, centerline)
+    angle = branch_angle(angle, placement["angular_cut"])
+    s = radius * (angle + 2 * np.pi * placement["winding_index"])
+    uv = np.column_stack((s, points[:, 2])) + placement["correction_sz_voxels"]
+    low, high = np.ceil(uv.min(axis=0)).astype(int), np.floor(uv.max(axis=0)).astype(int)
+    if bounds_only:
+        return low, high
+    angular = np.zeros(chart.valid.shape, np.float32)
+    angular[chart.valid] = angle
+    for axis in (0, 1):
+        mask = chart.valid if axis == 0 else chart.valid.T
+        values = angular if axis == 0 else angular.T
+        if np.any((np.abs(np.diff(values, axis=0)) >= np.pi) & mask[1:] & mask[:-1]):
+            raise WeldedGeometryError(f"No continuous angular branch on {chart.name}")
+    projected = np.zeros((*chart.valid.shape, 2), np.float32)
+    projected[chart.valid] = uv - low
+    return projected, low, high
+
+
+def separate_windings(group, edges, charts, centerline, hip):
+    """Refuse transitive joins across charts with overlapping radial layers."""
+    if len(group) < 2:
+        return [group], []
+    placements, radius = winding_placements(group, edges, charts, centerline)
+    rasters = {}
+    for i, placement in zip(group, placements):
+        chart = charts[i]
+        projected, low, high = project_chart(chart, placement, radius, centerline)
+        if np.any(low > high):
+            continue
+        xyz, status = hip.raster(chart, projected, tuple((high - low + 1)[::-1]))
+        rasters[i] = (xyz, status, low, high)
+
+    incompatible = []
+    for i, j in combinations(rasters, 2):
+        a, am, alo, ahi = rasters[i]
+        b, bm, blo, bhi = rasters[j]
+        low, high = np.maximum(alo, blo), np.minimum(ahi, bhi)
+        if np.any(low > high):
+            continue
+        left, right = low - alo, high - alo + 1
+        first = np.s_[left[1]:right[1], left[0]:right[0]]
+        left, right = low - blo, high - blo + 1
+        second = np.s_[left[1]:right[1], left[0]:right[0]]
+        common = (am[first] == 1) & (bm[second] == 1)
+        p, q = a[first][common], b[second][common]
+        radial_a, _ = cylindrical(p, centerline)
+        radial_b, _ = cylindrical(q, centerline)
+        if np.count_nonzero(np.abs(radial_a - radial_b) > MATCH_RADIUS) >= 16:
+            incompatible.append((i, j))
+
+    clusters = {i: {i} for i in group}
+    forbidden = {frozenset(pair) for pair in incompatible}
+    local_edges = [(i, j, data) for i, j, data in edges if i in clusters and j in clusters]
+    for i, j, data in sorted(local_edges, key=lambda edge: -edge[2]["matches"]):
+        first, second = clusters[i], clusters[j]
+        if first is second or any(frozenset((a, b)) in forbidden for a in first for b in second):
+            continue
+        joined = first | second
+        for k in joined:
+            clusters[k] = joined
+    components = sorted({tuple(sorted(cluster)) for cluster in clusters.values()})
+    return components, incompatible
+
+
+def composite_winding(group, placements, radius, charts, centerline, hip):
+    # Obtain canvas bounds without keeping all projected chart grids in RAM.
+    bounds = [project_chart(charts[i], placement, radius, centerline, bounds_only=True)
+              for i, placement in zip(group, placements)]
+    low = np.min([box[0] for box in bounds], axis=0)
+    high = np.max([box[1] for box in bounds], axis=0)
+    shape = tuple((high - low + 1)[::-1])
+    xyz = np.zeros((*shape, 3), np.float32)
+    anchor = np.zeros_like(xyz)
+    weight = np.zeros(shape, np.float32)
+    conflict = np.zeros(shape, bool)
+    seam = np.zeros(shape, bool)
+    for i, placement in zip(group, placements):
+        chart = charts[i]
+        projected, start, stop = project_chart(chart, placement, radius, centerline)
+        if np.any(start > stop):
+            continue
+        raster, status = hip.raster(chart, projected, tuple((stop - start + 1)[::-1]))
+        x0, y0 = start - low
+        x1, y1 = stop - low + 1
+        region = np.s_[y0:y1, x0:x1]
+        supported = status == 1
+        occupied = weight[region] > 0
+        common = supported & occupied & ~conflict[region]
+        # Every blended sample is within half the match radius of the first
+        # observation, bounding the pairwise distance of all contributors.
+        delta = raster[common] - anchor[region][common]
+        conflict[region][common] = np.linalg.norm(delta, axis=1) > MATCH_RADIUS / 2
+        conflict[region] |= status == 2
+        supported &= ~conflict[region]
+        seam[region] |= common
+        anchor[region][supported & ~occupied] = raster[supported & ~occupied]
+        patch_weight = np.minimum(32, ndi.distance_transform_edt(
+            np.pad(supported, 1))[1:-1, 1:-1]).astype(np.float32)
+        xyz[region] += raster * patch_weight[..., None]
+        weight[region] += patch_weight
+        placement["raster_pixels"] = int(supported.sum())
+    valid = (weight > 0) & ~conflict
+    np.divide(xyz, weight[..., None], out=xyz, where=valid[..., None])
+    xyz[~valid] = 0
+    if not shared_quads(valid).any():
+        raise WeldedGeometryError("Winding has no rasterized certified quads")
+    return (Chart(xyz, valid, "dominant_winding"), ndi.binary_dilation(seam, iterations=2),
+            conflict, low.tolist())
 
 
 def main():
@@ -676,7 +691,8 @@ def main():
     out = args.output_dir.resolve()
     for path in args.patch_dir:
         if not ((path / "geometry_certificate.json").is_file()
-                or (path / "surfaces").is_dir() or (path / "patches").is_dir()):
+                or (path / "surfaces").is_dir() or (path / "patches").is_dir()
+                or any(path.glob("*/03_report.json"))):
             parser.error(f"Expected a pipeline run or certified sheet directory: {path}")
     charts = list(load_charts([out, *args.patch_dir]))
     cfg = configuration(out)
@@ -686,7 +702,60 @@ def main():
     reports = []
     rejected = []
     hip = StitchHIP()
-    for chart, joins, metrics in stitch(charts, hip, cfg, relaxer, rejected):
+    diagnostics = {}
+
+    def assemble():
+        if not charts:
+            raise WeldedGeometryError("No certified CT-only charts")
+        centerline, diagnostics["centerline"] = estimate_centerline(charts, cfg["z_bounds"])
+        groups, edges = winding_groups(charts, centerline, hip)
+        diagnostics["overlaps"] = [
+            dict(base=charts[i].name, patch=charts[j].name, **evidence)
+            for i, j, evidence in edges
+        ]
+        components = []
+        conflicts = []
+        for group in groups:
+            separated, incompatible = separate_windings(group, edges, charts, centerline, hip)
+            components.extend(separated)
+            conflicts.extend(incompatible)
+        sizes = [np.count_nonzero(chart.valid) for chart in charts]
+        groups = sorted(components, key=lambda group: sum(sizes[i] for i in group), reverse=True)
+        diagnostics["incompatible_radial_pairs"] = [
+            [charts[i].name, charts[j].name] for i, j in conflicts
+        ]
+        diagnostics["winding_groups"] = [
+            dict(patches=[charts[i].name for i in group],
+                 z_min=min(charts[i].world_bounds[0][2] for i in group),
+                 z_max=max(charts[i].world_bounds[1][2] for i in group))
+            for group in groups
+        ]
+        group = groups[0]
+        placements, radius = winding_placements(group, edges, charts, centerline)
+        diagnostics["reference_radius_voxels"] = radius
+        diagnostics["dominant_placements"] = placements
+        chart, seam, conflict, origin = composite_winding(
+            group, placements, radius, charts, centerline, hip,
+        )
+        spans = physical_spans(chart)
+        diagnostics.update(canvas_origin_sz=origin, projected_uv_shape=list(chart.valid.shape),
+                           projected_width_mm=spans[0], projected_height_mm=spans[1],
+                           shorter_axis_spacing_bound_mm=(min(chart.valid.shape) - 1)
+                           * MAX_CERTIFIED_SPACING * VOXEL_MM,
+                           radial_conflict_pixels=int(conflict.sum()),
+                           projected_valid_pixels=int(chart.valid.sum()))
+        print(f"Dominant winding of {len(group)} charts on {chart.valid.shape}, "
+              f"projected span {spans[0]:.3f} × {spans[1]:.3f} mm", flush=True)
+        chart, metrics = relax_welded(chart, seam, conflict, cfg, relaxer, hip)
+        return crop(chart), placements, metrics
+
+    try:
+        assembly = [assemble()]
+    except WeldedGeometryError as error:
+        rejected.append(dict(reason=str(error)))
+        print(f"Rejected dominant winding: {error}", flush=True)
+        assembly = []
+    for chart, joins, metrics in assembly:
         h, w = chart.valid.shape
         width_mm, height_mm = physical_spans(chart)
         target = min(h, w) >= 1800 and min(width_mm, height_mm) >= 15
@@ -721,24 +790,12 @@ def main():
         )
         atomic_json(dest / "stitch_report.json", report)
         reports.append(report)
-    sampling = None
-    if not reports and charts:
-        sample = max(charts, key=lambda chart: chart.valid.sum())
-        try:
-            normals = np.load(Path(sample.name) / "normals.npy", mmap_mode="r")
-            _, sampling = module("04_infer_and_render").sample_assembly(
-                None, reader, sample.xyz, normals, sample.valid, geometry.G,
-            )
-            sampling["input_chart"] = sample.name
-        except FileNotFoundError as error:
-            sampling = dict(unavailable=str(error))
     atomic_json(out / "05_report.json", dict(
         ct_only=True, input_patches=len(charts), assemblies=reports, rejected=rejected,
-        registration_benchmarks=hip.benchmarks, join_counts=dict(hip.joins),
-        input_chart_sampling_benchmark=sampling,
+        registration_benchmarks=hip.benchmarks, winding=diagnostics,
     ))
     if not reports:
-        raise RuntimeError("No welded chart met the export requirements; inspect 05_report.json")
+        raise RuntimeError("The dominant winding did not meet the export requirements; inspect 05_report.json")
 
 
 if __name__ == "__main__":

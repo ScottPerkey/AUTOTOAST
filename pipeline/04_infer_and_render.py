@@ -484,6 +484,8 @@ def infer_assembly(folder, model, torch, functional, prepared, *, reverse_depth=
         for file in files:
             file.result()
     device = torch.cuda.get_device_properties(0)
+    evaluations = done * len(TTA_TRANSFORMS)
+    input_bytes = evaluations * depth * TILE_SIZE**2 * np.dtype(np.float32).itemsize
     return dict(
         id=folder.name,
         input="surface_volume/00.tif..64.tif",
@@ -499,7 +501,8 @@ def infer_assembly(folder, model, torch, functional, prepared, *, reverse_depth=
         layer_indices=layer_indices,
         depth_direction="against stored normals" if reverse_depth else "along stored normals",
         tiles=done,
-        model_evaluations=done * len(TTA_TRANSFORMS),
+        model_evaluations=evaluations,
+        logical_model_input_bytes=input_bytes,
         autocast_dtype="bfloat16",
         tta=[dict(rot90=k, horizontal_flip=flip) for k, flip in TTA_TRANSFORMS],
         normalization="per-tile z-score across depth and UV above valid ridge percentile",

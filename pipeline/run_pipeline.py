@@ -239,6 +239,35 @@ def prewarm_tiles(out, cfg):
           flush=True)
 
 
+def patch_resume_stage(patch, cfg):
+    """Reuse completed upstream inputs when retrying an unfinished patch."""
+    try:
+        saved = configuration(patch)
+        if any(saved.get(key) != cfg[key] for key in
+               ("xy_bounds", "z_bounds", "seed_z", "max_seeds", "source_level")):
+            return 1
+        seed_report = json.loads((patch / "01_report.json").read_text())
+        seeds = json.loads((patch / "seeds.json").read_text())
+        if seed_report["seed_count"] != len(seeds):
+            return 1
+        if not seeds:
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return 1
+
+    try:
+        report_path = patch / "02_report.json"
+        if report_path.stat().st_mtime_ns < (patch / "01_report.json").stat().st_mtime_ns:
+            return 2
+        report = json.loads(report_path.read_text())
+        if not all((patch / "vertical" / f"{sheet['id']}_{suffix}.npy").is_file()
+                   for sheet in report["sheets"] for suffix in ("xyz", "valid")):
+            return 2
+        return 3 if report["sheets"] else None
+    except (OSError, ValueError, TypeError, KeyError):
+        return 2
+
+
 def tiled_patches(out, cfg, stages):
     x0, y0, x1, y1 = cfg["xy_bounds"]
     z0, z1 = cfg["z_bounds"]
@@ -266,11 +295,14 @@ def tiled_patches(out, cfg, stages):
         if patch in reused:
             continue
         if any(stage < 5 for stage in stages):
-            atomic_json(patch / "run_config.json", dict(
-                cfg, xy_bounds=[xa, ya, xb, yb], z_bounds=[za, zb],
-                seed_z=(za + zb) // 2,
-            ))
-            for stage in (s for s in stages if s < 5):
+            patch_cfg = dict(cfg, xy_bounds=[xa, ya, xb, yb], z_bounds=[za, zb],
+                             seed_z=(za + zb) // 2)
+            resume = patch_resume_stage(patch, patch_cfg) if 1 in stages else 1
+            if resume is None:
+                print(f"Reusing empty upstream result: {patch}", flush=True)
+                continue
+            atomic_json(patch / "run_config.json", patch_cfg)
+            for stage in (s for s in stages if resume <= s < 5):
                 try:
                     run_stage(stage, patch, timing_dir=out)
                 except subprocess.CalledProcessError as error:

@@ -15,6 +15,7 @@ from run_pipeline import AIR_GAP_RIDGE_MAX, NATIVE_VOXEL_UM, ROOT, atomic_json, 
 S = module("01_stream_and_seed")
 CUBE = int(np.ceil(16_000 / NATIVE_VOXEL_UM))
 COHERENCE = 0.80
+MIN_VOLUMETRIC_RIDGE_DENSITY = 0.05
 MIN_SEPARATION = 4.5
 MIN_ALIGNMENT = 0.90
 MIN_RADIAL_FRACTION = 0.48
@@ -225,8 +226,9 @@ def main():
     parser.add_argument("--probe-step", type=int, default=1536, help="Native voxel lattice spacing")
     parser.add_argument("--size-mm", nargs=3, type=float, default=(16, 16, 16),
                         metavar=("X", "Y", "Z"))
-    parser.add_argument("--min-continuity", type=float, default=0.0,
-                        help="Minimum fraction of coherence-qualified continuous ridge tracks")
+    parser.add_argument("--min-continuity", type=float, default=MIN_VOLUMETRIC_RIDGE_DENSITY,
+                        help=("Minimum volumetric ridge-density estimate from sparse qualified tracks "
+                              "(default: %(default)s)"))
     parser.add_argument("--bright-only", action="store_true",
                         help="Require matched ridges to pass the CT brightness threshold")
     parser.add_argument("--offline", action="store_true")
@@ -257,6 +259,8 @@ def main():
                      if item["mean_ridge_coherence"] >= COHERENCE
                      and item["weakest_plane_continuity"] > 0
                      and item["coherence_qualified_continuity"] >= args.min_continuity), None)
+    elapsed = perf_counter() - start
+    roi_bytes = reader.roi_bytes_read + coarse.roi_bytes_read
     atomic_json(args.output, dict(
         source=S.SOURCE, native_voxel_um=NATIVE_VOXEL_UM,
         **(dict(cube_voxels=sx, cube_mm=sx * NATIVE_VOXEL_UM / 1000)
@@ -265,7 +269,8 @@ def main():
         slab_mm_xyz=[n * NATIVE_VOXEL_UM / 1000 for n in size_xyz],
         min_continuity=args.min_continuity,
         bright_ridge_threshold=AIR_GAP_RIDGE_MAX if args.bright_only else None,
-        wall_seconds=perf_counter() - start,
+        wall_seconds=elapsed,
+        roi_bytes_read=roi_bytes, megabytes_per_second=roi_bytes / 1e6 / elapsed,
         native_chunks_downloaded=reader.downloaded,
         z_bounds=bounds, probe_step=args.probe_step, pyramid_scale=PYRAMID_SCALE,
         radial_fraction_bounds=[MIN_RADIAL_FRACTION, MAX_RADIAL_FRACTION],

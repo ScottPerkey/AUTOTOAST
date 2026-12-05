@@ -31,6 +31,7 @@ MAX_GAP = 12.0
 MIN_GAP_MATCHES = 6
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.80
+MULTI_CHART_MIN_RETENTION = 0.60
 MERGE_RADIUS = 1.5
 SUPPORT_RADIUS = 1.5
 RIDGE_SEARCH = 6.0
@@ -404,7 +405,7 @@ def snap_composite(chart, normals, cfg, cache):
         accepted[retry] = False
 
 
-def relax_welded(chart, normals, cfg, relaxer, hip, cache):
+def relax_welded(chart, normals, cfg, relaxer, hip, cache, *, min_retention=MIN_RETENTION):
     geometry = module("03_expand_and_certify")
     proposed, _ = relaxer.relax_chart(
         chart.xyz, normals, chart.valid, cfg, spacing=UV_PITCH, welded=True, cache=cache,
@@ -433,7 +434,7 @@ def relax_welded(chart, normals, cfg, relaxer, hip, cache):
         if fraction is not None:
             candidate = Chart(chart.xyz + fraction * delta, valid, chart.name)
         try:
-            candidate, metrics = clean_weld(candidate, valid, cfg, cache, hip)
+            candidate, metrics = clean_weld(candidate, valid, cfg, cache, hip, min_retention=min_retention)
         except WeldedGeometryError as error:
             failed_attempts.append(dict(
                 update_fraction=minimum if fraction is None else fraction,
@@ -461,7 +462,7 @@ def largest_surface(mask):
     return surface
 
 
-def clean_weld(candidate, valid_before, cfg, cache, hip):
+def clean_weld(candidate, valid_before, cfg, cache, hip, *, min_retention=MIN_RETENTION):
     geometry = module("03_expand_and_certify")
     before_pixels = int(valid_before.sum())
     mask = np.ascontiguousarray(valid_before & geometry.G.in_bounds(candidate.xyz, cfg))
@@ -519,17 +520,17 @@ def clean_weld(candidate, valid_before, cfg, cache, hip):
             f"Post-ARAP maximum UV cosine {metrics['maximum_abs_uv_cosine']:.6f} exceeds {MAX_UV_COSINE}",
             cleanup=cleanup,
         )
-    if retention < MIN_RETENTION:
+    if retention < min_retention:
         raise WeldedGeometryError(
             f"Post-ARAP cleanup retained {retention:.2%} of the projected union mask "
-            f"({after_pixels}/{before_pixels}, required {MIN_RETENTION:.0%})",
+            f"({after_pixels}/{before_pixels}, required {min_retention:.0%})",
             cleanup=cleanup,
         )
     rows, cols = rows[supported], cols[supported]
     quads = sum(int(mask[rows + dy, cols + dx].sum())
                 for dy in (-1, 1) for dx in (-1, 1))
     metrics.update(pruned_vertices=pruned, mask_retention=retention,
-                   valid_before=before_pixels, valid_after=after_pixels,
+                   valid_before=before_pixels, valid_after=after_pixels, min_mask_retention=min_retention,
                    interior_fill=dict(holes=len(rows), quads=quads))
     return candidate, metrics
 
@@ -938,7 +939,10 @@ def main():
                 if len(group) > 1:
                     diagnostic["pre_arap_source_boundary_steps"] = ownership_steps(chart, owner)
                 print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
-                chart, metrics = relax_welded(chart, normals, cfg, relaxer, hip, cache)
+                min_retention = MULTI_CHART_MIN_RETENTION if len(group) > 1 else MIN_RETENTION
+                chart, metrics = relax_welded(
+                    chart, normals, cfg, relaxer, hip, cache, min_retention=min_retention,
+                )
             region = crop_region(chart.valid)
             chart = Chart(chart.xyz[region], chart.valid[region], chart.name)
             if len(group) > 1:
@@ -980,6 +984,7 @@ def main():
             diagnostic["wall_seconds"] = perf_counter() - candidate_start
     if not charts:
         rejected.append(dict(reason="No certified CT-only charts"))
+    geometry_seconds = perf_counter() - stage_start
     if best is not None:
         chart, normals, joins, metrics, (width_mm, height_mm), target, support = best
         h, w = chart.valid.shape
@@ -1032,6 +1037,7 @@ def main():
         input_windows=len({Path(chart.name).parent.parent for chart in charts}),
         offline=cfg["offline"], min_ridge_support=support_threshold,
         target_span_mm=target_span, registration_seconds=registration_seconds,
+        geometry_seconds=geometry_seconds, roi_bytes_read=reader.roi_bytes_read,
         wall_seconds=perf_counter() - stage_start,
         local_surface_registration=diagnostics,
     ))

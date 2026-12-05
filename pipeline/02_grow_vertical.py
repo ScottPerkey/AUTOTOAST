@@ -396,6 +396,7 @@ def main():
     atomic_json(out / "02_report.json", dict(
         ct_only=True, sheets=sheets, tensor_normals=True,
         tangent_predictor=True, bidirectional=True,
+        roi_bytes_read=reader.roi_bytes_read,
     ))
     if not sheets:
         print("No sheets survived tangent-plane vertical growth", flush=True)

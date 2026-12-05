@@ -22,6 +22,11 @@ from run_pipeline import (
 
 G = module("02_grow_vertical")
 
+MIN_SEED_PIXELS = 25_000
+# Keep native triangle offsets (9 floats per triangle) and node IDs in range.
+CLEARANCE_CHUNK_TRIANGLES = 140_000_000
+CLEARANCE_QUERY_RESERVE = 1_048_576
+
 
 class SheetMetrics(C.Structure):
     _fields_ = [
@@ -100,42 +105,121 @@ class Relaxer:
         return (*result, bridged[:size].reshape(shape))
 
 
+def clearance_chunks(candidates):
+    """Partition dense windows by sheet position without changing priority."""
+    if sum(len(sheet["tri"]) for sheet in candidates) <= CLEARANCE_CHUNK_TRIANGLES:
+        yield candidates
+        return
+    centers = np.array([(sheet["bbox"][0] + sheet["bbox"][1]) / 2 for sheet in candidates])
+    axis = np.ptp(centers, axis=0).argmax()
+    chunk = []
+    count = 0
+    for index in np.argsort(centers[:, axis], kind="stable"):
+        sheet = candidates[index]
+        size = len(sheet["tri"])
+        if chunk and count + size > CLEARANCE_CHUNK_TRIANGLES:
+            yield chunk
+            chunk, count = [], 0
+        chunk.append(sheet)
+        count += size
+    if chunk:
+        yield chunk
+
+
+def triangle_extents(tri):
+    a, b, c = tri.transpose(1, 0, 2)
+    return np.minimum(np.minimum(a, b), c), np.maximum(np.maximum(a, b), c)
+
+
+def corridor_node_capacity(chunk, cfg):
+    xy, zb = cfg["xy_bounds"], cfg["z_bounds"]
+    origin = np.array([xy[0] - 64, xy[1] - 64, zb[0] - 64], np.float32)
+    nodes = 0
+    for sheet in chunk:
+        tri = sheet["tri"]
+        for start in range(0, len(tri), 262144):
+            lo, hi = triangle_extents(tri[start:start + 262144])
+            cells = np.floor((hi - origin) / 8) - np.floor((lo - origin) / 8) + 1
+            nodes += int(np.sum(cells.prod(axis=1), dtype=np.int64))
+    return nodes
+
+
 def certify_clearance(candidates, cfg):
-    """Add only passing geometry to the foreign-owner GPU grid."""
+    """Query every overlapping chunk of accepted foreign geometry."""
     if not candidates:
         return
-    count = sum(len(sheet["tri"]) for sheet in candidates)
-    if count > 90_000_000:
-        raise ValueError("Final triangle grid exceeds its index capacity")
-    grid = G.Corridor(cfg, triangle_capacity=count, node_capacity=8 * count)
-    accepted = []
+    chunks = list(clearance_chunks(candidates))
+    query_reserve = CLEARANCE_QUERY_RESERVE if len(chunks) > 1 else 0
+    chunk_of = {sheet["owner"]: i for i, chunk in enumerate(chunks) for sheet in chunk}
+    capacities = [(sum(len(sheet["tri"]) for sheet in chunk),
+                   corridor_node_capacity(chunk, cfg)) for chunk in chunks]
+    accepted = [[] for _ in chunks]
+    current = None
+    grid = None
+
+    def activate(index):
+        nonlocal current, grid
+        if current == index:
+            return grid
+        if grid is not None:
+            grid.close()
+            grid = None
+        triangles, nodes = capacities[index]
+        grid = G.Corridor(cfg, triangle_capacity=triangles + query_reserve, node_capacity=nodes)
+        current = index
+        for other in accepted[index]:
+            grid.append_triangles(other["tri"], other["owner"])
+        return grid
+
     try:
         for sheet in candidates:
             tri, owner = sheet["tri"], sheet["owner"]
+            sheet_low, sheet_high = sheet["bbox"]
+            lo = hi = None
+            selected = None
             comparisons = []
-            if accepted:
-                lo = np.minimum(np.minimum(tri[:, 0], tri[:, 1]), tri[:, 2])
-                hi = np.maximum(np.maximum(tri[:, 0], tri[:, 1]), tri[:, 2])
-                selected = np.zeros(len(tri), bool)
-                for other in accepted:
+            overlapping_chunks = []
+            for i, others in enumerate(accepted):
+                previous = len(comparisons)
+                for other in others:
                     low, high = other["bbox"]
+                    if (sheet_high < low - 8).any() or (sheet_low > high + 8).any():
+                        continue
+                    if lo is None:
+                        lo, hi = triangle_extents(tri)
                     inside = ((hi >= low - 8) & (lo <= high + 8)).all(axis=1)
                     if inside.any():
                         comparisons.append(other)
-                        selected |= inside
-            if comparisons:
-                bound = grid.minimum_triangle_bound(tri[selected], owner)
-            else:
-                bound = 8.0
+                        if selected is None:
+                            selected = inside
+                        else:
+                            selected |= inside
+                if len(comparisons) > previous:
+                    overlapping_chunks.append(i)
+            bound = 8.0
+            if selected is not None:
+                query = tri[selected]
+                # Keep the same consecutive groups of 256 triangles for the
+                # native covering-radius calculation in every corridor.
+                batch_size = query_reserve or len(query)
+                for i in overlapping_chunks:
+                    corridor = activate(i)
+                    for start in range(0, len(query), batch_size):
+                        bound = min(bound, corridor.minimum_triangle_bound(
+                            query[start:start + batch_size], owner,
+                        ))
             sheet["bound"] = bound
             sheet["certified"] = bound >= 4.5
             if sheet["certified"]:
-                grid.append_triangles(tri, owner)
+                index = chunk_of[owner]
+                if current == index:
+                    grid.append_triangles(tri, owner)
+                accepted[index].append(sheet)
                 for other in comparisons:
                     other["bound"] = min(other["bound"], bound)
-                accepted.append(sheet)
     finally:
-        grid.close()
+        if grid is not None:
+            grid.close()
 
 
 def geometry_metrics(xyz, valid, *, mask_reference=False, quad_rows=None,
@@ -294,12 +378,17 @@ def main():
     reader = G.S.NativeCT(offline=cfg["offline"])
     relaxer = Relaxer(reader, cfg["fit_iterations"])
     sheets = []
+    skipped_fragments = []
     with relaxer.ct_cache(cfg) as cache:
         for record in report["sheets"]:
             name = record["id"]
             prefix = out / "vertical" / name
-            xyz = np.load(str(prefix) + "_xyz.npy")
             valid = np.load(str(prefix) + "_valid.npy")
+            seed_pixels = int(valid.sum())
+            if seed_pixels < MIN_SEED_PIXELS:
+                skipped_fragments.append(dict(id=name, valid_vertices=seed_pixels))
+                continue
+            xyz = np.load(str(prefix) + "_xyz.npy")
             normal_path = prefix.with_name(name + "_normals.npy")
             normals = np.load(normal_path) if normal_path.exists() else G.normals(xyz)
             spacing = record.get("column_spacing", 4)
@@ -339,7 +428,10 @@ def main():
         (sheet for sheet in sheets if sheet["metric_pass"]),
         key=lambda sheet: sheet["metrics"]["valid_pixels"], reverse=True,
     )
+    before = perf_counter()
     certify_clearance(candidates, cfg)
+    clearance_seconds = perf_counter() - before
+    before = perf_counter()
     reports = []
     for sheet in sheets:
         xyz, valid, tri = sheet["xyz"], sheet["valid"], sheet["tri"]
@@ -382,9 +474,11 @@ def main():
         reports.append(certificate)
         print(f"{sheet['id']}: certified={sheet['certified']}, pixels={valid.sum()}", flush=True)
     atomic_json(out / "03_report.json", dict(
-        ct_only=True, sheets=reports, timing=dict(
+        ct_only=True, sheets=reports, skipped_seed_fragments=skipped_fragments,
+        min_seed_pixels=MIN_SEED_PIXELS, roi_bytes_read=reader.roi_bytes_read, timing=dict(
             backend="hip_resident", stage_seconds=perf_counter() - start,
-            march_and_relax_seconds=resident_seconds,
+            march_and_relax_seconds=resident_seconds, clearance_seconds=clearance_seconds,
+            export_seconds=perf_counter() - before,
         ),
     ))
     if not any(report["certified"] for report in reports):

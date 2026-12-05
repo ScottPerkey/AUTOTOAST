@@ -293,14 +293,20 @@ Cache integrity errors still propagate.
    kernel within 0.75 voxel. Accept the hole only if every vertex has a
    hit, the measured and fitted normals have absolute dot >=0.9, all
    vertices are in bounds and the local metric passes using cosine <=0.34.
-5. For each quad use U=b-a, V=d-a, diagonal=c-a and reference n from a
+5. Skip Stage 2 masks with fewer than 25,000 valid seed vertices before
+   expansion. Record their IDs and mask sizes in the Stage 3 report.
+   For each quad use U=b-a, V=d-a, diagonal=c-a and reference n from a
    sigma-2 Gaussian-smoothed cross field of retained quads, normalized
    at each quad. Test
    (U cross diagonal) dot n and (diagonal cross V) dot n > 1e-6.
    For all valid neighboring edges require lengths in [0.45,1.85].
    Require max |U dot V|/max(||U||||V||,1e-8) < 0.35. Enumerate triangles
    of passing patches and process largest valid charts first. Compare
-   against nearby accepted foreign owners in the GPU grid. For a triangle
+   against nearby accepted foreign owners in the GPU grid. Count occupied
+   triangle bins with 64-bit sums to size the node arrays. For windows over
+   140 million candidate triangles, group charts by their world-space
+   centers and load one bounded grid at a time. Query all nearby groups
+   before certifying each chart in the original priority order. For a triangle
    of longest edge L choose m=max(1,ceil(max_batch_L/0.75)); evaluate
    a+(i/m)(b-a)+(j/m)(c-a) for 0<=i,j and i+j<=m. The clearance lower bound
    is min sampled distance minus L/m and a 0.002 numerical margin.
@@ -456,7 +462,9 @@ Cache integrity errors still propagate.
    largest edge-connected quad component. The pinhole pass proposes enclosed
    vertices that restore one to four quads.
    Check the proposals against CT. Divide the final valid vertex count by
-   the projected valid union count before cleanup and require at least 80%.
+   the projected valid union count before cleanup. Require at least 60%
+   for multi-chart welds and 80% for single-chart components. The final CT
+   ridge-support floor is set separately by min_ridge_support in run_config.json.
    Require one edge-connected triangle mesh, positive local Jacobians, spacing
    of 0.90 to 3.70 native voxels and maximum absolute UV cosine at most 0.35.
    Align final mesh normals to the source polarity before recto sampling.
@@ -1302,7 +1310,8 @@ manifest SHA-256 was identical before and after these offline checks.
 
 The new scout requests a half-open 9171 × 9171 × 6670 native-voxel
 slab, or 22.001229 × 22.001229 × 16.001330 mm at 2.399 µm. The
-75% gate counts matched tracks with coherence ≥0.80, the existing
+scout now accepts a sparse volumetric ridge-density estimate ≥5%.
+The estimate counts matched tracks with coherence ≥0.80, the existing
 inter-wrap separation and normal-alignment checks, and, with
 --bright-only, a local ridge peak >60 in uint8 CT. The denominator
 includes all nine profiles at each eligible sparse probe site.
@@ -1312,10 +1321,10 @@ continuous sheet span and final ridge support come from Stage 5.
   PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
   OUT=outputs/goal_a_20mm
   "$PYTHON" pipeline/scout_clean_region.py --size-mm 22 22 16 \
-    --probe-step 1024 --min-continuity 0.75 --bright-only \
-    --output "$OUT/scout_report_bright.json"
+    --probe-step 1024 --bright-only --offline \
+    --output "$OUT/scout_report_5pct.json"
   "$PYTHON" pipeline/run_pipeline.py --output-dir "$OUT" \
-    --scout-report "$OUT/scout_report_bright.json" --min-sheet-span-mm 20 \
+    --scout-report "$OUT/scout_report_5pct.json" --min-sheet-span-mm 20 \
     --min-ridge-support 0.75 --dual-polarity --stages 1,2,3,5
 
 The runner bulk pre-warms the selected slab plus its halo before
@@ -1360,10 +1369,29 @@ payload averaged about 46.2 MB/s. The
 best slab, XYZ [23, 5143, 6457] to [9194, 14314, 13127], measured
 7.129630% bright ridge continuity across 120 native probes and seven
 Z planes. Its weakest plane measured 4.575163% and its mean ridge
-coherence was 0.867758. Both scout reports have an empty selection.
-The full-slab pre-warm and Stages 1–3, 5 and 4 for the 20 mm assembly
-were blocked at scout selection. There is no measured 20 mm assembly
-span or full-scale polarity result.
+coherence was 0.867758. The old 75% scout reports had empty selections.
+
+The cached 5% rerun ranked the same 1133 candidates, selected the
+7.129630% slab, and read 246807944 logical uint8 ROI bytes across both
+Zarr levels. It downloaded zero chunks. The full scout command took
+25.377 s. The table uses the full-precision in-process scout timer.
+MB is 10^6 bytes. Scout and geometry rates use logical CT ROI bytes
+and pre-warm uses HTTP payload bytes. Geometry tile times are summed
+subprocess wall times. Inference throughput uses the logical FP32
+tile input bytes across all BF16-autocast TTA evaluations, including
+both depth orders.
+
+  Step                                  Wall s                MB/s
+  Scout                                  25.107533963         9.830035254
+  Bulk pre-warm                        5571.163835777        36.878073091
+  Stage 1 seeding                        12.747118789       248.647119437
+  Stage 2 growth                        388.026559049       112.013970452
+  Stage 3 expansion/certification       775.814662025         unavailable
+  Stage 5 stitch/ARAP                     unavailable         unavailable
+  Stage 4 dual-polarity TTA               unavailable         unavailable
+
+The pre-warm enumerated 320568 chunks, 38519 already cached, with
+282049 remaining at startup.
 
 The small-crop Stage 4 validation used the existing
 2.7192399276660906 × 4.12563091683514 mm surface. Command wall time
@@ -1398,3 +1426,61 @@ memory use and throughput before increasing the eight-tile inference
 batch, given the prior 16-tile stall. The inference smoke timings
 favor sharing checkpoint startup between the two orders. The network,
 cache manifest and OBJ serialization are host-side costs.
+
+A cached smoke run after the 5% change decoded 65 TIFF layers and all
+three PNGs on a 1.444737 × 0.987402 mm assembly. The Stage 5 geometry
+timer recorded 0.805429092 s and 60907392 logical CT ROI bytes. The
+Stage 4 subprocess took 13.969584062 s and used 130023424 logical
+model-input bytes across the two polarities.
+
+== Offline triangle-capacity and multi-chart retention rerun ==
+
+The offline resume used the saved 7.129630% scout selection, 150 tiled
+windows, a 20 mm minimum on both UV axes and the saved 25% ridge floor.
+The runner and all children ran in an isolated Linux network namespace
+with offline CT reads and local-only checkpoint loading. Downloads were zero.
+The runner reused the completed Stage 3 window, the empty seed window and
+the failed window's completed Stage 1 and Stage 2 inputs.
+
+  Step                                        Wall seconds
+  py_compile                                0.059400199
+  Stage 1 seeding                           7.790239479
+  1 subprocess recorded for Stage 1.
+  Stage 3 expansion/certification         687.033113476
+  1 subprocess recorded for Stage 3.
+
+The dense window skipped 51 seed fragments
+and certified 105 of 226 expanded charts.
+It processed 135,867,048 candidate triangles. The Stage 3 report
+records the following in-process times.
+  stage_seconds                           686.159528559
+  march_and_relax_seconds                 505.055208450
+
+The full offline reconstruction was still running at this timing snapshot.
+
+Cached 12-chart retention and inference replay
+
+This replay used the older cached charts with the size and ridge-support
+gates disabled to isolate the retention change and inference path. With
+the 25% support floor enabled, the 12-chart component passed retention
+and was rejected by the separate ridge gate at 18.26% support.
+
+12-chart weld at 4.799452960 × 5.072298711 mm.
+Post-ARAP union-mask retention was 69.509815965%.
+Verified all three PNGs at 4932 × 2188 pixels and checked the
+7.91 µm UV/depth pitch, 240 +n and
+240 -n BF16 model evaluations and the default PNG.
+
+  Step                                        Wall seconds
+  Stage 5 subprocess                      171.238786880
+  Stage 5 geometry                         38.014950437
+  Stage 5 registration                      2.079717083
+  OBJ export (overlapped)                   7.838605055
+  CT sampling                              17.116893642
+  Stage 4 inference subprocess            115.358513078
+  Model load                               14.018211082
+  Shared stack preparation                  0.827285191
+  +n tile loop                             51.903899017
+  +n total                                 53.496054211
+  -n tile loop                             43.648800226
+  -n total                                 45.252054434

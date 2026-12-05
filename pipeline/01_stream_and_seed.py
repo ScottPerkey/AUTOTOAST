@@ -89,6 +89,7 @@ class NativeCT:
         self.live_checked = False
         self.dirty = False
         self.downloaded = 0
+        self.roi_bytes_read = 0
 
     def request(self, suffix):
         with self.session.get(f"{self.url}/{suffix}", timeout=(10, 60),
@@ -295,6 +296,7 @@ class NativeCT:
                                 future.exception()
             finally:
                 self.flush()
+        self.roi_bytes_read += voxels
         return results
 
 
@@ -646,6 +648,7 @@ def main():
         tensor_sigma=1, normal_direction_nms=True, nms_queries=hits,
         seed_count=len(seeds), absolute_brightness_threshold=False,
         ct_only=True, source=SOURCE, level=0, downloaded_chunks=reader.downloaded,
+        roi_bytes_read=reader.roi_bytes_read,
     ))
     if not seeds:
         print("No oriented CT ridge chains found in the seed ROI", flush=True)

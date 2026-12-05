@@ -27,6 +27,8 @@ VOXEL_MM = 0.002399
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.85
 RBF_SIGMA_UV_PIXELS = 120.0
+SEAM_ITERATIONS = 20
+RIDGE_SEARCH = 6.0
 RIM = ndi.generate_binary_structure(2, 1)
 RIM[1, 1] = False
 
@@ -420,6 +422,129 @@ def surface_normals(chart):
     return normals
 
 
+def seam_edges(owner):
+    return tuple((source[:, 1:] != source[:, :-1]) & (source[:, 1:] >= 0) & (source[:, :-1] >= 0)
+                 for source in (owner, owner.T))
+
+
+def seam_median(chart, edges):
+    steps = [np.linalg.norm(points[:, 1:][edge] - points[:, :-1][edge], axis=1)
+             for points, edge in zip((chart.xyz, chart.xyz.swapaxes(0, 1)), edges)]
+    return float(np.median(np.concatenate(steps))) if any(len(step) for step in steps) else None
+
+
+def diffuse_seam(chart, normals, edges, overlap):
+    """Relax the seam in the source tangent frames with fixed outer anchors."""
+    valid = chart.valid
+    seam = np.zeros_like(valid)
+    for edge, boundary, shared, mask in zip(edges, (seam, seam.T),
+                                            (overlap, overlap.T), (valid, valid.T)):
+        overlap_rim = (shared[:, 1:] != shared[:, :-1]) & mask[:, 1:] & mask[:, :-1]
+        edge = edge | overlap_rim
+        boundary[:, 1:] |= edge
+        boundary[:, :-1] |= edge
+    if not seam.any():
+        return
+
+    band = ndi.binary_dilation(seam, iterations=SEAM_ITERATIONS, mask=valid)
+    rows, cols = np.nonzero(band)
+    normal = normals[rows, cols]
+    xyz = np.pad(chart.xyz, ((1, 1), (1, 1), (0, 0)))
+    supported = np.pad(valid, 1)
+    rows, cols = rows + 1, cols + 1
+    neighbors = [(rows + dy, cols + dx) for dy, dx in ((0, -1), (0, 1), (-1, 0), (1, 0))]
+    weights = [supported[index][:, None] for index in neighbors]
+    count = np.maximum(np.sum(weights, axis=0), 1).astype(np.float32)
+    for _ in range(SEAM_ITERATIONS):
+        point = xyz[rows, cols]
+        residual = sum((xyz[index] - point) * weight
+                       for index, weight in zip(neighbors, weights)) / count
+        tangent = residual - np.sum(residual * normal, axis=1, keepdims=True) * normal
+        xyz[rows, cols] = point + 0.5 * tangent
+    chart.xyz[:] = xyz[1:-1, 1:-1]
+
+
+def snap_composite(chart, normals, cfg, relaxer):
+    """Search the cached CT profile along each composite vertex's unit normal."""
+    geometry = module("03_expand_and_certify")
+    field = relaxer.field
+    volume_shape = field.reader.shape[::-1]
+    usable = (chart.valid & geometry.G.in_bounds(chart.xyz, cfg)
+              & (np.linalg.norm(normals, axis=-1) > 0.99))
+    rows, cols = np.nonzero(usable)
+    keys, inverse = np.unique(np.floor(chart.xyz[rows, cols] / field.core).astype(int),
+                              axis=0, return_inverse=True)
+    order = np.argsort(inverse, kind="stable")
+    splits = np.searchsorted(inverse[order], np.arange(len(keys) + 1))
+    offsets = np.arange(-RIDGE_SEARCH - 0.5, RIDGE_SEARCH + 1, 0.5, dtype=np.float32)
+    chunk_bits = np.array([1, 2, 4])
+    original = chart.xyz.copy()
+    original_bad = metric_violations(chart, MAX_UV_COSINE)
+    accepted = np.zeros_like(chart.valid)
+    for start in range(0, len(keys), field.tiles_per_batch):
+        tiles, availability = relaxer.cached_tiles(keys[start:start + field.tiles_per_batch])
+        for i, (tile, available) in enumerate(zip(tiles, availability), start):
+            ids = order[splits[i]:splits[i + 1]]
+            y, x = rows[ids], cols[ids]
+            point, normal = chart.xyz[y, x], normals[y, x]
+            origin = keys[i] * field.core - field.halo
+            local = (point - origin).astype(np.float32)
+            centers = local[None] + offsets[:, None, None] * normal
+            contrast = np.zeros(centers.shape[:2], np.float32)
+            supported = np.ones(centers.shape[:2], bool)
+            for delta, weight in ((0, 0.5), (-0.65, 0.25), (0.65, 0.25), (-4, -0.5), (4, -0.5)):
+                sample = centers + delta * normal
+                lower = np.floor(sample).astype(np.int32)
+                supported &= ((lower >= 0) & (lower + 1 < tile.shape[::-1])).all(axis=-1)
+                world = lower + origin
+                supported &= ((world >= 0) & (world + 1 < volume_shape)).all(axis=-1)
+                if available != 255:
+                    first = np.maximum(origin, 0) // 128
+                    # Each trilinear footprint spans at most two chunks per axis.
+                    low = world // 128 - first
+                    high = (world + 1) // 128 - first
+                    for corner in np.ndindex(2, 2, 2):
+                        bit = np.where(corner, high, low) @ chunk_bits
+                        supported &= (available & (1 << np.clip(bit, 0, 7))) != 0
+                contrast += weight * ndi.map_coordinates(
+                    tile, sample[..., ::-1].transpose(2, 0, 1), order=1, output=np.float32,
+                )
+            left, center, right = contrast[:-2], contrast[1:-1], contrast[2:]
+            curvature = 2 * center - left - right
+            peaks = ((center >= 2) & (center >= left) & (center >= right) & (curvature >= 0.12)
+                     & supported[:-2] & supported[1:-1] & supported[2:])
+            # Keep sound vertices on the nearby ridge. The wider search is
+            # for gaps and distorted cells in the feathered seam.
+            wide = original_bad[y, x]
+            peaks &= wide | (np.abs(offsets[1:-1, None]) <= 0.5)
+            score = np.where(peaks, center - 1.5 * offsets[1:-1, None] ** 2, -np.inf)
+            best = score.argmax(axis=0)
+            hit = np.flatnonzero(peaks.any(axis=0))
+            peak = best[hit], hit
+            shift = np.clip(offsets[1:-1][best[hit]]
+                            + 0.25 * (right[peak] - left[peak]) / curvature[peak],
+                            -RIDGE_SEARCH, RIDGE_SEARCH)
+            snapped = point[hit] + shift[:, None] * normal[hit]
+            inside = geometry.G.in_bounds(snapped, cfg)
+            chart.xyz[y[hit[inside]], x[hit[inside]]] = snapped[inside]
+            accepted[y[hit[inside]], x[hit[inside]]] = True
+
+    # Reject ridge switches that would add spacing, shear or fold defects.
+    # Re-evaluate after each rollback because incident cells share vertices.
+    while True:
+        defects = metric_violations(chart, MAX_UV_COSINE) & ~original_bad
+        if not defects.any():
+            return int(accepted.sum())
+        retry = ndi.binary_dilation(defects) & accepted
+        if not retry.any():
+            # The orientation reference also depends on a Gaussian stencil.
+            retry = ndi.maximum_filter(defects, size=19) & accepted
+            if not retry.any():
+                return int(accepted.sum())
+        chart.xyz[retry] = original[retry]
+        accepted[retry] = False
+
+
 def relax_welded(chart, normals, conflict, cfg, relaxer, hip):
     geometry = module("03_expand_and_certify")
     proposed, _ = relaxer.relax_chart(
@@ -711,6 +836,7 @@ def composite_component(group, placements, paths, charts, hip):
     total_weight = np.zeros(shape, np.float32)
     clearance = np.zeros(shape, np.float32)
     conflict = np.zeros(shape, bool)
+    overlap = np.zeros(shape, bool)
     owner = np.full(shape, -1, np.int32)
     for i, placement, (projected, start, stop) in zip(group, placements, projections):
         chart = charts[i]
@@ -722,7 +848,9 @@ def composite_component(group, placements, paths, charts, hip):
         region = np.s_[y0:y1, x0:x1]
         supported = status == 1
         occupied = total_weight[region] > 0
-        common = supported & occupied & ~conflict[region]
+        shared = supported & occupied
+        overlap[region] |= shared
+        common = shared & ~conflict[region]
         delta = raster[common] - anchor[region][common]
         conflict[region][common] = np.linalg.norm(delta, axis=1) > MAX_SURFACE_DISTANCE
         conflict[region] |= status == 2
@@ -752,7 +880,7 @@ def composite_component(group, placements, paths, charts, hip):
     if np.any(valid & ~usable):
         # Opposing incident triangles can cancel at a folded overlap.
         normals[valid & ~usable] = surface_normals(chart)[valid & ~usable]
-    return chart, normals, owner, conflict, low.tolist()
+    return chart, normals, owner, conflict, overlap, low.tolist()
 
 
 def main():
@@ -801,7 +929,9 @@ def main():
     for group, diagnostic in zip(groups, diagnostics["components"]):
         try:
             placements, paths = component_placements(group, edges, charts)
-            chart, normals, owner, conflict, origin = composite_component(group, placements, paths, charts, hip)
+            chart, normals, owner, conflict, overlap, origin = composite_component(
+                group, placements, paths, charts, hip,
+            )
             potential_fill = (~chart.valid & ~conflict
                               & (ndi.convolve(chart.valid.astype(np.uint8), RIM,
                                               mode="constant") == 4))
@@ -821,6 +951,19 @@ def main():
             print(f"Component of {len(group)} charts on {chart.valid.shape}, "
                   f"projected span {spans[0]:.3f} × {spans[1]:.3f} mm, "
                   f"{conflict.sum()} conflicting UV pixels", flush=True)
+            if len(group) > 1:
+                edges_at_seam = seam_edges(owner)
+                feathered_step = seam_median(chart, edges_at_seam)
+                diffuse_seam(chart, normals, edges_at_seam, overlap)
+                diffused_step = seam_median(chart, edges_at_seam)
+                ridge_vertices = snap_composite(chart, normals, cfg, relaxer)
+                diagnostic["pre_arap_seam"] = dict(
+                    harmonic_iterations=SEAM_ITERATIONS, ridge_vertices=ridge_vertices,
+                    feathered_median_step_voxels=feathered_step,
+                    diffused_median_step_voxels=diffused_step,
+                    snapped_median_step_voxels=seam_median(chart, edges_at_seam),
+                )
+                print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
             chart, metrics = relax_welded(chart, normals, conflict, cfg, relaxer, hip)
             region = crop_region(chart.valid)
             chart = Chart(chart.xyz[region], chart.valid[region], chart.name)

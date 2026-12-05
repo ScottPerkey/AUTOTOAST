@@ -392,7 +392,19 @@ Cache integrity errors still propagate.
    Record inter-chart conflicts for seam diagnostics and exclude them from
    pinhole filling. Use the greatest interior distance to attribute retained
    pixels to source charts. The mesh audit checks XYZ across seams.
-5. Run resident HIP ARAP over the whole composite at strides 8, 4, 2 and 1,
+5. For a multi-chart composite, extend a band 20 four-connected UV steps
+   from overlap rims and source ownership boundaries. Run 20 damped Jacobi
+   iterations on the valid vertices in the band. Project each vertex's mean neighbor
+   displacement onto its tangent plane using the blended unit normal.
+   Vertices beyond the band anchor the diffusion into the chart interiors.
+   Search along the composite unit normals for supported CT ridges before
+   ARAP. Interpolate the native CT tiles, score local contrast peaks with
+   a displacement penalty, and refine the winning offset along the same
+   normal. Search within six voxels at defective vertices and within
+   three-quarters of a voxel at sound vertices. Require cached support
+   for the peak and its two neighboring samples. Roll back moves around
+   new spacing, shear or fold defects before passing the mesh to ARAP.
+6. Run resident HIP ARAP over the whole composite at strides 8, 4, 2 and 1,
    with tangent projection and local CT ridge snapping. Backtrack new metric
    or ROI defects. Native nine-color pruning removes spacing, shear and
    orientation defects while preserving the connectivity of retained vertices. The
@@ -402,7 +414,7 @@ Cache integrity errors still propagate.
    Require one edge-connected triangle mesh, positive local Jacobians, spacing
    of 0.90 to 3.70 native voxels and maximum absolute UV cosine at most 0.35.
    Align final mesh normals to the source polarity before recto sampling.
-6. Evaluate all linked cross-Z components and prefer a passing cross-Z
+7. Evaluate all linked cross-Z components and prefer a passing cross-Z
    component for export. Within that priority, select by retained UV pixels.
    Same-window components can skip relaxation if their projected support
    and possible pinhole fills cannot exceed the leading candidate. Crop to the retained mask. Measure
@@ -814,3 +826,23 @@ The export selected a single-window fallback from Z=[8048,10096). It retained
 three-panel PNG and read all 65 TIFF layers at 765 x 1131. Python compilation
 and a synthetic three-chart check of the weights, normal polarity and
 coverage passed.
+
+GFX1201 HARMONIC SEAM AND NORMAL-RIDGE VERIFICATION
+-------------------------------------------------
+
+The offline Stage 5 run read 93 certified charts from all 20 cached patch
+directories. The cache manifest hash matched before and after the run.
+On the cross-Z candidate linking [9072,11120) and [10096,12144), the median
+XYZ step across source ownership boundaries was 5.341 voxels after
+feathering, 4.106 after tangent diffusion and 4.082 after CT re-snapping.
+The pre-ARAP pass accepted 360,850 ridge positions. The best HIP ARAP
+cleanup retained 500,256 of 825,092 projected pixels (60.63%, compared
+with 61.12% for feathering alone). The cross-Z candidate failed the
+geometry audit and fell below the 85% retention threshold.
+
+The run exported the single-window fallback from [8048,10096) with
+87.82% mask retention. Verification decoded the 2295 x 1131 three-panel
+PNG, counted 426,776 OBJ vertices and 777,178 faces, and read all 65 TIFFs
+at 765 x 1131. Python compilation passed. Synthetic checks covered
+tangent diffusion beyond the overlap rim, fixed outer anchors,
+normal-only snapping and partial CT cache coverage.

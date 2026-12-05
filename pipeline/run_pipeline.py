@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 
 import numpy as np
 
@@ -25,6 +26,8 @@ ASSEMBLY_UV_PITCH = 2
 NATIVE_VOXEL_UM = 2.399
 MODEL_PITCH_UM = 7.91
 MODEL_PITCH_VOXELS = MODEL_PITCH_UM / NATIVE_VOXEL_UM
+AIR_GAP_RIDGE_MAX = 60
+FULL_SHEET_SPAN_MM = 15.0
 STAGES = (
     "01_stream_and_seed",
     "02_grow_vertical",
@@ -151,13 +154,18 @@ def expanded_windows(low, high, base, width, overlap):
     return list(dict.fromkeys([*reversed(left), *windows, *right]))
 
 
-def run_stage(stage, out, extra=()):
+def run_stage(stage, out, extra=(), *, timing_dir=None):
     print(f"Stage {stage}: {STAGES[stage - 1]} ({out})", flush=True)
-    subprocess.run(
+    start = perf_counter()
+    result = subprocess.run(
         [PYTHON, str(ROOT / "pipeline" / (STAGES[stage - 1] + ".py")),
          "--output-dir", str(out), *extra],
-        env=environment(), check=True,
+        env=environment(),
     )
+    with ((timing_dir or out) / "stage_timings.jsonl").open("a") as log:
+        log.write(json.dumps(dict(stage=stage, output_dir=str(out), exit_status=result.returncode,
+                                  wall_seconds=perf_counter() - start)) + "\n")
+    result.check_returncode()
 
 
 def completed_patch(path):
@@ -252,7 +260,7 @@ def tiled_patches(out, cfg, stages):
             reused.add(patch)
             print(f"Reusing Stage 3 results: {patch}", flush=True)
             if 4 in stages and not any(stage < 4 for stage in stages):
-                run_stage(4, patch)
+                run_stage(4, patch, timing_dir=out)
             yield patch
     for patch, (xa, ya, xb, yb, za, zb) in windows.items():
         if patch in reused:
@@ -264,7 +272,7 @@ def tiled_patches(out, cfg, stages):
             ))
             for stage in (s for s in stages if s < 5):
                 try:
-                    run_stage(stage, patch)
+                    run_stage(stage, patch, timing_dir=out)
                 except subprocess.CalledProcessError as error:
                     if error.returncode != NO_PATCH_GEOMETRY or stage not in (1, 2, 3):
                         raise
@@ -295,7 +303,11 @@ def main():
     parser.add_argument("--tile-patches", action=argparse.BooleanOptionalAction, default=None,
                         help="Run stages 1–4 on overlapping native CT windows before stage 5")
     parser.add_argument("--require-full-sheet", action=argparse.BooleanOptionalAction, default=None,
-                        help="Require a stage 5 assembly spanning 15 mm of continuous arc on both axes")
+                        help="Require continuous arcs on both Stage 5 UV axes")
+    parser.add_argument("--min-sheet-span-mm", type=float,
+                        help="Require this continuous Stage 5 arc length on each UV axis")
+    parser.add_argument("--dual-polarity", action=argparse.BooleanOptionalAction, default=None,
+                        help="Infer both depth orders on the Stage 5 assembly")
     parser.add_argument(
         "--offline",
         action=argparse.BooleanOptionalAction,
@@ -340,6 +352,17 @@ def main():
              else bool(prior and prior.get("tile_patches")))
     require_full_sheet = (args.require_full_sheet if args.require_full_sheet is not None
                           else bool(prior and prior.get("require_full_sheet")))
+    min_sheet_span_mm = args.min_sheet_span_mm
+    if min_sheet_span_mm is None:
+        min_sheet_span_mm = (prior or {}).get("min_sheet_span_mm", FULL_SHEET_SPAN_MM)
+    elif args.require_full_sheet is False:
+        parser.error("--min-sheet-span-mm requires the full-sheet size gate")
+    else:
+        require_full_sheet = True
+    if not np.isfinite(min_sheet_span_mm) or min_sheet_span_mm <= 0:
+        parser.error("--min-sheet-span-mm must be positive and finite")
+    dual_polarity = (args.dual_polarity if args.dual_polarity is not None
+                     else bool(prior and prior.get("dual_polarity")))
     scout = str(args.scout_report.resolve()) if args.scout_report else (prior or {}).get("scout_report")
     min_ridge_support = args.min_ridge_support
     if min_ridge_support is None:
@@ -352,15 +375,16 @@ def main():
         report = json.loads(Path(scout).read_text())
         selected = report.get("selected")
         scout_region = module("scout_clean_region")
-        cube = scout_region.CUBE
+        dimensions = report.get("slab_voxels_xyz", [scout_region.CUBE] * 3)
         if (report.get("source") != scout_region.S.SOURCE or not selected
                 or selected["mean_ridge_coherence"] < scout_region.COHERENCE
-                or selected["weakest_plane_continuity"] <= 0):
-            parser.error("--scout-report needs a qualifying PHerc1667 cube")
+                or selected["weakest_plane_continuity"] <= 0
+                or selected["coherence_qualified_continuity"] < report.get("min_continuity", 0)):
+            parser.error("--scout-report needs a qualifying PHerc1667 slab")
         x0, y0, z0 = selected["low_xyz"]
         x1, y1, z1 = selected["high_xyz"]
-        if (x1 - x0, y1 - y0, z1 - z0) != (cube, cube, cube):
-            parser.error("The scouted bounds must span a 16 mm cube")
+        if [x1 - x0, y1 - y0, z1 - z0] != dimensions:
+            parser.error("The scouted bounds differ from the reported slab dimensions")
         xy, zb, seed = [x0, y0, x1, y1], [z0, z1], (z0 + z1) // 2
         if args.tile_patches is None:
             tiled = True
@@ -373,6 +397,8 @@ def main():
         selected = json.loads(Path(scout).read_text())["selected"]
         x0, y0, z0 = selected["low_xyz"]
         x1, y1, _ = selected["high_xyz"]
+        if x1 - x0 != module("scout_clean_region").CUBE or y1 - y0 != x1 - x0:
+            parser.error("--target-slab is the legacy 16 mm XY tiling layout")
         xy, zb = [x0, y0, x1, y1], [z0, z0 + 4096]
         tiled, seed = True, sum(zb) // 2
     if seed is None and tiled and zb is not None:
@@ -396,6 +422,8 @@ def main():
         fit_iterations=args.fit_iterations,
         tile_patches=tiled,
         require_full_sheet=require_full_sheet,
+        min_sheet_span_mm=min_sheet_span_mm,
+        dual_polarity=dual_polarity,
         ct_only=True,
         source_level=0,
     )

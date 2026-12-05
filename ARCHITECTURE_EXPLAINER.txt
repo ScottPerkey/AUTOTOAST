@@ -1296,3 +1296,105 @@ and no raw probability exceeded 0.95 in the retained descending
 order. Inspection did not confirm localized multi-letter Greek text.
 The target 8 × 8 mm extent and Goal A remain unmet. The CT cache
 manifest SHA-256 was identical before and after these offline checks.
+
+20 MM CLEAN-WRAP RUN AND DUAL-POLARITY VALIDATION
+-------------------------------------------------
+
+The new scout requests a half-open 9171 × 9171 × 6670 native-voxel
+slab, or 22.001229 × 22.001229 × 16.001330 mm at 2.399 µm. The
+75% gate counts matched tracks with coherence ≥0.80, the existing
+inter-wrap separation and normal-alignment checks, and, with
+--bright-only, a local ridge peak >60 in uint8 CT. The denominator
+includes all nine profiles at each eligible sparse probe site.
+Scouting tests local ridge continuity at distributed sites. The
+continuous sheet span and final ridge support come from Stage 5.
+
+  PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
+  OUT=outputs/goal_a_20mm
+  "$PYTHON" pipeline/scout_clean_region.py --size-mm 22 22 16 \
+    --probe-step 1024 --min-continuity 0.75 --bright-only \
+    --output "$OUT/scout_report_bright.json"
+  "$PYTHON" pipeline/run_pipeline.py --output-dir "$OUT" \
+    --scout-report "$OUT/scout_report_bright.json" --min-sheet-span-mm 20 \
+    --min-ridge-support 0.75 --dual-polarity --stages 1,2,3,5
+
+The runner bulk pre-warms the selected slab plus its halo before
+launching the tiled Stage 1–3 subprocesses. It retains cache hits and
+checkpointed downloads. Stage 5 applies the 20 mm minimum to each UV
+axis after HIP ARAP and pruning. It also rejects any component whose
+grid and allowed spacing make that minimum impossible. A 20 mm axis
+is about 8337 native voxel intervals, 4168 two-voxel assembly UV
+intervals and 2528 model UV intervals at 7.91 µm.
+
+Stage 4 uses a single loaded checkpoint and a shared resampled UV
+stack. It renders layers 01..62 along the stored normals and layers
+62..01 against them. It preserves both PNGs and both sets of float
+TIFFs. It selects the default PNG and matching TIFFs by the larger
+p98 minus p2 of the signed high-pass residual on inferred bright
+papyrus. This metric ranks local contrast. Stored normal direction
+alone leaves physical recto and verso unknown, and a wide crop and
+two depth orders do not establish the presence or legibility of Greek
+ink.
+
+Timing files live under outputs/goal_a_20mm. The runner appends stage
+wall seconds and exit status to stage_timings.jsonl. The cache report
+records fetched and reused chunks, source fill chunks, payload and
+wall throughput. Stage 5 reports registration, per-component wall
+time, mesh export, CT sampling and inference. OBJ export overlaps the
+sampling and inference subprocesses. Stage 4 reports model startup,
+shared preparation and each polarity's tile loop and end-to-end
+wall time.
+
+At 1536-voxel spacing, the cached full-depth scout took 8.154 s. Its
+best candidate reached 10.00% coherence-qualified continuity using
+the legacy scout metric and had a sampled plane at 0%. The first
+1024-voxel bright-ridge attempt ran 87.420 s before it was restarted
+to bulk prefetch the sparse native probe chunks instead of fetching
+eight at a time and checkpointing each plane.
+
+The bulk-prefetched 1024-voxel scan ranked 1133 candidate slabs in
+211.380 s of command wall time. Sparse-probe pre-warm took 185.3 s
+(88% of wall time), reusing 877 of 5016 chunks, fetching 4085 chunk
+objects and materializing 54 source fill chunks. The 8.567 GB of
+payload averaged about 46.2 MB/s. The
+best slab, XYZ [23, 5143, 6457] to [9194, 14314, 13127], measured
+7.129630% bright ridge continuity across 120 native probes and seven
+Z planes. Its weakest plane measured 4.575163% and its mean ridge
+coherence was 0.867758. Both scout reports have an empty selection.
+The full-slab pre-warm and Stages 1–3, 5 and 4 for the 20 mm assembly
+were blocked at scout selection. There is no measured 20 mm assembly
+span or full-scale polarity result.
+
+The small-crop Stage 4 validation used the existing
+2.7192399276660906 × 4.12563091683514 mm surface. Command wall time
+was 21.357 s, including 12.315 s for imports and model
+startup and 0.150 s for shared preparation. The RX 9070 (gfx1201)
+ran eight tiles and 32 BF16 model evaluations per polarity.
+
+  Order   Tile loop s  Total s  Mean probability  p98-p2 residual
+  +n          3.612     3.879       0.521948          0.278867
+  -n          3.179     3.421       0.298492          0.253907
+
+Each order covered 362401 of 363171 CT-valid pixels. Both had zero
+probabilities above 0.95 and zero probabilities equal to 1. Both
+float TIFFs matched their prior single-polarity baselines exactly.
+All three PNGs decoded at 1824 × 848 and the default matched +n.
+A separate cached Stage 5 integration test exported an OBJ, 65
+decodable TIFF layers and all three PNGs at an exact uninterrupted
+span of 1.4447286790320875 × 0.9873964546910811 mm. It took 16.159 s
+including 0.057 s registration, 0.856 s CT sampling and 14.187 s
+for the inference subprocess. A 20 mm gate check took 1.290 s and
+rejected a different cached chart with a 6.231 mm shorter-axis upper
+bound. These timings cover the validation workloads.
+
+Potential GPU work includes batching the scout tensor and profile
+queries once CT blocks are on the host, moving Stage 2 predictor and
+normal transport into its resident HIP loop with geometry parity
+checks, and fusing masked UV resampling, tile normalization and Hann
+accumulation to reduce host traffic in Stage 4. Stage 3 profiling in
+the earlier run points to ARAP and expansion. Tiling or overlapping
+their resident solves needs seam and retention checks. Benchmark
+memory use and throughput before increasing the eight-tile inference
+batch, given the prior 16-tile stall. The inference smoke timings
+favor sharing checkpoint startup between the two orders. The network,
+cache manifest and OBJ serialization are host-side costs.

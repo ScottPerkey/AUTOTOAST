@@ -9,13 +9,14 @@ from functools import cached_property
 import json
 from pathlib import Path
 import subprocess
+from time import perf_counter
 
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.optimize import least_squares
 
 from run_pipeline import (
-    ASSEMBLY_UV_PITCH as UV_PITCH, NATIVE_VOXEL_UM, PYTHON, ROOT, atomic_json, check,
+    ASSEMBLY_UV_PITCH as UV_PITCH, FULL_SHEET_SPAN_MM, NATIVE_VOXEL_UM, PYTHON, ROOT, atomic_json, check,
     configuration, ensure_environment, environment, library, module, ptr,
 )
 
@@ -30,7 +31,6 @@ MAX_GAP = 12.0
 MIN_GAP_MATCHES = 6
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.80
-FULL_SHEET_SPAN_MM = 15.0
 MERGE_RADIUS = 1.5
 SUPPORT_RADIUS = 1.5
 RIDGE_SEARCH = 6.0
@@ -811,7 +811,7 @@ def surface_coordinates(xyz, normals):
     return centered @ np.column_stack((planar_u, axial)), "pca"
 
 
-def grid_surface(xyz, normals, owners, hip, *, require_full_sheet=False):
+def grid_surface(xyz, normals, owners, hip, *, min_span_mm=0):
     """Fit one smooth XYZ field and sample it over the merged cloud's support."""
     uv, parameterization = surface_coordinates(xyz, normals)
     low = np.floor(uv.min(axis=0) / UV_PITCH).astype(int)
@@ -819,7 +819,7 @@ def grid_surface(xyz, normals, owners, hip, *, require_full_sheet=False):
     uv = uv / UV_PITCH - low
     shape = tuple((high - low + 1)[::-1])
     max_short_span = (min(shape) - 1) * MAX_SPACING * VOXEL_MM
-    if require_full_sheet and max_short_span < FULL_SHEET_SPAN_MM:
+    if max_short_span < min_span_mm:
         raise WeldedGeometryError(
             f"Reparameterized canvas {shape[1]} × {shape[0]} has a shorter-axis "
             f"upper bound of {max_short_span:.3f} mm"
@@ -846,12 +846,13 @@ def ownership_steps(chart, owner):
 
 
 def main():
+    stage_start = perf_counter()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--patch-dir", type=Path, action="append", default=[],
                         help="Additional pipeline run or certified sheet directory (repeatable)")
     parser.add_argument("--require-full-sheet", action="store_true",
-                        help="Export only assemblies spanning at least 15 mm of continuous arc on each axis")
+                        help="Enforce the configured continuous arc minimum on each UV axis")
     parser.add_argument("--explicit-patches", action="store_true",
                         help="Load only the supplied patch directories")
     args = parser.parse_args()
@@ -865,6 +866,7 @@ def main():
     charts = list(load_charts(args.patch_dir if args.explicit_patches else [out, *args.patch_dir]))
     cfg = configuration(out)
     support_threshold = cfg.get("min_ridge_support", 0)
+    target_span = cfg.get("min_sheet_span_mm", FULL_SHEET_SPAN_MM)
     geometry = module("03_expand_and_certify")
     reader = geometry.G.S.NativeCT(offline=cfg["offline"])
     relaxer = geometry.Relaxer(reader, cfg["fit_iterations"])
@@ -876,7 +878,9 @@ def main():
                        min_abs_normal_alignment=MIN_NORMAL_ALIGNMENT,
                        max_gap_voxels=MAX_GAP, min_gap_normal_dot=MIN_NORMAL_ALIGNMENT)
 
+    phase_start = perf_counter()
     groups, edges, overlap_groups = connected_groups(charts, hip)
+    registration_seconds = perf_counter() - phase_start
     cross_z = {i for i, _, data in edges if data["cross_z"]}
     groups.sort(key=lambda group: (-len(group), cross_z.isdisjoint(group)))
     diagnostics["overlaps"] = [
@@ -909,12 +913,14 @@ def main():
         if best is not None:
             diagnostic["skipped"] = "Higher-priority component passed the export requirements"
             continue
+        candidate_start = perf_counter()
         try:
             print(f"Merging component of {len(group)} charts", flush=True)
             signs = component_polarities(group, component_edges)
             xyz, cloud_normals, sources, placements = merge_component(group, charts, signs, component_edges, hip)
             chart, normals, owner, origin, parameterization = grid_surface(
-                xyz, cloud_normals, sources, hip, require_full_sheet=args.require_full_sheet,
+                xyz, cloud_normals, sources, hip,
+                min_span_mm=target_span if args.require_full_sheet else 0,
             )
             merged_samples = len(xyz)
             del xyz, cloud_normals, sources
@@ -941,7 +947,7 @@ def main():
             for i, placement in zip(group, placements):
                 placement["retained_source_pixels"] = int(retained[i + 1])
             spans = physical_spans(chart)
-            target = bool(min(spans) >= FULL_SHEET_SPAN_MM)
+            target = bool(min(spans) >= target_span)
             pixels = int(chart.valid.sum())
             diagnostic.update(retained_pixels=pixels, final_uv_shape=list(chart.valid.shape),
                               chart_width_mm=spans[0], chart_height_mm=spans[1])
@@ -970,6 +976,8 @@ def main():
                 rejection["cleanup_attempts"] = error.cleanup
             rejected.append(rejection)
             print(f"Rejected component: {error}", flush=True)
+        finally:
+            diagnostic["wall_seconds"] = perf_counter() - candidate_start
     if not charts:
         rejected.append(dict(reason="No certified CT-only charts"))
     if best is not None:
@@ -982,12 +990,23 @@ def main():
         np.save(dest / "normals.npy", normals)
         np.save(dest / "valid.npy", chart.valid)
         stage4 = [PYTHON, str(ROOT / "pipeline/04_infer_and_render.py"), "--assembly", str(dest)]
+
+        def write_mesh():
+            start = perf_counter()
+            export_obj(dest / "surface.obj", chart, normals)
+            return perf_counter() - start
+
         with ThreadPoolExecutor(max_workers=1) as workers:
-            mesh = workers.submit(export_obj, dest / "surface.obj", chart, normals)
+            mesh = workers.submit(write_mesh)
+            phase_start = perf_counter()
             subprocess.run([*stage4, "--output-dir", str(out), "--sample-only", dest.name],
                            check=True, env=environment())
-            subprocess.run(stage4, check=True, env=environment())
-            mesh.result()
+            sampling_seconds = perf_counter() - phase_start
+            phase_start = perf_counter()
+            subprocess.run([*stage4, *(["--dual-polarity"] if cfg.get("dual_polarity") else [])],
+                           check=True, env=environment())
+            inference_seconds = perf_counter() - phase_start
+            mesh_seconds = mesh.result()
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
             uv_width=w, uv_height=h, uv_fill_fraction=float(chart.valid.mean()),
@@ -996,6 +1015,9 @@ def main():
             uv_extent_height_mm=(h - 1) * UV_PITCH * VOXEL_MM,
             chart_width_mm=width_mm, chart_height_mm=height_mm,
             target_size_reached=target,
+            target_span_mm=target_span,
+            wall_seconds_by_phase=dict(mesh_export=mesh_seconds, ct_sampling=sampling_seconds,
+                                       ink_inference=inference_seconds),
             ct_only=True, artifacts=str(dest),
             sampling_report=str(dest / "sampling_report.json"),
             inference_report=str(dest / "04_report.json"),
@@ -1009,6 +1031,8 @@ def main():
         ct_only=True, input_patches=len(charts), assemblies=reports, rejected=rejected,
         input_windows=len({Path(chart.name).parent.parent for chart in charts}),
         offline=cfg["offline"], min_ridge_support=support_threshold,
+        target_span_mm=target_span, registration_seconds=registration_seconds,
+        wall_seconds=perf_counter() - stage_start,
         local_surface_registration=diagnostics,
     ))
     if not reports:

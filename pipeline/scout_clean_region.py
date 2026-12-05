@@ -1,14 +1,16 @@
-"""Rank 16 mm PHerc1667 cubes by distributed native ridge and wrap evidence."""
+"""Rank PHerc1667 slabs by distributed native ridge and wrap evidence."""
 
 import argparse
 from itertools import product
 import json
 from pathlib import Path
+from time import perf_counter
 import urllib.request
 
 import numpy as np
+from scipy import ndimage as ndi
 
-from run_pipeline import NATIVE_VOXEL_UM, ROOT, atomic_json, module
+from run_pipeline import AIR_GAP_RIDGE_MAX, NATIVE_VOXEL_UM, ROOT, atomic_json, module
 
 S = module("01_stream_and_seed")
 CUBE = int(np.ceil(16_000 / NATIVE_VOXEL_UM))
@@ -97,7 +99,7 @@ def slab_plan(xyz, radial):
     return (low[::-1], high[::-1]), (centers - low, lines - low, normal)
 
 
-def probe(ct, centers, lines, normal):
+def probe(ct, centers, lines, normal, *, bright_only=False):
     """Match the center ridge's local tangent prediction on nearby profiles."""
     ct = ct.astype(np.float32)
     tracks = []
@@ -119,6 +121,13 @@ def probe(ct, centers, lines, normal):
         # An isolated maximum gives no evidence about inter-wrap separation.
         clean = ((separation >= MIN_SEPARATION) & np.isfinite(separation)
                  & (np.abs(positions) <= 24))
+        if bright_only:
+            bright = np.maximum.reduce([
+                ndi.map_coordinates(ct, (points[keep] + offset * normals[keep]).T,
+                                    order=1, prefilter=False)
+                for offset in (-1, 0, 1)
+            ]) > AIR_GAP_RIDGE_MAX
+            clean &= bright
         tracks.append((positions[clean], coherence[keep][clean], separation[clean],
                        normals[keep][clean]))
     best = (0, 0.0, 0.0)
@@ -140,12 +149,13 @@ def probe(ct, centers, lines, normal):
     return best
 
 
-def rank(reader, coarse, *, z_bounds, step):
-    """Share probes between overlapping cubes and score each depth plane."""
+def rank(reader, coarse, *, z_bounds, step, size_xyz=(CUBE,) * 3, bright_only=False):
+    """Share probes between overlapping slabs and score each depth plane."""
     width, height, _ = reader.shape[::-1]
+    sx, sy, sz = size_xyz
     z0, z1 = z_bounds
     z_sites = range(z0 + step // 2, z1, step)
-    sites = {}
+    plans = {}
     for z in z_sites:
         section = footprint(coarse, z)
         if section is None:
@@ -160,25 +170,31 @@ def rank(reader, coarse, *, z_bounds, step):
                 keys.append((x, y))
                 bounds.append(slab)
                 profiles.append(profile)
-        # Group adjacent requests so the native cache downloads missing chunks
-        # concurrently and repeated chunk intersections are read once.
+        plans[z] = keys, bounds, profiles
+    if not reader.offline:
+        # Fetch sparse probe chunks together through the existing persistent
+        # pool. This also avoids checkpointing the manifest once per plane.
+        reader.prewarm([slab for _, bounds, _ in plans.values() for slab in bounds])
+
+    sites = {}
+    for z, (keys, bounds, profiles) in plans.items():
         points = {}
         for start in range(0, len(keys), 64):
             batch = slice(start, start + 64)
             for key, ct, profile in zip(keys[batch], reader.read_many(bounds[batch]), profiles[batch]):
-                points[key] = probe(ct, *profile)
+                points[key] = probe(ct, *profile, bright_only=bright_only)
         sites[z] = points
         print(f"Scout Z={z}: {len(points)} native slabs", flush=True)
     results = []
     for z, points in sites.items():
-        low_z = min(max(z - CUBE // 2, z0), z1 - CUBE)
+        low_z = min(max(z - sz // 2, z0), z1 - sz)
         for x, y in points:
-            low_x = min(max(x - CUBE // 2, 0), width - CUBE)
-            low_y = min(max(y - CUBE // 2, 0), height - CUBE)
+            low_x = min(max(x - sx // 2, 0), width - sx)
+            low_y = min(max(y - sy // 2, 0), height - sy)
             layers = [
                 [metric for (px, py), metric in plane.items()
-                 if low_x <= px < low_x + CUBE and low_y <= py < low_y + CUBE]
-                for pz, plane in sites.items() if low_z <= pz < low_z + CUBE
+                 if low_x <= px < low_x + sx and low_y <= py < low_y + sy]
+                for pz, plane in sites.items() if low_z <= pz < low_z + sz
             ]
             if len(layers) < 3 or any(len(layer) < 3 for layer in layers):
                 continue
@@ -187,7 +203,7 @@ def rank(reader, coarse, *, z_bounds, step):
             observed = metrics[:, 1] > 0
             results.append(dict(
                 low_xyz=[low_x, low_y, low_z],
-                high_xyz=[low_x + CUBE, low_y + CUBE, low_z + CUBE],
+                high_xyz=[low_x + sx, low_y + sy, low_z + sz],
                 native_slabs=len(metrics), depth_planes=len(layers),
                 coherence_qualified_continuity=float(metrics[:, 0].mean() / 9),
                 weakest_plane_continuity=min(fractions),
@@ -202,27 +218,55 @@ def rank(reader, coarse, *, z_bounds, step):
 
 
 def main():
+    start = perf_counter()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--z-bounds", nargs=2, type=int)
     parser.add_argument("--probe-step", type=int, default=1536, help="Native voxel lattice spacing")
+    parser.add_argument("--size-mm", nargs=3, type=float, default=(16, 16, 16),
+                        metavar=("X", "Y", "Z"))
+    parser.add_argument("--min-continuity", type=float, default=0.0,
+                        help="Minimum fraction of coherence-qualified continuous ridge tracks")
+    parser.add_argument("--bright-only", action="store_true",
+                        help="Require matched ridges to pass the CT brightness threshold")
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
     reader = S.NativeCT(offline=args.offline)
+    if not all(np.isfinite(mm) and mm > 0 for mm in args.size_mm):
+        parser.error("--size-mm requires three positive finite extents")
+    size_xyz = tuple(int(np.ceil(mm * 1000 / NATIVE_VOXEL_UM)) for mm in args.size_mm)
+    sx, sy, sz = size_xyz
     bounds = args.z_bounds or [64, int(reader.shape[0]) - 64]
-    if not (64 <= bounds[0] <= bounds[1] - CUBE and bounds[1] <= reader.shape[0] - 64):
-        parser.error("Z bounds must fit a 16 mm cube with a native slab halo inside the source")
-    if not 64 <= args.probe_step <= CUBE // 3:
-        parser.error("Probe step must leave at least three sample planes per cube")
+    if (sx > reader.shape[2] or sy > reader.shape[1]
+            or not 64 <= bounds[0] <= bounds[1] - sz
+            or bounds[1] > reader.shape[0] - 64):
+        parser.error("The requested slab and its Z halo must fit within the source bounds")
+    if not 64 <= args.probe_step <= sz // 3:
+        parser.error("Probe step must leave at least three sample planes per slab")
+    if not 0 <= args.min_continuity <= 1:
+        parser.error("--min-continuity must be between 0 and 1")
     coarse = pyramid(ROOT / "ct_cache" / "scout", args.offline)
-    candidates = rank(reader, coarse, z_bounds=bounds, step=args.probe_step)
+    try:
+        candidates = rank(reader, coarse, z_bounds=bounds, step=args.probe_step,
+                          size_xyz=size_xyz, bright_only=args.bright_only)
+    finally:
+        coarse.close()
+        reader.close()
     best = candidates[0] if candidates else None
     selected = next((item for item in candidates
                      if item["mean_ridge_coherence"] >= COHERENCE
-                     and item["weakest_plane_continuity"] > 0), None)
+                     and item["weakest_plane_continuity"] > 0
+                     and item["coherence_qualified_continuity"] >= args.min_continuity), None)
     atomic_json(args.output, dict(
         source=S.SOURCE, native_voxel_um=NATIVE_VOXEL_UM,
-        cube_voxels=CUBE, cube_mm=CUBE * NATIVE_VOXEL_UM / 1000,
+        **(dict(cube_voxels=sx, cube_mm=sx * NATIVE_VOXEL_UM / 1000)
+           if sx == sy == sz else {}),
+        slab_voxels_xyz=size_xyz,
+        slab_mm_xyz=[n * NATIVE_VOXEL_UM / 1000 for n in size_xyz],
+        min_continuity=args.min_continuity,
+        bright_ridge_threshold=AIR_GAP_RIDGE_MAX if args.bright_only else None,
+        wall_seconds=perf_counter() - start,
+        native_chunks_downloaded=reader.downloaded,
         z_bounds=bounds, probe_step=args.probe_step, pyramid_scale=PYRAMID_SCALE,
         radial_fraction_bounds=[MIN_RADIAL_FRACTION, MAX_RADIAL_FRACTION],
         min_ridge_coherence=COHERENCE,
@@ -231,7 +275,7 @@ def main():
     ))
     print(json.dumps(selected or best, default=int), flush=True)
     if selected is None:
-        raise SystemExit("No scouted cube had coherent separated ridges across its sampled planes")
+        raise SystemExit("No scouted slab passed the ridge-continuity and coherence gates")
 
 
 if __name__ == "__main__":

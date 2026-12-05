@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import shutil
 import subprocess
 from time import perf_counter
 
@@ -15,6 +16,7 @@ from scipy import ndimage as ndi
 from scipy.special import expit
 
 from run_pipeline import (
+    AIR_GAP_RIDGE_MAX,
     ASSEMBLY_UV_PITCH,
     MODEL_PITCH_UM,
     MODEL_PITCH_VOXELS,
@@ -37,8 +39,6 @@ TILE_STRIDE = 128
 TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
 BACKGROUND_SIGMA = 48
 TILE_BATCH_SIZE = 8
-# The dark air population in the native uint8 CT peaks around 40–50.
-AIR_GAP_RIDGE_MAX = 60
 INTACT_PERCENTILE = 35
 
 
@@ -240,10 +240,19 @@ def local_sharpness(probability, nearest, support):
 
 def load_surface_volume(folder):
     paths = [folder / "surface_volume" / f"{i:02d}.tif" for i in range(SURFACE_DEPTH)]
-    stack = np.stack([tifffile.imread(path) for path in paths])
-    if stack.ndim != 3 or stack.dtype != np.uint8:
+    # Stage 5 writes uncompressed planes. Map them separately to avoid holding
+    # both the full native stack and its resampled float copy in host RAM.
+    stack = []
+    for path in paths:
+        try:
+            layer = tifffile.memmap(path, mode="r")
+        except ValueError:
+            layer = tifffile.imread(path)
+        stack.append(layer)
+    shape = stack[0].shape
+    if len(shape) != 2 or any(layer.shape != shape or layer.dtype != np.uint8 for layer in stack):
         raise ValueError("Expected 65 matching 2-D uint8 surface TIFFs")
-    valid = np.ones(stack.shape[1:], bool)
+    valid = np.ones(shape, bool)
     has_mask = False
     for name in ("valid.npy", "inference_valid.npy"):
         path = folder / name
@@ -254,7 +263,9 @@ def load_surface_volume(folder):
             valid &= mask.astype(bool)
             has_mask = True
     if not has_mask:
-        valid = np.any(stack != 0, axis=0)
+        valid.fill(False)
+        for layer in stack:
+            valid |= layer != 0
     if not valid.any():
         raise ValueError("The surface volume has no valid pixels")
     return stack, valid
@@ -355,13 +366,18 @@ def model_uv_stack(stack, valid):
         return np.divide(resample(layer.astype(np.float32) * valid), support,
                          out=np.zeros(shape, np.float32), where=model_valid)
 
+    layers = np.empty((len(stack), *shape), np.float32)
+
+    def store_layer(i):
+        layers[i] = resample_layer(stack[i])
+
     with ThreadPoolExecutor(max_workers=4) as workers:
-        layers = np.stack(list(workers.map(resample_layer, stack)))
+        for _ in workers.map(store_layer, range(len(stack))):
+            pass
     return layers, model_valid
 
 
-def infer_assembly(folder, model, torch, functional, *, reverse_depth=False):
-    start = perf_counter()
+def prepare_assembly(folder, model, torch):
     report_path = folder / "sampling_report.json"
     if (not report_path.is_file()
             or json.loads(report_path.read_text()).get("normal_pitch_um") != MODEL_PITCH_UM):
@@ -380,24 +396,33 @@ def infer_assembly(folder, model, torch, functional, *, reverse_depth=False):
     # For even depths, retain the extra sample on the negative-offset side.
     first = SURFACE_DEPTH // 2 - depth // 2
     center = SURFACE_DEPTH // 2
-    ridge = stack[center - 1:center + 2].max(axis=0)
+    ridge = np.maximum.reduce(stack[center - 1:center + 2])
     papyrus = full_valid & (ridge > AIR_GAP_RIDGE_MAX)
     if not papyrus.any():
         raise ValueError("The surface volume has no bright papyrus")
-    selected = stack[first:first + depth]
+    layers, valid = model_uv_stack(stack[first:first + depth], papyrus)
+    ridge_layers, ct_valid = model_uv_stack(ridge[None], full_valid)
+    texture = masked_clahe(np.maximum.reduce(stack[center - 3:center + 4]), full_valid)
+    return stem, first, layers, valid, ridge_layers[0], ct_valid, papyrus, full_valid, texture
+
+
+def infer_assembly(folder, model, torch, functional, prepared, *, reverse_depth=False, suffix=""):
+    start = perf_counter()
+    stem, first, layers, model_valid, model_ridge, ct_valid, papyrus, full_valid, texture = prepared
+    depth = len(layers)
+    volumetric = isinstance(stem, torch.nn.Conv3d)
+    valid = model_valid.copy()
     layer_indices = [first, first + depth - 1]
     if reverse_depth:
-        selected = selected[::-1]
+        layers = layers[::-1]
         layer_indices.reverse()
-    layers, valid = model_uv_stack(selected, papyrus)
-    ridge_layers, ct_valid = model_uv_stack(ridge[None], full_valid)
-    model_ridge = ridge_layers[0]
     tiles, window = surface_tiles(valid)
     accumulated = np.zeros(valid.shape, np.float32)
     weights = np.zeros_like(accumulated)
     print(f"{folder.name}: TIFF layers {layer_indices[0]:02d}..{layer_indices[1]:02d}, "
           f"{len(tiles)} tiles, {len(TTA_TRANSFORMS)} TTA views", flush=True)
     inference_start = perf_counter()
+
     def prepare(position):
         y, x = position
         region = np.s_[y:y + TILE_SIZE, x:x + TILE_SIZE]
@@ -438,21 +463,23 @@ def infer_assembly(folder, model, torch, functional, *, reverse_depth=False):
     residual = np.zeros_like(probability)
     residual[valid] = probability[valid] - background[valid] / support[valid]
 
-    image = folder / "three_panel.png"
+    image = folder / f"three_panel{suffix}.png"
+    probability_path = folder / f"tta_probability{suffix}.tif"
+    residual_path = folder / f"high_pass_residual{suffix}.tif"
+
     def sharpen():
         high_pass, limits = percentile_image(residual, valid)
         return masked_clahe(high_pass, valid), limits
 
     with ThreadPoolExecutor(max_workers=4) as workers:
-        texture = workers.submit(masked_clahe, stack[center - 3:center + 4].max(axis=0), full_valid)
         raw_panel = workers.submit(percentile_image, probability, valid)
         sharpened = workers.submit(sharpen)
-        files = [workers.submit(tifffile.imwrite, folder / name, values) for name, values in (
-            ("tta_probability.tif", probability), ("high_pass_residual.tif", residual),
+        files = [workers.submit(tifffile.imwrite, path, values) for path, values in (
+            (probability_path, probability), (residual_path, residual),
         )]
         raw, probability_range = raw_panel.result()
         high, residual_range = sharpened.result()
-        if not cv2.imwrite(str(image), np.concatenate([texture.result(), raw, high], axis=1)):
+        if not cv2.imwrite(str(image), np.concatenate([texture, raw, high], axis=1)):
             raise OSError("PNG export failed")
         for file in files:
             file.result()
@@ -484,9 +511,12 @@ def infer_assembly(folder, model, torch, functional, *, reverse_depth=False):
         probability_fusion="inverse-transform and average TTA logits, Hann blend, then sigmoid",
         valid_pixels=int(valid.sum()),
         probability_mean=float(probability[valid].mean(dtype=np.float64)),
+        probability_above_0_95=int(np.count_nonzero(probability > 0.95)),
+        probability_at_one=int(np.count_nonzero(probability == 1)),
         probability_percentiles_p2_p98=probability_range,
         high_pass_sigma_uv_pixels=BACKGROUND_SIGMA,
         high_pass_percentiles_p2_p98=residual_range,
+        high_pass_contrast=float(residual_range[1] - residual_range[0]),
         high_pass_clahe=dict(clip_limit=2.0, tiles=[8, 8], valid_only=True),
         panel_order=["Recto texture (center seven-layer MIP, CLAHE)",
                      "TTA probability (p2–p98)", "High-pass ink residual (p2–p98, CLAHE)"],
@@ -497,8 +527,8 @@ def infer_assembly(folder, model, torch, functional, *, reverse_depth=False):
         rocm_version=torch.version.hip,
         inference_seconds=inference_seconds,
         elapsed_seconds=perf_counter() - start,
-        probability=str((folder / "tta_probability.tif").resolve()),
-        high_pass_residual=str((folder / "high_pass_residual.tif").resolve()),
+        probability=str(probability_path.resolve()),
+        high_pass_residual=str(residual_path.resolve()),
         image=str(image.resolve()),
     )
 
@@ -566,11 +596,14 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--sample-only", metavar="SHEET_ID", help=argparse.SUPPRESS)
     parser.add_argument("--assembly", type=Path, help="Infer directly from an existing stitched surface volume")
-    parser.add_argument("--reverse-depth", action="store_true",
-                        help="Feed the assembly TIFFs in descending depth order")
+    polarity = parser.add_mutually_exclusive_group()
+    polarity.add_argument("--reverse-depth", action="store_true",
+                          help="Feed the assembly TIFFs in descending depth order")
+    polarity.add_argument("--dual-polarity", action="store_true",
+                          help="Render both assembly depth orders and select by residual contrast")
     args = parser.parse_args()
-    if args.reverse_depth and (not args.assembly or args.sample_only):
-        parser.error("--reverse-depth requires assembly inference")
+    if (args.reverse_depth or args.dual_polarity) and (not args.assembly or args.sample_only):
+        parser.error("Depth-order options require assembly inference")
     if args.output_dir is None and (args.sample_only or not args.assembly):
         parser.error("--output-dir is required for sampling or patch inference")
     ensure_environment()
@@ -592,6 +625,7 @@ def main():
             argv = [PYTHON, str(Path(__file__).resolve()), "--output-dir", str(out),
                     "--sample-only", folder.name]
             subprocess.run(argv, env=environment(), check=True)
+    model_start = perf_counter()
     import torch
     import torch.nn.functional as functional
     from transformers import AutoModel
@@ -607,9 +641,31 @@ def main():
         .eval()
         .to("cuda")
     )
+    model_seconds = perf_counter() - model_start
+    summary = {}
     if args.assembly:
-        results = [infer_assembly(args.assembly, model, torch, functional,
-                                  reverse_depth=args.reverse_depth)]
+        preparation_start = perf_counter()
+        prepared = prepare_assembly(args.assembly, model, torch)
+        summary["assembly_preparation_seconds"] = perf_counter() - preparation_start
+        orders = ((False, "_plus"), (True, "_minus")) if args.dual_polarity else (
+            (args.reverse_depth, ""),)
+        results = [
+            infer_assembly(args.assembly, model, torch, functional, prepared,
+                           reverse_depth=reverse, suffix=suffix)
+            for reverse, suffix in orders
+        ]
+        if args.dual_polarity:
+            winner = max(results, key=lambda result: result["high_pass_contrast"])
+            for key, name in (("image", "three_panel.png"), ("probability", "tta_probability.tif"),
+                              ("high_pass_residual", "high_pass_residual.tif")):
+                destination = args.assembly / name
+                temporary = destination.with_suffix(destination.suffix + ".partial")
+                shutil.copyfile(winner[key], temporary)
+                temporary.replace(destination)
+            summary.update(
+                selected_depth_direction=winner["depth_direction"],
+                selection_metric="unclipped high-pass residual p98 minus p2 on inferred bright papyrus",
+            )
     else:
         results = [infer_surface(folder, model, torch, functional) for folder in folders]
     atomic_json(
@@ -620,7 +676,9 @@ def main():
             tile_size=TILE_SIZE,
             stride=TILE_STRIDE,
             blending="Hann",
+            model_load_seconds=model_seconds,
             sheets=results,
+            **summary,
         ),
     )
     print(f"Rendered {len(results)} certified surfaces", flush=True)

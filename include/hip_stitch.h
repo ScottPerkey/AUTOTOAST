@@ -19,6 +19,10 @@ int stitch_surface_query(const void *handle, const float *query, int n,
 /* Radius-limited XYZ nearest neighbors; misses return index -1 and infinity. */
 int stitch_nearest_rim(const float *left, int nl, const float *right, int nr,
                        float radius, int *nearest, double *distance);
+/* Reuse a rim index across box-clipped queries. Free it with stitch_surface_free. */
+int stitch_rim_index(const float *points, int count, float radius, void **handle);
+int stitch_rim_query(const void *handle, const float *left, int count,
+                     const double *low, const double *high, int *nearest, double *distance);
 /* Area-weighted normals for selected flat vertex IDs, or all vertices if IDs
    is null. Valid vertices lacking a quad borrow their closest UV normal. */
 int stitch_vertex_normals(const float *xyz, const uint8_t *valid, int h, int w,

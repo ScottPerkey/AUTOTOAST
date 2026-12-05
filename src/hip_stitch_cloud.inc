@@ -121,14 +121,18 @@ static __device__ double distance_squared(float3 a, float3 b) {
 }
 
 static __global__ void nearest_rim(const float3 *left, int n, const float3 *right,
-                                   XYZNeighbors cells, float radius, int *nearest, double *distance) {
+                                   XYZNeighbors cells, float radius, int *nearest, double *distance,
+                                   double3 low, double3 high) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   float3 p = left[i];
   double best = (double)radius*radius;
   int id = -1;
   cells.visit(p, radius, [&](int j) {
-    double d = distance_squared(p, right[j]);
+    float3 q = right[j];
+    if (!(q.x >= low.x && q.y >= low.y && q.z >= low.z &&
+          q.x <= high.x && q.y <= high.y && q.z <= high.z)) return true;
+    double d = distance_squared(p,q);
     if (d < best || (d == best && (id < 0 || j < id))) {
       best = d;
       id = j;
@@ -139,23 +143,46 @@ static __global__ void nearest_rim(const float3 *left, int n, const float3 *righ
   distance[i] = id < 0 ? INFINITY : sqrt(best);
 }
 
+static int query_rim(const XYZIndex &index, const float *left, int nl, int *nearest,
+                     double *distance, double3 low, double3 high) {
+  Buffer<float3> query;
+  Buffer<int> ids;
+  Buffer<double> distances;
+  HIP_CHECK(query.upload((const float3 *)left, nl));
+  HIP_CHECK(ids.allocate(nl));
+  HIP_CHECK(distances.allocate(nl));
+  XYZNeighbors cells{index.cells.keys.ptr, index.cells.ids.ptr, index.count};
+  nearest_rim<<<(nl-1)/256+1,256>>>(query.ptr,nl,index.xyz.ptr,cells,index.cell,
+                                    ids.ptr,distances.ptr,low,high);
+  HIP_CHECK(hipGetLastError());
+  HIP_CHECK(ids.download(nearest, nl));
+  return distances.download(distance, nl);
+}
+
 extern "C" int stitch_nearest_rim(const float *left, int nl, const float *right, int nr,
                                   float radius, int *nearest, double *distance) {
   if (nl < 1 || nr < 1 || radius <= 0) return hipErrorInvalidValue;
   XYZIndex index;
-  Buffer<float3> query;
-  Buffer<int> ids;
-  Buffer<double> distances;
-  HIP_CHECK(index.build(right, nullptr, 1, nr, radius));
-  HIP_CHECK(query.upload((const float3 *)left, nl));
-  HIP_CHECK(ids.allocate(nl));
-  HIP_CHECK(distances.allocate(nl));
-  XYZNeighbors cells{index.cells.keys.ptr, index.cells.ids.ptr, nr};
-  nearest_rim<<<(nl-1)/256+1,256>>>(query.ptr, nl, index.xyz.ptr, cells, radius,
-                                    ids.ptr, distances.ptr);
-  HIP_CHECK(hipGetLastError());
-  HIP_CHECK(ids.download(nearest, nl));
-  return distances.download(distance, nl);
+  HIP_CHECK(index.build(right,nullptr,1,nr,radius));
+  return query_rim(index,left,nl,nearest,distance,{-INFINITY,-INFINITY,-INFINITY},
+                                                {INFINITY,INFINITY,INFINITY});
+}
+
+extern "C" int stitch_rim_index(const float *points, int count, float radius, void **handle) {
+  if (count < 1 || radius <= 0 || !handle) return hipErrorInvalidValue;
+  std::unique_ptr<XYZIndex> index(new (std::nothrow) XYZIndex);
+  if (!index) return hipErrorOutOfMemory;
+  HIP_CHECK(index->build(points,nullptr,1,count,radius));
+  *handle = index.release();
+  return hipSuccess;
+}
+
+extern "C" int stitch_rim_query(const void *handle, const float *left, int count,
+                               const double *low, const double *high, int *nearest,
+                               double *distance) {
+  if (!handle || count < 1) return hipErrorInvalidValue;
+  return query_rim(*(const XYZIndex *)handle,left,count,nearest,distance,
+                   {low[0],low[1],low[2]},{high[0],high[1],high[2]});
 }
 
 // Parallel priority rounds reproduce greedy clearance order. Only retained

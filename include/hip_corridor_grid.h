@@ -15,6 +15,8 @@ int corridor_grid_append(CorridorGrid *grid, int count, const float *triangles,
  * owner < 0 includes every triangle. All buffers are host pointers. */
 int corridor_grid_distance(CorridorGrid *grid, int count, const float *points,
                            int owner, float *distance);
+int corridor_grid_triangle_min(CorridorGrid *grid, const float *triangles,
+                               int count, int owner, float *minimum);
 void corridor_grid_destroy(CorridorGrid *grid);
 #ifdef __cplusplus
 }

@@ -23,6 +23,35 @@ from run_pipeline import (
 G = module("02_grow_vertical")
 
 
+class SheetMetrics(C.Structure):
+    _fields_ = [
+        ("vertices", C.c_int), ("edges", C.c_int), ("quads", C.c_int),
+        ("bad_spacing", C.c_int), ("bad_jacobian", C.c_int),
+        ("min_spacing", C.c_float), ("max_spacing", C.c_float),
+        ("min_area", C.c_float), ("max_cosine", C.c_float),
+    ]
+
+
+def chart_metrics(xyz, valid, spacing_bounds=(0.45, 1.85)):
+    if min(valid.shape) < 2 or xyz.dtype != np.float32:
+        return geometry_metrics(xyz, valid, mask_reference=True, spacing_bounds=spacing_bounds)
+    xyz, valid = np.ascontiguousarray(xyz), np.ascontiguousarray(valid)
+    audit = library("libhip_sheet_geometry.so").sheet_chart_metrics
+    p, i, f = C.c_void_p, C.c_int, C.c_float
+    audit.argtypes = [p, p, i, i, f, f, i, C.POINTER(SheetMetrics)]
+    result = SheetMetrics()
+    G.check(audit(ptr(xyz), ptr(valid), *valid.shape, *spacing_bounds, True, C.byref(result)))
+    return dict(
+        valid_pixels=result.vertices, valid_quads=result.quads, valid_edges=result.edges,
+        spacing_min=result.min_spacing if result.edges else 0.0,
+        spacing_max=result.max_spacing if result.edges else 0.0,
+        unit_spacing_pass=bool(result.edges and not result.bad_spacing),
+        positive_local_jacobian=bool(result.quads and not result.bad_jacobian),
+        minimum_quad_area=result.min_area if result.quads else 0.0,
+        maximum_abs_uv_cosine=result.max_cosine if result.quads else 1.0,
+    )
+
+
 class Relaxer:
     def __init__(self, reader, iterations):
         self.field = G.S.RidgeField(reader)
@@ -39,14 +68,6 @@ class Relaxer:
         z0, z1 = cfg["z_bounds"]
         return G.S.ResidentCT(self.lib, self.loader, [x0, y0, z0, x1, y1, z1],
                               self.field.reader.shape[::-1])
-
-    def cached_tiles(self, keys):
-        field = self.field
-        shape = tuple((field.core + 2 * field.halo)[::-1])
-        tiles = np.empty((len(keys), *shape), np.uint8)
-        availability = np.empty(len(keys), np.uint8)
-        field.fill_tiles(keys, tiles, availability, partial=field.reader.offline)
-        return tiles, availability
 
     def relax_chart(self, xyz, normals, valid, cfg, *, spacing=1, steps=0, welded=False,
                     cache=None):
@@ -103,7 +124,7 @@ def certify_clearance(candidates, cfg):
                         comparisons.append(other)
                         selected |= inside
             if comparisons:
-                bound = float(grid.triangle_bounds(tri[selected], owner).min())
+                bound = grid.minimum_triangle_bound(tri[selected], owner)
             else:
                 bound = 8.0
             sheet["bound"] = bound
@@ -166,50 +187,34 @@ def trim_boundary_shear(xyz, valid):
     yy, xx = np.ogrid[-7:8, -7:8]
     footprint = (xx * xx + yy * yy) <= 49
     valid = ndi.binary_opening(valid, structure=footprint) & valid
-    labels, count = ndi.label(valid)
-    if count:
-        sizes = np.bincount(labels.ravel())
-        sizes[0] = 0
-        valid = labels == sizes.argmax()
-    du, dv = np.diff(xyz, axis=1), np.diff(xyz, axis=0)
-    lu, lv = np.linalg.norm(du, axis=-1), np.linalg.norm(dv, axis=-1)
-    cosine = np.abs(np.sum(du[:-1] * dv[:, :-1], axis=-1) /
-                    np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
-    pinched = cosine > 0.34
-    short_or_long_u = (lu < 0.45) | (lu > 1.85)
-    short_or_long_v = (lv < 0.45) | (lv > 1.85)
-    cross = np.cross(du[:-1], dv[:, :-1])
-    diagonal = xyz[1:, 1:] - xyz[:-1, :-1]
-    first = np.cross(du[:-1], diagonal)
-    second = np.cross(diagonal, dv[:, :-1])
-    del du, dv, lu, lv, cosine, diagonal
-    for _ in range(24):
-        cells = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
-        local_reference = G.unit(ndi.gaussian_filter(
-            np.where(cells[..., None], cross, 0), (2, 2, 0),
-        ))
-        jacobian = np.minimum(
-            np.sum(first * local_reference, axis=-1),
-            np.sum(second * local_reference, axis=-1),
-        )
-        bad_cells = cells & (pinched | (jacobian <= 1e-6))
-        bad_u = (valid[:, :-1] & valid[:, 1:]) & short_or_long_u
-        bad_v = (valid[:-1] & valid[1:]) & short_or_long_v
-        if not bad_cells.any() and not bad_u.any() and not bad_v.any():
-            break
-        remove = np.zeros_like(valid)
-        for dy, dx in ((0, 0), (1, 0), (0, 1), (1, 1)):
-            remove[dy:dy + bad_cells.shape[0], dx:dx + bad_cells.shape[1]] |= bad_cells
-        remove[:, :-1] |= bad_u
-        remove[:, 1:] |= bad_u
-        remove[:-1] |= bad_v
-        remove[1:] |= bad_v
-        valid &= ~remove
+    def largest_component():
         labels, count = ndi.label(valid)
         if count:
             sizes = np.bincount(labels.ravel())
             sizes[0] = 0
-            valid = labels == sizes.argmax()
+            valid[:] = labels == sizes.argmax()
+
+    largest_component()
+    if min(valid.shape) < 2 or not valid.any():
+        return valid
+    xyz = np.ascontiguousarray(xyz, np.float32)
+    lib = library("libhip_sheet_geometry.so")
+    p = C.c_void_p
+    lib.sheet_trim_create.argtypes = [p, C.c_int, C.c_int, C.POINTER(p)]
+    lib.sheet_trim_pass.argtypes = [p, p, C.POINTER(C.c_int)]
+    lib.sheet_trim_free.argtypes = [p]
+    lib.sheet_trim_free.restype = None
+    handle = p()
+    G.check(lib.sheet_trim_create(ptr(xyz), *valid.shape, C.byref(handle)))
+    try:
+        for _ in range(24):
+            changed = C.c_int()
+            G.check(lib.sheet_trim_pass(handle, ptr(valid), C.byref(changed)))
+            if not changed.value:
+                break
+            largest_component()
+    finally:
+        lib.sheet_trim_free(handle)
     return valid
 
 
@@ -307,10 +312,10 @@ def main():
             valid = trim_boundary_shear(xyz, valid)
             valid &= G.in_bounds(xyz, cfg)
             filled_mask = valid.copy()
-            filled = fill_interior_holes(xyz, filled_mask, relaxer.field, cfg, excluded=bridged)
-            metrics = geometry_metrics(xyz, filled_mask, mask_reference=True)
+            filled = fill_interior_holes(xyz, filled_mask, cache, cfg, excluded=bridged)
+            metrics = chart_metrics(xyz, filled_mask)
             if not metrics["positive_local_jacobian"] and filled["holes"]:
-                metrics = geometry_metrics(xyz, valid, mask_reference=True)
+                metrics = chart_metrics(xyz, valid)
                 filled = dict(holes=0, quads=0)
             else:
                 valid = filled_mask

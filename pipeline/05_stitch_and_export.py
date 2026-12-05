@@ -2,10 +2,10 @@
 
 import argparse
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as C
 from dataclasses import dataclass
 from functools import cached_property
-from itertools import combinations
 import json
 from pathlib import Path
 import subprocess
@@ -61,9 +61,11 @@ class Chart:
         high = np.full(3, -np.inf)
         for row in range(0, len(self.valid), 128):
             section = slice(row, row + 128)
-            points = self.xyz[section][self.valid[section]]
-            low = np.minimum(low, points.min(axis=0, initial=np.inf))
-            high = np.maximum(high, points.max(axis=0, initial=-np.inf))
+            for axis in range(3):
+                points = self.xyz[section, :, axis]
+                mask = self.valid[section]
+                low[axis] = min(low[axis], points.min(where=mask, initial=np.inf))
+                high[axis] = max(high[axis], points.max(where=mask, initial=-np.inf))
         return low, high
 
     @cached_property
@@ -137,9 +139,6 @@ def load_charts(paths):
 
 
 class StitchHIP:
-    # Each resident surface uses 24 bytes per vertex for XYZ, keys and indices.
-    surface_budget = 512 * 1024**2
-
     def __init__(self):
         self.lib = library("libhip_stitch.so")
         p, i, f = C.c_void_p, C.c_int, C.c_float
@@ -148,10 +147,17 @@ class StitchHIP:
         self.lib.stitch_surface_free.restype = None
         self.lib.stitch_surface_query.argtypes = [p, p, i, f, p]
         self.lib.stitch_vertex_normals.argtypes = [p, p, i, i, p, i, p]
-        self.lib.stitch_nearest_rim.argtypes = [p, i, p, i, f, p, p]
+        self.lib.stitch_rim_index.argtypes = [p, i, f, C.POINTER(p)]
+        self.lib.stitch_rim_query.argtypes = [p, p, i, p, p, p, p]
         self.lib.stitch_deduplicate.argtypes = [p, p, p, i, f, p]
         self.lib.stitch_grid.argtypes = [p, p, p, p, i, i, i, f, p, p, p, p]
         self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f, f, f]
+        free, total = C.c_size_t(), C.c_size_t()
+        self.lib.hipMemGetInfo.argtypes = [C.POINTER(C.c_size_t)] * 2
+        check(self.lib.hipMemGetInfo(C.byref(free), C.byref(total)))
+        # Account for temporary radix-sort buffers as well as other processes.
+        # Resident indexes are released before merging the selected component.
+        self.surface_budget = min(3 * 1024**3, free.value // 4)
         self.surfaces = OrderedDict()
         self.surface_bytes = 0
 
@@ -201,12 +207,23 @@ class StitchHIP:
             ))
         return result
 
-    def nearest_rim(self, left, right):
-        left, right = (np.ascontiguousarray(p, np.float32) for p in (left, right))
+    def nearest_rim(self, left, right, name, lo, hi):
+        if name not in self.surfaces:
+            size = 24 * len(right)
+            while self.surfaces and self.surface_bytes + size > self.surface_budget:
+                self.evict_surface()
+            handle = C.c_void_p()
+            right = np.ascontiguousarray(right, np.float32)
+            check(self.lib.stitch_rim_index(ptr(right), len(right), MAX_GAP, C.byref(handle)))
+            self.surfaces[name] = handle, size
+            self.surface_bytes += size
+        self.surfaces.move_to_end(name)
+        handle, _ = self.surfaces[name]
+        left = np.ascontiguousarray(left, np.float32)
         ids = np.empty(len(left), np.int32)
         distance = np.empty(len(left), np.float64)
-        check(self.lib.stitch_nearest_rim(
-            ptr(left), len(left), ptr(right), len(right), MAX_GAP, ptr(ids), ptr(distance),
+        check(self.lib.stitch_rim_query(
+            handle, ptr(left), len(left), ptr(lo), ptr(hi), ptr(ids), ptr(distance),
         ))
         return distance, ids
 
@@ -237,19 +254,21 @@ def shared_quads(valid):
     return valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
 
 
-def overlap_for_pair(a, b, hip):
-    lo = np.maximum(a.world_bounds[0], b.world_bounds[0]) - SEARCH_RADIUS
-    hi = np.minimum(a.world_bounds[1], b.world_bounds[1]) + SEARCH_RADIUS
-    if np.any(lo > hi):
+def overlap_for_pair(a, b, hip, lo, hi):
+    queries = []
+    for query, target in ((a, b), (b, a)):
+        xyz, _, normal = query.samples
+        nearby = ((xyz[:, 0] >= lo[0]) & (xyz[:, 0] <= hi[0])
+                  & (xyz[:, 1] >= lo[1]) & (xyz[:, 1] <= hi[1])
+                  & (xyz[:, 2] >= lo[2]) & (xyz[:, 2] <= hi[2]))
+        queries.append((xyz, normal, nearby, target, np.count_nonzero(nearby)))
+    if sum(query[-1] for query in queries) < MIN_OVERLAP_MATCHES:
         return None
-
     distances, alignments = [], []
     # Both directions use the closest point on the actual triangles. A bound
     # on the tangent component excludes tangential extrapolation past a rim.
-    for query, target in ((a, b), (b, a)):
-        xyz, _, normal = query.samples
-        nearby = ((xyz >= lo) & (xyz <= hi)).all(axis=-1)
-        if not nearby.any():
+    for xyz, normal, nearby, target, count in queries:
+        if not count:
             continue
         result = hip.match_surface(target, np.ascontiguousarray(xyz[nearby], np.float32))
         hit = np.isfinite(result[:, 0]) & (result[:, 1] <= 0.75)
@@ -281,38 +300,25 @@ def overlap_for_pair(a, b, hip):
 
 
 def audit(chart):
-    """Audit in axial slabs with halo rows for the orientation reference."""
     geometry = module("03_expand_and_certify")
-    valid_quads = 0
-    shear = 0.0
-    minimum, maximum = float("inf"), 0.0
-    # Every slab includes the preceding/following eight rows, so all internal
-    # seam cells participate and the Gaussian reference has full support.
-    for row in range(0, len(chart.valid) - 1, 128):
-        start, stop = max(0, row - 8), min(len(chart.valid) - 1, row + 128)
-        region = slice(start, stop + 9)
-        result = geometry.geometry_metrics(
-            chart.xyz[region], chart.valid[region], mask_reference=True,
-            quad_rows=(row - start, stop - start),
-            spacing_bounds=(MIN_SPACING, MAX_SPACING),
-        )
-        quads = result["valid_quads"]
-        if ((result["valid_edges"] and not result["unit_spacing_pass"])
-                or (quads and not result["positive_local_jacobian"])):
-            return None
-        if result["valid_edges"]:
-            minimum = min(minimum, result["spacing_min"])
-            maximum = max(maximum, result["spacing_max"])
-        if quads:
-            shear = max(shear, result["maximum_abs_uv_cosine"])
-        valid_quads += quads
-    if not valid_quads or ndi.label(chart.valid)[1] != 1:
+    result = geometry.chart_metrics(chart.xyz, chart.valid, (MIN_SPACING, MAX_SPACING))
+    if (not result["unit_spacing_pass"] or not result["positive_local_jacobian"]
+            or ndi.label(chart.valid)[1] != 1):
         return None
-    return dict(valid_quads=valid_quads, spacing_min=minimum, spacing_max=maximum,
-                positive_local_jacobian=True, maximum_abs_uv_cosine=shear)
+    return {name: result[name] for name in ("valid_quads", "spacing_min", "spacing_max",
+                                           "positive_local_jacobian", "maximum_abs_uv_cosine")}
 
 
 def metric_violations(chart, max_cosine, *, orientation_only=False):
+    if min(chart.valid.shape) >= 2 and chart.xyz.dtype == np.float32:
+        xyz, valid = np.ascontiguousarray(chart.xyz), np.ascontiguousarray(chart.valid)
+        result = np.zeros_like(valid)
+        violations = library("libhip_sheet_geometry.so").sheet_chart_violations
+        p, i, f = C.c_void_p, C.c_int, C.c_float
+        violations.argtypes = [p, p, i, i, f, f, f, i, p]
+        check(violations(ptr(xyz), ptr(valid), *valid.shape, MIN_SPACING, MAX_SPACING,
+                         max_cosine, orientation_only, ptr(result)))
+        return result
     unit = module("02_grow_vertical").unit
     valid = chart.valid
     remove = np.zeros_like(valid)
@@ -357,70 +363,30 @@ def crop_region(valid):
     return np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
 
 
-def snap_composite(chart, normals, cfg, relaxer):
+def snap_composite(chart, normals, cfg, cache):
     """Search the cached CT profile along each composite vertex's unit normal."""
     geometry = module("03_expand_and_certify")
-    field = relaxer.field
-    volume_shape = field.reader.shape[::-1]
     usable = (chart.valid & geometry.G.in_bounds(chart.xyz, cfg)
               & (np.linalg.norm(normals, axis=-1) > 0.99))
-    rows, cols = np.nonzero(usable)
-    keys, inverse = np.unique(np.floor(chart.xyz[rows, cols] / field.core).astype(int),
-                              axis=0, return_inverse=True)
-    order = np.argsort(inverse, kind="stable")
-    splits = np.searchsorted(inverse[order], np.arange(len(keys) + 1))
-    offsets = np.arange(-RIDGE_SEARCH - 0.5, RIDGE_SEARCH + 1, 0.5, dtype=np.float32)
-    chunk_bits = np.array([1, 2, 4])
     original = chart.xyz.copy()
     original_bad = metric_violations(chart, MAX_UV_COSINE)
+    xyz = np.ascontiguousarray(chart.xyz[usable], np.float32)
+    reference = np.ascontiguousarray(normals[usable], np.float32)
+    flags = np.ascontiguousarray(1 + original_bad[usable], np.uint8)
+    shifts = np.empty(len(xyz), np.float32)
+    if len(shifts):
+        p, i = C.c_void_p, C.c_int
+        project = cache.lib.sheet_composite_shifts
+        project.argtypes = [p, p, p, p, i, i, p]
+        cache.loader.check(project(cache.handle, ptr(xyz), ptr(reference), ptr(flags),
+                                   len(shifts), int(2 * RIDGE_SEARCH), ptr(shifts)))
+    rows, cols = np.nonzero(usable)
+    hit = np.flatnonzero(np.isfinite(shifts))
+    snapped = xyz[hit] + shifts[hit, None] * reference[hit]
+    inside = geometry.G.in_bounds(snapped, cfg)
+    chart.xyz[rows[hit[inside]], cols[hit[inside]]] = snapped[inside]
     accepted = np.zeros_like(chart.valid)
-    for start in range(0, len(keys), field.tiles_per_batch):
-        tiles, availability = relaxer.cached_tiles(keys[start:start + field.tiles_per_batch])
-        for i, (tile, available) in enumerate(zip(tiles, availability), start):
-            ids = order[splits[i]:splits[i + 1]]
-            y, x = rows[ids], cols[ids]
-            point, normal = chart.xyz[y, x], normals[y, x]
-            origin = keys[i] * field.core - field.halo
-            local = (point - origin).astype(np.float32)
-            centers = local[None] + offsets[:, None, None] * normal
-            contrast = np.zeros(centers.shape[:2], np.float32)
-            supported = np.ones(centers.shape[:2], bool)
-            for delta, weight in ((0, 0.5), (-0.65, 0.25), (0.65, 0.25), (-4, -0.5), (4, -0.5)):
-                sample = centers + delta * normal
-                lower = np.floor(sample).astype(np.int32)
-                supported &= ((lower >= 0) & (lower + 1 < tile.shape[::-1])).all(axis=-1)
-                world = lower + origin
-                supported &= ((world >= 0) & (world + 1 < volume_shape)).all(axis=-1)
-                if available != 255:
-                    first = np.maximum(origin, 0) // 128
-                    # Each trilinear footprint spans at most two chunks per axis.
-                    low = world // 128 - first
-                    high = (world + 1) // 128 - first
-                    for corner in np.ndindex(2, 2, 2):
-                        bit = np.where(corner, high, low) @ chunk_bits
-                        supported &= (available & (1 << np.clip(bit, 0, 7))) != 0
-                contrast += weight * ndi.map_coordinates(
-                    tile, sample[..., ::-1].transpose(2, 0, 1), order=1, output=np.float32,
-                )
-            left, center, right = contrast[:-2], contrast[1:-1], contrast[2:]
-            curvature = 2 * center - left - right
-            peaks = ((center >= 2) & (center >= left) & (center >= right) & (curvature >= 0.12)
-                     & supported[:-2] & supported[1:-1] & supported[2:])
-            # Keep sound vertices on the nearby ridge. The wider search is
-            # for gaps and distorted cells in the reparameterized surface.
-            wide = original_bad[y, x]
-            peaks &= wide | (np.abs(offsets[1:-1, None]) <= 0.5)
-            score = np.where(peaks, center - 1.5 * offsets[1:-1, None] ** 2, -np.inf)
-            best = score.argmax(axis=0)
-            hit = np.flatnonzero(peaks.any(axis=0))
-            peak = best[hit], hit
-            shift = np.clip(offsets[1:-1][best[hit]]
-                            + 0.25 * (right[peak] - left[peak]) / curvature[peak],
-                            -RIDGE_SEARCH, RIDGE_SEARCH)
-            snapped = point[hit] + shift[:, None] * normal[hit]
-            inside = geometry.G.in_bounds(snapped, cfg)
-            chart.xyz[y[hit[inside]], x[hit[inside]]] = snapped[inside]
-            accepted[y[hit[inside]], x[hit[inside]]] = True
+    accepted[rows[hit[inside]], cols[hit[inside]]] = True
 
     # Reject ridge switches that would add spacing, shear or fold defects.
     # Re-evaluate after each rollback because incident cells share vertices.
@@ -438,10 +404,10 @@ def snap_composite(chart, normals, cfg, relaxer):
         accepted[retry] = False
 
 
-def relax_welded(chart, normals, cfg, relaxer, hip):
+def relax_welded(chart, normals, cfg, relaxer, hip, cache):
     geometry = module("03_expand_and_certify")
     proposed, _ = relaxer.relax_chart(
-        chart.xyz, normals, chart.valid, cfg, spacing=UV_PITCH, welded=True,
+        chart.xyz, normals, chart.valid, cfg, spacing=UV_PITCH, welded=True, cache=cache,
     )
     delta = proposed - chart.xyz
     valid = chart.valid
@@ -467,7 +433,7 @@ def relax_welded(chart, normals, cfg, relaxer, hip):
         if fraction is not None:
             candidate = Chart(chart.xyz + fraction * delta, valid, chart.name)
         try:
-            candidate, metrics = clean_weld(candidate, valid, cfg, relaxer, hip)
+            candidate, metrics = clean_weld(candidate, valid, cfg, cache, hip)
         except WeldedGeometryError as error:
             failed_attempts.append(dict(
                 update_fraction=minimum if fraction is None else fraction,
@@ -495,7 +461,7 @@ def largest_surface(mask):
     return surface
 
 
-def clean_weld(candidate, valid_before, cfg, relaxer, hip):
+def clean_weld(candidate, valid_before, cfg, cache, hip):
     geometry = module("03_expand_and_certify")
     before_pixels = int(valid_before.sum())
     mask = np.ascontiguousarray(valid_before & geometry.G.in_bounds(candidate.xyz, cfg))
@@ -530,7 +496,7 @@ def clean_weld(candidate, valid_before, cfg, relaxer, hip):
     left, right = candidate.xyz[rows, cols - 1], candidate.xyz[rows, cols + 1]
     up, down = candidate.xyz[rows - 1, cols], candidate.xyz[rows + 1, cols]
     reference = geometry.G.unit(np.cross(right - left, down - up))
-    snapped, measured, strength = relaxer.field.query(points, reference, 0.75)
+    snapped, measured, strength = cache.query(points, reference, 0.75)
     supported = ((strength > 0) & ((measured * reference).sum(axis=1) >= 0.9)
                  & (np.linalg.norm(snapped - points, axis=1) <= 0.75)
                  & geometry.G.in_bounds(points, cfg))
@@ -603,12 +569,8 @@ def export_obj(path, chart, normals):
             np.savetxt(obj, np.repeat(triangles, 3, axis=1), fmt="f %d/%d/%d %d/%d/%d %d/%d/%d")
 
 
-def boundary_gap(a, b, rims, hip):
+def boundary_gap(a, b, rims, hip, lo, hi):
     """Find paired tangent rims with a signed normal and XYZ gap limit."""
-    lo = np.maximum(a.world_bounds[0], b.world_bounds[0]) - MAX_GAP
-    hi = np.minimum(a.world_bounds[1], b.world_bounds[1]) + MAX_GAP
-    if np.any(lo > hi):
-        return None
     boundaries = []
     for chart in (a, b):
         if chart.name not in rims:
@@ -616,12 +578,13 @@ def boundary_gap(a, b, rims, hip):
             ids = np.flatnonzero(rim).astype(np.int32)
             rims[chart.name] = chart.xyz[rim], hip.vertex_normals(chart, ids)
         xyz, normals = rims[chart.name]
-        keep = ((xyz >= lo) & (xyz <= hi)).all(axis=1)
-        boundaries.append((xyz[keep], normals[keep]))
+        boundaries.append((xyz, normals))
     (left, nl), (right, nr) = boundaries
+    keep = ((left >= lo) & (left <= hi)).all(axis=1)
+    left, nl = left[keep], nl[keep]
     if not len(left) or not len(right):
         return None
-    distance, j = hip.nearest_rim(left, right)
+    distance, j = hip.nearest_rim(left, right, b.name, lo, hi)
     i = np.flatnonzero(np.isfinite(distance))
     j = j[i]
     gap = right[j] - left[i]
@@ -642,13 +605,27 @@ def boundary_gap(a, b, rims, hip):
                 joins=(left[i], right[j], nl[i], nr[j]))
 
 
+def intersecting_bounds(bounds, margin):
+    """Vectorize the broad phase and preserve ordered pair traversal."""
+    low, high = bounds[:, 0], bounds[:, 1]
+    for i in range(len(bounds) - 1):
+        left = np.maximum(low[i], low[i + 1:]) - margin
+        right = np.minimum(high[i], high[i + 1:]) + margin
+        for j in np.flatnonzero((left <= right).all(axis=1)):
+            yield i, i + 1 + j, left[j], right[j]
+
+
 def connected_groups(charts, hip):
     """Build connected components of the local surface overlap graph."""
     neighbors = [[] for _ in charts]
     edges = []
+    if not charts:
+        return [], [], []
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        bounds = np.array(list(workers.map(lambda chart: chart.world_bounds, charts)))
     try:
-        for i, j in combinations(range(len(charts)), 2):
-            evidence = overlap_for_pair(charts[i], charts[j], hip)
+        for i, j, lo, hi in intersecting_bounds(bounds, SEARCH_RADIUS):
+            evidence = overlap_for_pair(charts[i], charts[j], hip, lo, hi)
             if evidence is not None:
                 neighbors[i].append(j)
                 neighbors[j].append(i)
@@ -677,12 +654,15 @@ def connected_groups(charts, hip):
         membership.update((i, group[0]) for i in group)
     rims = {}
     gaps = []
-    for i, j in combinations(range(len(charts)), 2):
-        if membership[i] == membership[j]:
-            continue
-        evidence = boundary_gap(charts[i], charts[j], rims, hip)
-        if evidence is not None:
-            gaps.append((i, j, evidence))
+    try:
+        for i, j, lo, hi in intersecting_bounds(bounds, MAX_GAP):
+            if membership[i] == membership[j]:
+                continue
+            evidence = boundary_gap(charts[i], charts[j], rims, hip, lo, hi)
+            if evidence is not None:
+                gaps.append((i, j, evidence))
+    finally:
+        hip.release_surfaces()
     for i, j, evidence in gaps:
         neighbors[i].append(j)
         neighbors[j].append(i)
@@ -924,12 +904,13 @@ def main():
             diagnostic.update(projected_width_mm=spans[0], projected_height_mm=spans[1])
             print(f"Component of {len(group)} charts on {chart.valid.shape}, "
                   f"{merged_samples} merged samples and {projected_pixels} grid vertices", flush=True)
-            ridge_vertices = snap_composite(chart, normals, cfg, relaxer)
-            diagnostic["ridge_vertices"] = ridge_vertices
-            if len(group) > 1:
-                diagnostic["pre_arap_source_boundary_steps"] = ownership_steps(chart, owner)
-            print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
-            chart, metrics = relax_welded(chart, normals, cfg, relaxer, hip)
+            with relaxer.ct_cache(cfg) as cache:
+                ridge_vertices = snap_composite(chart, normals, cfg, cache)
+                diagnostic["ridge_vertices"] = ridge_vertices
+                if len(group) > 1:
+                    diagnostic["pre_arap_source_boundary_steps"] = ownership_steps(chart, owner)
+                print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
+                chart, metrics = relax_welded(chart, normals, cfg, relaxer, hip, cache)
             region = crop_region(chart.valid)
             chart = Chart(chart.xyz[region], chart.valid[region], chart.name)
             if len(group) > 1:
@@ -966,11 +947,13 @@ def main():
         np.save(dest / "xyz.npy", chart.xyz)
         np.save(dest / "normals.npy", normals)
         np.save(dest / "valid.npy", chart.valid)
-        export_obj(dest / "surface.obj", chart, normals)
         stage4 = [PYTHON, str(ROOT / "pipeline/04_infer_and_render.py"), "--assembly", str(dest)]
-        subprocess.run([*stage4, "--output-dir", str(out), "--sample-only", dest.name],
-                       check=True, env=environment())
-        subprocess.run(stage4, check=True, env=environment())
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            mesh = workers.submit(export_obj, dest / "surface.obj", chart, normals)
+            subprocess.run([*stage4, "--output-dir", str(out), "--sample-only", dest.name],
+                           check=True, env=environment())
+            subprocess.run(stage4, check=True, env=environment())
+            mesh.result()
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
             uv_width=w, uv_height=h, uv_pixel_pitch_voxels=float(UV_PITCH), uv_pixel_pitch_um=UV_PITCH * VOXEL_MM * 1000,

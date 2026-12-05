@@ -2,6 +2,7 @@
 
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -35,6 +36,7 @@ TILE_SIZE = 256
 TILE_STRIDE = 128
 TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
 BACKGROUND_SIGMA = 48
+TILE_BATCH_SIZE = 8
 
 
 def sample_assembly(folder, reader, xyz, normal, valid, geometry):
@@ -49,9 +51,16 @@ def sample_assembly(folder, reader, xyz, normal, valid, geometry):
         _, coverage = geometry.sample_points(
             reader, xyz, normal, valid, offsets, stack=stack, partial=reader.offline,
         )
-        for i, layer in enumerate(stack):
-            layer[~coverage] = 0
+        invalid = ~coverage
+
+        def write_layer(i):
+            layer = stack[i]
+            layer[invalid] = 0
             tifffile.imwrite(volume / f"{i:02d}.tif", layer)
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            for _ in workers.map(write_layer, range(len(stack))):
+                pass
         tifffile.imwrite(folder / "fibers7.tif", stack[29:36], photometric="minisblack")
     finally:
         del stack
@@ -190,22 +199,27 @@ def infer_slide(stack, valid, nearest, tiles, window, shift, reverse, model, tor
     depth = stack[shift + 3:shift + 65]
     if reverse:
         depth = depth[::-1]
-    for y, x in tiles:
+    def prepare(position):
+        y, x = position
         # Repeat edge pixels when the original chart is smaller than a tile.
-        rows = np.minimum(np.arange(y, y + 256), h - 1)
-        cols = np.minimum(np.arange(x, x + 256), w - 1)
+        rows = np.minimum(np.arange(y, y + TILE_SIZE), h - 1)
+        cols = np.minimum(np.arange(x, x + TILE_SIZE), w - 1)
         iy, ix = nearest[:, rows[:, None], cols[None, :]]
-        data = np.clip(depth[:, iy, ix].astype(np.float32), 0, 200) / 255.0
-        tensor = torch.from_numpy(np.ascontiguousarray(data))[None, None].to("cuda")
-        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = model(tensor).logits.float()
-            if logits.ndim != 4 or logits.shape[:2] != (1, 1):
-                raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
-            probability = functional.interpolate(
-                logits, size=(256, 256), mode="bilinear", align_corners=False,
-            ).sigmoid()[0, 0].cpu().numpy()
-        accumulated[y:y + 256, x:x + 256] += probability * window
-        weights[y:y + 256, x:x + 256] += window
+        return np.clip(depth[:, iy, ix].astype(np.float32), 0, 200) / 255.0
+
+    def predict(batch):
+        logits = model(batch.unsqueeze(1)).logits.float()
+        if logits.ndim != 4 or logits.shape[:2] != (len(batch), 1):
+            raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
+        return functional.interpolate(
+            logits, size=(TILE_SIZE, TILE_SIZE), mode="bilinear", align_corners=False,
+        ).sigmoid()[:, 0].cpu().numpy()
+
+    for positions, maps in tile_batches(tiles, prepare, predict, torch):
+        for (y, x), probability in zip(positions, maps):
+            region = np.s_[y:y + TILE_SIZE, x:x + TILE_SIZE]
+            accumulated[region] += probability * window
+            weights[region] += window
     if (weights[:h, :w][valid] <= 0).any():
         raise RuntimeError("Tiling left uncovered valid pixels")
     probability = accumulated[:h, :w] / np.maximum(weights[:h, :w], 1e-8)
@@ -255,24 +269,58 @@ def normalized_tile(depth, valid):
     return tile
 
 
-def dihedral_logits(tile, model, torch, functional):
+def dihedral_logits(tile, model, functional):
     total = None
-    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-        for rotation, flip in TTA_TRANSFORMS:
-            transformed = tile.rot90(rotation, (-2, -1))
-            if flip:
-                transformed = transformed.flip((-1,))
-            logits = model(transformed.contiguous()).logits.float()
-            if logits.ndim != 4 or logits.shape[:2] != (1, 1):
-                raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
-            if flip:
-                logits = logits.flip((-1,))
-            logits = logits.rot90(-rotation, (-2, -1))
-            total = logits if total is None else total + logits
-        return functional.interpolate(
-            total / len(TTA_TRANSFORMS), size=(TILE_SIZE, TILE_SIZE),
-            mode="bilinear", align_corners=False,
-        )[0, 0].cpu().numpy()
+    for rotation, flip in TTA_TRANSFORMS:
+        transformed = tile.rot90(rotation, (-2, -1))
+        if flip:
+            transformed = transformed.flip((-1,))
+        logits = model(transformed.contiguous()).logits.float()
+        if logits.ndim != 4 or logits.shape[:2] != (len(tile), 1):
+            raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
+        if flip:
+            logits = logits.flip((-1,))
+        logits = logits.rot90(-rotation, (-2, -1))
+        total = logits if total is None else total + logits
+    return functional.interpolate(
+        total / len(TTA_TRANSFORMS), size=(TILE_SIZE, TILE_SIZE),
+        mode="bilinear", align_corners=False,
+    )[:, 0].cpu().numpy()
+
+
+def tile_batches(tiles, prepare, predict, torch):
+    if not tiles:
+        return
+    with ThreadPoolExecutor(max_workers=4) as workers, torch.inference_mode(), \
+            torch.autocast("cuda", dtype=torch.bfloat16):
+        offset, batch_size = 0, TILE_BATCH_SIZE
+        pending = [workers.submit(prepare, tile) for tile in tiles[:batch_size]]
+        while offset < len(tiles):
+            batch = np.stack([job.result() for job in pending])
+            end = offset + len(batch)
+            pending = [workers.submit(prepare, tile) for tile in tiles[end:end + batch_size]]
+            for size, logits in fit_tile_batch(batch, predict, torch):
+                if end < len(tiles):
+                    batch_size = min(batch_size, size)
+                yield tiles[offset:offset + size], logits
+                offset += size
+
+
+def fit_tile_batch(batch, predict, torch):
+    try:
+        tensor = torch.from_numpy(batch).to("cuda")
+        logits = predict(tensor)
+    except torch.OutOfMemoryError:
+        if len(batch) == 1:
+            raise
+    else:
+        yield len(batch), logits
+        return
+    tensor = None
+    torch.cuda.empty_cache()
+    mid = len(batch) // 2
+    yield from fit_tile_batch(batch[:mid], predict, torch)
+    yield from fit_tile_batch(batch[mid:], predict, torch)
 
 
 def uv_transform(image, shape, scale):
@@ -289,11 +337,12 @@ def model_uv_stack(stack, valid):
 
     support = resample(valid.astype(np.float32))
     model_valid = support > 1e-4
-    layers = np.stack([
-        np.divide(resample(layer.astype(np.float32) * valid), support,
-                  out=np.zeros(shape, np.float32), where=model_valid)
-        for layer in stack
-    ])
+    def resample_layer(layer):
+        return np.divide(resample(layer.astype(np.float32) * valid), support,
+                         out=np.zeros(shape, np.float32), where=model_valid)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        layers = np.stack(list(workers.map(resample_layer, stack)))
     return layers, model_valid
 
 
@@ -323,19 +372,24 @@ def infer_assembly(folder, model, torch, functional):
     print(f"{folder.name}: TIFF layers {first:02d}..{first + depth - 1:02d}, "
           f"{len(tiles)} tiles, {len(TTA_TRANSFORMS)} TTA views", flush=True)
     inference_start = perf_counter()
-    for i, (y, x) in enumerate(tiles, start=1):
+    def prepare(position):
+        y, x = position
         region = np.s_[y:y + TILE_SIZE, x:x + TILE_SIZE]
-        mask = valid[region]
-        h, w = mask.shape
-        tile = torch.from_numpy(normalized_tile(layers[(slice(None), *region)], mask))[None]
-        if volumetric:
-            tile = tile.unsqueeze(1)
-        logits = dihedral_logits(tile.to("cuda"), model, torch, functional)
-        blend = window[:h, :w]
-        accumulated[region] += logits[:h, :w] * blend
-        weights[region] += blend
-        if i % 16 == 0 or i == len(tiles):
-            print(f"{folder.name}: inferred {i}/{len(tiles)} tiles", flush=True)
+        return normalized_tile(layers[(slice(None), *region)], valid[region])
+
+    def predict(batch):
+        return dihedral_logits(batch.unsqueeze(1) if volumetric else batch, model, functional)
+
+    done = 0
+    for positions, maps in tile_batches(tiles, prepare, predict, torch):
+        for (y, x), logits in zip(positions, maps):
+            region = np.s_[y:y + TILE_SIZE, x:x + TILE_SIZE]
+            h, w = valid[region].shape
+            blend = window[:h, :w]
+            accumulated[region] += logits[:h, :w] * blend
+            weights[region] += blend
+        done += len(positions)
+        print(f"{folder.name}: inferred {done}/{len(tiles)} tiles", flush=True)
     inference_seconds = perf_counter() - inference_start
     if (weights[valid] <= 0).any() or not np.isfinite(accumulated[valid]).all():
         raise RuntimeError("Uncovered valid pixels or nonfinite ink logits")
@@ -356,15 +410,24 @@ def infer_assembly(folder, model, torch, functional):
     residual[valid] = probability[valid] - background[valid] / support[valid]
 
     center = SURFACE_DEPTH // 2
-    texture = masked_clahe(stack[center - 3:center + 4].max(axis=0), valid)
-    raw_panel, probability_range = percentile_image(probability, valid)
-    high_pass, residual_range = percentile_image(residual, valid)
-    sharpened = masked_clahe(high_pass, valid)
-    tifffile.imwrite(folder / "tta_probability.tif", probability)
-    tifffile.imwrite(folder / "high_pass_residual.tif", residual)
     image = folder / "three_panel.png"
-    if not cv2.imwrite(str(image), np.concatenate([texture, raw_panel, sharpened], axis=1)):
-        raise OSError("PNG export failed")
+    def sharpen():
+        high_pass, limits = percentile_image(residual, valid)
+        return masked_clahe(high_pass, valid), limits
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        texture = workers.submit(masked_clahe, stack[center - 3:center + 4].max(axis=0), valid)
+        raw_panel = workers.submit(percentile_image, probability, valid)
+        sharpened = workers.submit(sharpen)
+        files = [workers.submit(tifffile.imwrite, folder / name, values) for name, values in (
+            ("tta_probability.tif", probability), ("high_pass_residual.tif", residual),
+        )]
+        raw, probability_range = raw_panel.result()
+        high, residual_range = sharpened.result()
+        if not cv2.imwrite(str(image), np.concatenate([texture.result(), raw, high], axis=1)):
+            raise OSError("PNG export failed")
+        for file in files:
+            file.result()
     device = torch.cuda.get_device_properties(0)
     return dict(
         id=folder.name,

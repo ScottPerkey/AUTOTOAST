@@ -34,11 +34,34 @@ typedef int (*sheet_load_tiles)(const int *xyz_keys, int count, uint8_t *tiles,
 int sheet_ct_create(const int *bounds, const int *volume, sheet_load_tiles load,
                     void **handle);
 void sheet_ct_free(void *handle);
+int sheet_ct_trim(void *handle);
 int sheet_seed_queries(void *handle, const float *xyz, int count,
                        float *points, float *normals, float *scores);
+int sheet_ct_queries(void *handle, const float *xyz, const float *reference,
+                     int count, float search, float *points, float *normals,
+                     float *scores);
 int sheet_trace_anchors(void *handle, const float *starts, const float *normals,
                         int count, const float *bounds, float *points,
                         float *directions, uint8_t *support, int *lengths);
+/* Boundary peel. One pass updates the supplied mask in place; the caller
+   keeps its largest connected component before requesting the next pass. */
+int sheet_trim_create(const float *xyz, int height, int width, void **handle);
+int sheet_trim_pass(void *handle, uint8_t *mask, int *changed);
+void sheet_trim_free(void *handle);
+typedef struct {
+  int vertices, edges, quads, bad_spacing, bad_jacobian;
+  float min_spacing, max_spacing, min_area, max_cosine;
+} sheet_geometry_metrics;
+int sheet_chart_metrics(const float *xyz, const uint8_t *mask, int h, int w,
+                        float min_spacing, float max_spacing, int masked,
+                        sheet_geometry_metrics *output);
+int sheet_chart_violations(const float *xyz, const uint8_t *mask, int h, int w,
+                           float min_spacing, float max_spacing, float max_cosine,
+                           int orientation_only, uint8_t *output);
+/* Search CT profile peaks. Flags 1 and 2 select the narrow and wide ranges.
+   The output is a signed normal offset or a nonfinite value for a miss. */
+int sheet_composite_shifts(void *handle, const float *xyz, const float *normals,
+                           const uint8_t *flags, int count, int steps, float *shifts);
 /* For marching, bridge_mask flags predicted intervals excluded from mask.
    The welded path accepts a null bridge_mask. */
 int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,

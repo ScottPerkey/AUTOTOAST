@@ -191,18 +191,13 @@ extern "C" int corridor_grid_append(CorridorGrid *g, int count,
 /* Read-only final geometry audit; conservative nearest foreign-triangle
  * distance up to one cell. An unvisited AABB is at least one cell from the
  * query point. */
-__global__ void grid_distance_kernel(CorridorGrid g, int n, int owner) {
-  int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-  if (i >= n)
-    return;
-  const float *p = g.base + 3 * i;
+static __device__ float grid_distance(CorridorGrid g, const float *p, int owner) {
   if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2]) ||
       p[0] < g.origin[0] || p[1] < g.origin[1] || p[2] < g.origin[2] ||
       p[0] >= g.origin[0] + g.nx * g.cell ||
       p[1] >= g.origin[1] + g.ny * g.cell ||
       p[2] >= g.origin[2] + g.nz * g.cell) {
-    g.bound[i] = -FLT_MAX;
-    return;
+    return -FLT_MAX;
   }
   int cx = (int)floorf((p[0] - g.origin[0]) / g.cell),
       cy = (int)floorf((p[1] - g.origin[1]) / g.cell),
@@ -222,8 +217,14 @@ __global__ void grid_distance_kernel(CorridorGrid g, int n, int owner) {
           node = g.node_next[node];
         }
       }
-  g.bound[i] = sqrtf(fmaxf(minimum, 0));
+  return sqrtf(fmaxf(minimum, 0));
 }
+__global__ void grid_distance_kernel(CorridorGrid g, int n, int owner) {
+  int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < n)
+    g.bound[i] = grid_distance(g,g.base+3*i,owner);
+}
+
 extern "C" int corridor_grid_distance(CorridorGrid *g, int count,
                                       const float *points, int owner,
                                       float *distance) {
@@ -241,4 +242,74 @@ extern "C" int corridor_grid_distance(CorridorGrid *g, int count,
     return (int)e;
   return (int)hipMemcpy(distance, g->bound, (size_t)count * 4,
                         hipMemcpyDeviceToHost);
+}
+
+static __global__ void grid_triangle_min(CorridorGrid g, const float *tri, int count,
+                                          int owner, float *bounds) {
+  int lane = threadIdx.x, id = blockIdx.x*blockDim.x+lane;
+  __shared__ float scratch[256];
+  const float *t = tri+9*(size_t)min(id,count-1);
+  float edge = 0;
+  if (id < count) {
+    for (int j = 0; j < 3; ++j) {
+      const float *a = t+3*j, *b = t+3*((j+1)%3);
+      float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
+      edge = fmaxf(edge,sqrtf(__fadd_rn(__fadd_rn(x*x,y*y),z*z)));
+    }
+  }
+  scratch[lane] = edge;
+  __syncthreads();
+  for (int stride = 128; stride; stride /= 2) {
+    if (lane < stride) scratch[lane] = fmaxf(scratch[lane],scratch[lane+stride]);
+    __syncthreads();
+  }
+  int subdivisions = max(1,(int)ceil((double)scratch[0]/0.75));
+  __syncthreads();
+  if (subdivisions > 64) {
+    if (!lane) bounds[blockIdx.x] = -INFINITY;
+    return;
+  }
+  float minimum = INFINITY;
+  if (id < count) {
+    for (int u = 0; u <= subdivisions; ++u)
+      for (int v = 0; v <= subdivisions-u; ++v) {
+        float p[3];
+        for (int k = 0; k < 3; ++k)
+          p[k] = (float)((double)t[k]+((double)u/subdivisions)*(t[3+k]-t[k])
+                                      +((double)v/subdivisions)*(t[6+k]-t[k]));
+        minimum = fminf(minimum,grid_distance(g,p,owner));
+      }
+    minimum = (minimum-edge/subdivisions)-0.002f;
+  }
+  scratch[lane] = minimum;
+  __syncthreads();
+  for (int stride = 128; stride; stride /= 2) {
+    if (lane < stride) scratch[lane] = fminf(scratch[lane],scratch[lane+stride]);
+    __syncthreads();
+  }
+  if (!lane) bounds[blockIdx.x] = scratch[0];
+}
+
+extern "C" int corridor_grid_triangle_min(CorridorGrid *g, const float *triangles,
+                                           int count, int owner, float *minimum) {
+  if (!g || !triangles || !minimum || count < 1 ||
+      count > g->triangle_capacity-g->triangle_count) return -1;
+  // The space reserved for triangles from the candidate sheet is still empty.
+  float *input = g->triangles+9*(size_t)g->triangle_count;
+  hipError_t e = hipMemcpy(input,triangles,(size_t)count*9*sizeof(float),hipMemcpyHostToDevice);
+  if (e != hipSuccess) return (int)e;
+  float values[4096];
+  int block_limit = min(g->point_capacity,4096);
+  *minimum = INFINITY;
+  for (int start = 0; start < count;) {
+    int n = min(count-start,block_limit*256), blocks = (n-1)/256+1;
+    grid_triangle_min<<<blocks,256>>>(*g,input+9*(size_t)start,n,owner,g->bound);
+    e = hipGetLastError();
+    if (e != hipSuccess) return (int)e;
+    e = hipMemcpy(values,g->bound,blocks*sizeof(float),hipMemcpyDeviceToHost);
+    if (e != hipSuccess) return (int)e;
+    for (int i = 0; i < blocks; ++i) *minimum = fminf(*minimum,values[i]);
+    start += n;
+  }
+  return 0;
 }

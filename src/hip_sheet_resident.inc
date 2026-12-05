@@ -10,36 +10,33 @@ struct TileDirectory {
 enum { tile_w = 84, tile_h = 84, tile_d = 52,
        tile_bytes = tile_w * tile_h * tile_d, slab_tiles = 32 };
 
-static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
-                                       float search, float3 &snapped,
-                                       float3 &normal, float &strength,
-                                       float min_alignment = 0, bool *fault = nullptr) {
-  snapped = p;
-  normal = n;
-  strength = 0;
+static __device__ const uint8_t *resident_tile(TileDirectory ct, float3 p, float3 &origin,
+                                              uint8_t &available, bool *fault = nullptr) {
   // Samples outside the configured chart region cannot become valid front
   // vertices. In particular, dead endpoints may continue to drift there.
   if (!(p.x >= ct.low.x && p.y >= ct.low.y && p.z >= ct.low.z &&
         p.x < ct.high.x && p.y < ct.high.y && p.z < ct.high.z))
-    return;
-  if (!(p.x >= 10 && p.y >= 10 && p.z >= 10 &&
-        p.x < ct.volume.x-10 && p.y < ct.volume.y-10 && p.z < ct.volume.z-10))
-    return;
+    return nullptr;
   int x = (int)(p.x / 64), y = (int)(p.y / 64), z = (int)(p.z / 32);
   int ix = x-ct.first.x, iy = y-ct.first.y, iz = z-ct.first.z;
   if (ix < 0 || iy < 0 || iz < 0 ||
-      ix >= ct.shape.x || iy >= ct.shape.y || iz >= ct.shape.z) return;
+      ix >= ct.shape.x || iy >= ct.shape.y || iz >= ct.shape.z) return nullptr;
   int id = (iz*ct.shape.y+iy)*ct.shape.x+ix;
   int slot = atomicAdd(ct.index+id, 0);
   if (slot < 0) {
     if (fault) *fault = true;
     if (slot == -1 && atomicCAS(ct.index+id, -1, -2) == -1)
       ct.requests[atomicAdd(ct.missing, 1)] = id;
-    return;
+    return nullptr;
   }
-  const uint8_t *tile = ct.slabs[slot/slab_tiles] + (slot%slab_tiles)*tile_bytes;
-  float3 origin = make_float3(x*64-10, y*64-10, z*32-10);
-  uint8_t available = ct.availability[id];
+  origin = make_float3(x*64-10, y*64-10, z*32-10);
+  available = ct.availability[id];
+  return ct.slabs[slot/slab_tiles] + (slot%slab_tiles)*tile_bytes;
+}
+
+
+static __device__ bool resident_footprint(float3 p, float3 origin, uint8_t available,
+                                          float search) {
   if (available != 255) {
     // An unused corner of a haloed tile can lie outside the cached CT.
     // Guard the complete tensor and interpolation footprint.
@@ -50,9 +47,29 @@ static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
       for (int iy = (int)(p.y-radius)/128; iy <= ((int)(p.y+radius)+1)/128; ++iy)
         for (int ix = (int)(p.x-radius)/128; ix <= ((int)(p.x+radius)+1)/128; ++ix)
           if (!(available & (1 << (4*(iz-z0)+2*(iy-y0)+ix-x0)))) {
-            strength = -1;
-            return;
+            return false;
           }
+  }
+  return true;
+}
+
+static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
+                                       float search, float3 &snapped,
+                                       float3 &normal, float &strength,
+                                       float min_alignment = 0, bool *fault = nullptr) {
+  snapped = p;
+  normal = n;
+  strength = 0;
+  if (!(p.x >= 10 && p.y >= 10 && p.z >= 10 &&
+        p.x < ct.volume.x-10 && p.y < ct.volume.y-10 && p.z < ct.volume.z-10))
+    return;
+  float3 origin;
+  uint8_t available;
+  const uint8_t *tile = resident_tile(ct,p,origin,available,fault);
+  if (!tile) return;
+  if (!resident_footprint(p,origin,available,search)) {
+    strength = -1;
+    return;
   }
   find_ridge(tile,tile_d,tile_h,tile_w,add(p,mul(origin,-1)),n,search,
              snapped,normal,strength,min_alignment);
@@ -88,6 +105,10 @@ struct ResidentCT {
   ResidentBuffer<int> index, requests, missing;
   ResidentBuffer<uint8_t> availability, pending_availability;
   ResidentBuffer<uint8_t *> slab_directory;
+  ResidentBuffer<float3> query, reference, query_points, query_normals;
+  ResidentBuffer<float> query_scores;
+  ResidentBuffer<const uint8_t *> query_tiles;
+  int query_capacity = 0;
   std::vector<uint8_t *> slabs;
   std::vector<int> ids;
   uint8_t *staging = nullptr;
@@ -143,12 +164,39 @@ struct ResidentCT {
     return hipMemset(index.data, 0xff, (size_t)capacity*sizeof(int));
   }
 
+  hipError_t reserve_queries(int count) {
+    if (count <= query_capacity) return hipSuccess;
+    if (query_capacity) {
+      RES_TRY(hipFree(query.data)); query.data = nullptr;
+      RES_TRY(hipFree(reference.data)); reference.data = nullptr;
+      RES_TRY(hipFree(query_points.data)); query_points.data = nullptr;
+      RES_TRY(hipFree(query_normals.data)); query_normals.data = nullptr;
+      RES_TRY(hipFree(query_scores.data)); query_scores.data = nullptr;
+      RES_TRY(hipFree(query_tiles.data)); query_tiles.data = nullptr;
+      query_capacity = 0;
+    }
+    RES_TRY(query.alloc(count));
+    RES_TRY(reference.alloc(count));
+    RES_TRY(query_points.alloc(count));
+    RES_TRY(query_normals.alloc(count));
+    RES_TRY(query_scores.alloc(count));
+    RES_TRY(query_tiles.alloc(count));
+    query_capacity = count;
+    return hipSuccess;
+  }
+
   hipError_t service(int count) {
     if (!count) return hipSuccess;
     if (count < 0 || count > capacity-used) return hipErrorInvalidValue;
     ids.resize(count);
     std::vector<uint8_t> available(count);
     RES_TRY(requests.download(ids.data(), count));
+    // Adjacent haloed tiles share native chunks. Service larger fault batches
+    // in CT order so those chunks stay hot in the reader's bounded LRU.
+    if (count > slab_tiles) {
+      std::sort(ids.begin(),ids.end());
+      RES_TRY(requests.upload(ids.data(),count));
+    }
     int keys[3*slab_tiles];
     if (!staging) RES_TRY(hipHostMalloc(&staging, (size_t)slab_tiles*tile_bytes));
     int first_slot = used;
@@ -194,8 +242,13 @@ extern "C" int sheet_ct_create(const int *bounds, const int *volume,
 
 extern "C" void sheet_ct_free(void *handle) { delete (ResidentCT *)handle; }
 
-static __global__ void query_resident(TileDirectory ct, const float3 *xyz, int count,
-                                       float3 *points, float3 *normals, float *scores) {
+extern "C" int sheet_ct_trim(void *handle) {
+  if (!handle) return hipErrorInvalidValue;
+  return ((ResidentCT *)handle)->trim_for_next_chart();
+}
+
+static __global__ void seed_query_resident(TileDirectory ct, const float3 *xyz, int count,
+                                          float3 *points, float3 *normals, float *scores) {
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= count || scores[i] >= 0) return;
   bool fault = false;
@@ -204,29 +257,75 @@ static __global__ void query_resident(TileDirectory ct, const float3 *xyz, int c
   scores[i] = fault ? -1.f : fmaxf(0.f,strength);
 }
 
-extern "C" int sheet_seed_queries(void *handle, const float *xyz, int count,
-                                   float *points, float *normals, float *scores) {
+static __global__ void localize_ridge_queries(TileDirectory ct, const float3 *xyz,
+                                              int count, float search, float3 *local,
+                                              const uint8_t **tiles) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= count) return;
+  float3 p = xyz[i], origin;
+  uint8_t available;
+  const uint8_t *tile = nullptr;
+  if (p.x >= 10 && p.y >= 10 && p.z >= 10 &&
+      p.x < ct.volume.x-10 && p.y < ct.volume.y-10 && p.z < ct.volume.z-10)
+    tile = resident_tile(ct,p,origin,available);
+  if (tile && !resident_footprint(p,origin,available,search)) tile = nullptr;
+  local[i] = tile ? add(p,mul(origin,-1)) : p;
+  tiles[i] = tile;
+}
+
+static __global__ void restore_ridge_world(const float3 *world, float3 *local,
+                                          const uint8_t *const *tiles, int count) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= count || !tiles[i]) return;
+  float3 p = world[i];
+  float3 origin = make_float3((int)(p.x/64)*64-10,(int)(p.y/64)*64-10,(int)(p.z/32)*32-10);
+  local[i] = add(local[i],origin);
+}
+
+extern "C" int sheet_ct_queries(void *handle, const float *xyz, const float *reference,
+                                 int count, float search, float *points, float *normals,
+                                 float *scores) {
   if (!handle || count < 1) return hipErrorInvalidValue;
   auto &ct = *(ResidentCT *)handle;
-  ResidentBuffer<float3> query, point, normal;
-  ResidentBuffer<float> score;
-  RES_TRY(query.alloc(count));
-  RES_TRY(query.upload((const float3 *)xyz,count));
-  RES_TRY(point.alloc(count));
-  RES_TRY(normal.alloc(count));
-  RES_TRY(score.alloc(count));
-  RES_TRY(hipMemsetAsync(score.data,0xff,count*sizeof(float)));
-  int missing;
-  // The initial NaN marks unprocessed queries, and a fault leaves a negative score.
-  do {
-    query_resident<<<(count-1)/128+1,128>>>(ct.device,query.data,count,point.data,normal.data,score.data);
+  RES_TRY(ct.reserve_queries(count));
+  RES_TRY(ct.query.upload((const float3 *)xyz,count));
+  if (reference) RES_TRY(ct.reference.upload((const float3 *)reference,count));
+  int blocks = (count-1)/128+1, missing;
+  if (reference) {
+    // Use the same ridge kernel as the nonresident field. Materialize the
+    // local snap before adding the origin, as the original wrapper does.
+    do {
+      localize_ridge_queries<<<blocks,128>>>(ct.device,ct.query.data,count,search,
+                                             ct.query_points.data,ct.query_tiles.data);
+      RES_TRY(hipGetLastError());
+      RES_TRY(ct.missing.download(&missing,1));
+      RES_TRY(ct.service(missing));
+    } while (missing);
+    ridge_kernel<<<blocks,128>>>(nullptr,tile_d,tile_h,tile_w,nullptr,ct.query_points.data,
+        ct.reference.data,count,search,ct.query_points.data,ct.query_normals.data,
+        ct.query_scores.data,ct.query_tiles.data);
     RES_TRY(hipGetLastError());
-    RES_TRY(ct.missing.download(&missing,1));
-    RES_TRY(ct.service(missing));
-  } while (missing);
-  RES_TRY(point.download((float3 *)points,count));
-  RES_TRY(normal.download((float3 *)normals,count));
-  return score.download(scores,count);
+    restore_ridge_world<<<blocks,128>>>(ct.query.data,ct.query_points.data,ct.query_tiles.data,count);
+    RES_TRY(hipGetLastError());
+  } else {
+    // The initial NaN marks unprocessed queries; a fault leaves a negative score.
+    RES_TRY(hipMemsetAsync(ct.query_scores.data,0xff,count*sizeof(float)));
+    do {
+      seed_query_resident<<<blocks,128>>>(ct.device,ct.query.data,count,
+          ct.query_points.data,ct.query_normals.data,ct.query_scores.data);
+      RES_TRY(hipGetLastError());
+      RES_TRY(ct.missing.download(&missing,1));
+      RES_TRY(ct.service(missing));
+    } while (missing);
+  }
+  RES_TRY(ct.query_points.download((float3 *)points,count));
+  RES_TRY(ct.query_normals.download((float3 *)normals,count));
+  return ct.query_scores.download(scores,count);
+}
+
+extern "C" int sheet_seed_queries(void *handle, const float *xyz, int count,
+                                   float *points, float *normals, float *scores) {
+  return sheet_ct_queries(handle,xyz,nullptr,count,3,points,normals,scores);
 }
 
 enum { anchor_samples = 512 };

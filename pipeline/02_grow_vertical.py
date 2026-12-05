@@ -222,12 +222,8 @@ class Corridor:
             C.c_void_p,
             C.c_void_p,
         ]
-        self.lib.corridor_grid_distance.argtypes = [
-            C.c_void_p,
-            C.c_int,
-            C.c_void_p,
-            C.c_int,
-            C.c_void_p,
+        self.lib.corridor_grid_triangle_min.argtypes = [
+            C.c_void_p, C.c_void_p, C.c_int, C.c_int, C.POINTER(C.c_float),
         ]
         xy, zb = cfg["xy_bounds"], cfg["z_bounds"]
         origin = np.array([xy[0] - 64, xy[1] - 64, zb[0] - 64], np.float32)
@@ -257,49 +253,16 @@ class Corridor:
                 )
             )
 
-    def distances(self, xyz, owner):
-        points = np.ascontiguousarray(xyz, np.float32).reshape(-1, 3)
-        result = np.empty(len(points), np.float32)
-        for start in range(0, len(points), 4096):
-            p = np.ascontiguousarray(points[start : start + 4096])
-            d = np.empty(len(p), np.float32)
-            check(
-                self.lib.corridor_grid_distance(
-                    self.handle, len(p), ptr(p), owner, ptr(d)
-                )
-            )
-            result[start : start + len(p)] = d
-        return result.reshape(xyz.shape[:-1])
+    def minimum_triangle_bound(self, triangles, owner):
+        """Subtract the barycentric net covering radius on the GPU."""
+        bound = C.c_float()
+        check(self.lib.corridor_grid_triangle_min(
+            self.handle, ptr(triangles), len(triangles), owner, C.byref(bound),
+        ))
+        if np.isneginf(bound.value):
+            raise ValueError("Malformed chart: triangle edge exceeds 48 voxels")
+        return bound.value
 
-    def triangle_bounds(self, tri, owner):
-        """Conservative continuous-triangle clearance from a barycentric net.
-
-        Every triangle point is within max_edge/subdivisions of a net point.
-        Subtract that radius from the GPU distance lower bound, then test 4.5.
-        """
-        result = np.empty(len(tri), np.float32)
-        for start in range(0, len(tri), 256):
-            part = tri[start : start + 256]
-            edges = np.linalg.norm(part - np.roll(part, 1, axis=1), axis=-1).max(axis=1)
-            count = max(1, int(np.ceil(edges.max() / 0.75)))
-            if count > 64:
-                raise ValueError("Malformed chart: triangle edge exceeds 48 voxels")
-            uv = np.array(
-                [
-                    (i / count, j / count)
-                    for i in range(count + 1)
-                    for j in range(count + 1 - i)
-                ]
-            )
-            points = (
-                part[:, None, 0]
-                + uv[None, :, 0, None] * (part[:, None, 1] - part[:, None, 0])
-                + uv[None, :, 1, None] * (part[:, None, 2] - part[:, None, 0])
-            )
-            result[start : start + len(part)] = (
-                self.distances(points, owner).min(axis=1) - edges / count - 0.002
-            )
-        return result
 
 def in_bounds(xyz, cfg):
     x0, y0, x1, y1 = cfg["xy_bounds"]
@@ -364,9 +327,17 @@ def ridge_front(field, base, normal, direction, length, search, front_spacing, t
 
 
 def grow(reader, seeds, cfg, folder):
-    field = S.RidgeField(reader)
+    volume = reader.shape[::-1]
+    lib = library("libhip_sheet_geometry.so")
+    loader = S.TileLoader(S.RidgeField(reader))
+    with S.ResidentCT(lib, loader, [0, 0, 0, *volume], volume) as field:
+        return grow_ribbons(field, seeds, cfg, folder)
+
+
+def grow_ribbons(field, seeds, cfg, folder):
     sheets = []
     for owner, seed in enumerate(seeds):
+        field.trim()
         base = np.asarray(seed["xyz"], np.float32)
         normal = unit(np.asarray(seed["normals"], np.float32))
         base_valid = in_bounds(base, cfg)

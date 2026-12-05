@@ -1,4 +1,5 @@
 #include "hip_sheet_geometry.h"
+#include <algorithm>
 #include <hip/hip_runtime.h>
 #include <math.h>
 #include <memory>
@@ -150,7 +151,7 @@ static __global__ void ridge_kernel(const uint8_t *tiles, int d, int h, int w,
                                     const int *ids, const float3 *xyz,
                                     const float3 *ref, int count, float search,
                                     float3 *snapped, float3 *normals,
-                                    float *strength) {
+                                    float *strength, const uint8_t *const *tile_pointers) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count)
     return;
@@ -158,9 +159,10 @@ static __global__ void ridge_kernel(const uint8_t *tiles, int d, int h, int w,
   snapped[i] = p;
   normals[i] = old;
   strength[i] = 0;
-  if (ids[i] >= 0)
-    find_ridge(tiles + (size_t)ids[i] * d * h * w, d, h, w, p, old,
-               search, snapped[i], normals[i], strength[i]);
+  const uint8_t *tile = tile_pointers ? tile_pointers[i] :
+                         ids[i] >= 0 ? tiles + (size_t)ids[i] * d * h * w : nullptr;
+  if (tile)
+    find_ridge(tile,d,h,w,p,old,search,snapped[i],normals[i],strength[i]);
 }
 
 #define HIP_TRY(call)                                                          \
@@ -196,7 +198,7 @@ extern "C" int sheet_ridges(const uint8_t *tiles, int tile_count, int d, int h,
   HIP_TRY(hipMalloc((void **)&n, bytes));
   HIP_TRY(hipMalloc((void **)&score, (size_t)count * sizeof(float)));
   ridge_kernel<<<(count + 127) / 128, 128>>>(ct, d, h, w, index, points, ref,
-                                             count, search, out, n, score);
+                                             count, search, out, n, score, nullptr);
   HIP_TRY(hipGetLastError());
   HIP_TRY(hipMemcpy(snapped, out, bytes, hipMemcpyDeviceToHost));
   HIP_TRY(hipMemcpy(normals, n, bytes, hipMemcpyDeviceToHost));
@@ -542,3 +544,5 @@ done:
 }
 
 #include "hip_sheet_resident.inc"
+#include "hip_sheet_trim.inc"
+#include "hip_composite_snap.inc"

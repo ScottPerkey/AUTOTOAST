@@ -421,6 +421,8 @@ class ResidentCT:
         self.lib.sheet_ct_create.argtypes = [p, p, TileLoader.signature, C.POINTER(p)]
         self.lib.sheet_ct_free.argtypes = [p]
         self.lib.sheet_ct_free.restype = None
+        self.lib.sheet_ct_trim.argtypes = [p]
+        self.lib.sheet_ct_queries.argtypes = [p, p, p, C.c_int, C.c_float, p, p, p]
         bounds = np.asarray(bounds, np.int32)
         volume = np.asarray(shape, np.int32)
         check(self.lib.sheet_ct_create(
@@ -430,6 +432,21 @@ class ResidentCT:
 
     def __enter__(self):
         return self
+
+    def trim(self):
+        self.loader.check(self.lib.sheet_ct_trim(self.handle))
+
+    def query(self, xyz, reference, search):
+        xyz = np.ascontiguousarray(xyz, np.float32)
+        reference = np.ascontiguousarray(reference, np.float32)
+        points, normals = np.empty_like(xyz), np.empty_like(xyz)
+        scores = np.empty(len(xyz), np.float32)
+        if len(xyz):
+            self.loader.check(self.lib.sheet_ct_queries(
+                self.handle, ptr(xyz), ptr(reference), len(xyz), search,
+                ptr(points), ptr(normals), ptr(scores),
+            ))
+        return points, normals, scores
 
     def __exit__(self, *_):
         self.lib.sheet_ct_free(self.handle)

@@ -1046,3 +1046,98 @@ planar and cylindrical UV fits. The cylindrical grid matched CPU
 coverage and source ownership with a maximum XYZ component difference
 of 0.00244140625 voxels. The native build, Python compilation and nested
 NumPy scalar serialization passed.
+
+GFX1201 CACHED PIPELINE AUDIT
+----------------------------
+
+The baseline is 92e37a3. Runs used the RX 9070 (gfx1201, 16 GB), the
+vesuvius-rocm interpreter, one OpenBLAS thread, and the unchanged offline
+CT cache. Stages 1 through 3 used z6000_8048_y4800_7800_x7500_10500.
+Stage 2 used the same saved seeds and Stage 3 used the same six saved
+vertical charts. Stage 4 used the same fixed 767 x 1526 assembly in both
+runs. Stage 5 used all 36 patch windows and 178 certified charts in
+outputs/recto_15mm_verify with the ordinary export path and inference.
+
+Wall time covers the stage main under cProfile. Stage 4 adds sampler
+subprocess wall time. Stage 5 includes its worker subprocesses. The
+Stage 3 and Stage 5 after runs also collected flamegraphs with py-spy.
+The timed paths use sheet geometry in Stages 1 through 3 and 5, the
+corridor grid in Stage 3, the volume sampler in Stage 4 and the stitch
+library in Stage 5. The standalone fitter and circumferential expander
+remain available as separate interfaces.
+
+Stage and workload                  Before (s)    After (s)     Speedup
+01 Seed search and anchors            3.913139     2.966233     1.319x
+02 Vertical growth                   27.872982    17.650085     1.579x
+03 Expansion and certification       55.016392    41.585491     1.323x
+04 Assembly sampling and render      28.750662    28.097517     1.023x
+05 Offline 36-window stitch          90.484257    59.014236     1.533x
+
+Stage 1 reads native uint8 Zarr chunks with compressor=null. Blosc
+decompression took zero seconds. Filesystem read calls occupied
+1.574427 s before and 1.351789 s after, counting overlapping reads once.
+Batched read_many calls occupied 2.838565 s before and 2.393279 s after.
+Those spans include the filesystem reads, chunk integrity checks and
+ROI copies. Sorting large tile requests reduced raw chunk reads from
+6,927 to 5,605.
+Both runs selected identical seed chains and downloaded zero chunks.
+
+Stage 2 reused CT tiles in VRAM and ran ridge queries through the same
+HIP kernel as the baseline. The production predictor, row
+reparameterization and normal transport remain on the CPU. The
+experimental all-HIP march changed ribbon lengths and was dropped.
+The retained path reproduced all 18 XYZ, normal and mask arrays exactly.
+
+Stage 3 marched and relaxed in 33.050200 s, peeled boundaries in
+1.795904 s and certified inter-sheet clearance in 0.734632 s.
+The HIP boundary and audit code evaluates spacing, orientation and UV
+cosine. The clearance kernel generates the barycentric samples and
+reduces the foreign-owner grid distances. The hole queries reuse the
+resident CT directory. The window-level reuse of published certificates
+continues to apply. ARAP and expansion remain the largest cost.
+
+Stage 4 sampling took 5.401 s before and 5.355 s after. The TTA tile
+loop fell from 9.332988 s to 8.253546 s across 21 tiles and 84 views.
+The production model uses eight-tile BF16 batches, CPU tile
+prefetch, and parallel TIFF/CLAHE preparation. The fixed assembly had
+byte-identical TIFFs across all 65 layers. Maximum absolute probability
+and residual differences were 0.000307202 and 0.000306368, respectively.
+The 16-tile trial was stopped after about one minute without a completed
+batch on this checkpoint and runtime.
+
+Stage 5 after phase                    Wall seconds
+Registration and gap discovery         14.323869
+Merge selected component               5.607709
+UV parameterization and grid           0.955459
+Composite CT ridge projection          2.909199
+Whole-assembly native ARAP call        3.985515
+Sampling and inference subprocesses    29.245144
+OBJ formatting and write               7.760465
+
+Stage 5 retains HIP indexes across repeated rim queries and clips search
+neighbors to the original pair bounds on the GPU. The composite CT
+projection and geometry tests also run on HIP. Chart bounds load in
+parallel and OBJ export overlaps the sampler and inference. The
+registration graph and morphology still use host orchestration.
+
+Both Stage 5 runs found 91 overlaps, 43 gap bridges and 90 connected
+components. The selected eight-chart component had 5,931,453 merged
+samples and 764,104 projected grid vertices. Both assemblies exported at
+767 x 1526 pixels. The Stage 3 and 5 end-to-end comparisons failed the
+requested 0.001-voxel maximum tolerance. Stage 3 reached
+1.154297 voxels on common valid vertices. The Stage 5 maximum was
+0.034180 voxels. Thirty Stage 5 vertices changed mask membership and
+the re-stitched ink probabilities differed by up to 0.902791.
+Two unmodified 92e37a3 runs also differed, reaching 2.630859 voxels
+on Stage 3 and 0.035156 voxels on Stage 5. Both Stage 3 runs certified
+all six charts. On fixed inputs, HIP and CPU certificate metrics
+agreed within 0.001, and the reused and rebuilt rim indexes returned
+identical matches. The two charts with the largest Stage 3 mask
+differences also produced identical boundary masks when HIP and CPU
+trimmed the same full ARAP result. All 65 TIFFs and the two finite
+masked inference maps decoded for each Stage 5 export. A smaller
+cached window completed Stages 1 through 4 through the pipeline CLI.
+
+The requested Stage 3 and Stage 5 times remain unmet. The CT cache
+manifest SHA-256 was unchanged. Local phase timings, cProfile data,
+host flamegraphs and parity results are under outputs/.gfx1201-audit-ti1Btf.

@@ -8,7 +8,7 @@ build:
 	mkdir -p $@
 build/libfused_branch_adam_profile6.so: src/hip_fused_fitter.hip include/hip_fused_fitter.h | build
 	$(HIPCC) $(CPPFLAGS) $(HIPFLAGS) $< -o $@
-build/libhip_sheet_geometry.so: src/hip_sheet_resident.inc
+build/libhip_sheet_geometry.so: src/hip_sheet_resident.inc src/hip_sheet_trim.inc src/hip_composite_snap.inc
 build/libhip_stitch.so: src/hip_stitch_uv.inc src/hip_stitch_cloud.inc
 build/libhip_%.so: src/hip_%.hip include/hip_%.h | build
 	$(HIPCC) $(CPPFLAGS) $(HIPFLAGS) $< -o $@

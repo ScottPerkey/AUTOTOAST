@@ -367,39 +367,26 @@ Cache integrity errors still propagate.
    incident triangle normal near boundaries. Apply the same tests within
    and across XY and Z windows. Preserve the mean signed dot product to
    determine relative normal polarity on every link.
-3. Calibrate the two native chart axes using their median 3D neighbor
-   spacing. Fit robust rigid 2D transforms as the initial registrations.
-   Detect cross-Z links from the source run bounds. For each direction,
-   select one exact nearest-triangle UV correspondence per 16-voxel cell
-   from pairs that meet the distance and signed-normal thresholds. Fit a
-   SciPy RBFInterpolator with the thin-plate-spline kernel. Fit the spline
-   to residuals from a regularized affine continuation and anchor distant
-   boundary knots to that continuation. Apply a Gaussian weight to the
-   full displacement from the rigid transform, using the Euclidean distance
-   to the nearest accepted overlap correspondence and a standard deviation
-   of 120 assembly UV pixels. Compose the cross-Z maps along the strongest
-   links toward the root chart and lift the four-pixel warp samples to
-   native vertices.
-   Same-window components retain rigid orientation and translation
-   synchronization. Reject inconsistent normal polarity around cycles.
-   HIP rasterizes the certified triangles at two native voxels per UV
-   pixel (4.798 micrometers), returning barycentric XYZ and triangle normals.
-4. Compute each chart's Euclidean distance to its invalid raster boundary,
-   including holes and the padded outer edge. Blend XYZ and polarity-aligned
-   normals across the full overlap with each chart's squared distance divided
-   by the sum of squared distances at that pixel. Normalize the blended
-   normals to unit length. Within-chart layer conflicts have no weight.
-   Record inter-chart conflicts for seam diagnostics and exclude them from
-   pinhole filling. Use the greatest interior distance to attribute retained
-   pixels to source charts. The mesh audit checks XYZ across seams.
-5. For a multi-chart composite, extend a band 20 four-connected UV steps
-   from overlap rims and source ownership boundaries. Run 20 damped Jacobi
-   iterations on the valid vertices in the band. Project each vertex's mean neighbor
-   displacement onto its tangent plane using the blended unit normal.
-   Vertices beyond the band anchor the diffusion into the chart interiors.
-   Search along the composite unit normals for supported CT ridges before
-   ARAP. Interpolate the native CT tiles, score local contrast peaks with
-   a displacement penalty, and refine the winning offset along the same
+3. Form connected components using the XYZ overlap graph and propagate the
+   relative normal signs. Reject inconsistent polarity around cycles.
+   Collect certified XYZ samples and aligned unit normals in CT voxel space.
+   Compute each sample's Euclidean distance to its source mask boundary,
+   including holes and the outer rim. Where samples from different charts
+   lie within 1.5 voxels, favor the sample with higher interior clearance.
+4. Derive a fresh orthonormal PCA frame from the merged XYZ cloud and
+   orient it using the source normals. Fit a transverse circle about the
+   longitudinal PCA axis. Use cylindrical arc length when radial directions
+   align better with observed normals and an angular gap permits the unwrap.
+   Otherwise use the planar PCA coordinates. Sample the coordinates on a
+   uniform grid at two voxels per pixel (4.798 micrometers) and use proximity
+   to the merged samples to define the union mask. Fit weighted local affine
+   XYZ and normal fields at eight-pixel intervals, then evaluate them with
+   cubic interpolation on the export grid. Each component has one smooth
+   interpolant across all source charts. The nearest merged sample attributes
+   each covered pixel for reporting.
+5. Normalize the interpolated normals and search along them for supported
+   CT ridges. Interpolate the native CT tiles, score local contrast peaks
+   with a displacement penalty and refine the winning offset along the same
    normal. Search within six voxels at defective vertices and within
    three-quarters of a voxel at sound vertices. Require cached support
    for the peak and its two neighboring samples. Roll back moves around
@@ -407,8 +394,10 @@ Cache integrity errors still propagate.
 6. Run resident HIP ARAP over the whole composite at strides 8, 4, 2 and 1,
    with tangent projection and local CT ridge snapping. Backtrack new metric
    or ROI defects. Native nine-color pruning removes spacing, shear and
-   orientation defects while preserving the connectivity of retained vertices. The
-   pinhole pass proposes enclosed vertices that restore one to four quads.
+   orientation defects while preserving vertex connectivity. If a defective
+   articulation survives pruning, remove unresolved defects and keep the
+   largest edge-connected quad component. The pinhole pass proposes enclosed
+   vertices that restore one to four quads.
    Check the proposals against CT. Divide the final valid vertex count by
    the projected valid union count before cleanup and require at least 85%.
    Require one edge-connected triangle mesh, positive local Jacobians, spacing
@@ -416,8 +405,9 @@ Cache integrity errors still propagate.
    Align final mesh normals to the source polarity before recto sampling.
 7. Evaluate all linked cross-Z components and prefer a passing cross-Z
    component for export. Within that priority, select by retained UV pixels.
-   Same-window components can skip relaxation if their projected support
-   and possible pinhole fills cannot exceed the leading candidate. Crop to the retained mask. Measure
+   Skip same-window candidates after a passing cross-Z result. For other
+   candidates, skip relaxation when projected support and possible pinhole
+   fills cannot exceed the leading result. Crop to the retained mask. Measure
    the longest uninterrupted XYZ arc along each UV axis by summing
    consecutive distances and multiplying by the
    native voxel pitch. With --require-full-sheet, both axes must reach 1800
@@ -531,10 +521,12 @@ hip_surface_sampler.hip
   side b=±1 evaluate 22 trilinear samples at P+b*(i-2)*0.25*n.
   The outward drop at grid center i is sample[i]-sample[i+4],
   corresponding to shoulders at ±0.5 voxel around the face candidate.
-  Find the strongest positive drop at i=1..16. Refine its index by
+  Find the strongest drop at i=1..16. HIP and the CPU reference treat a
+  drop of at most 1e-9 as flat and select the first candidate within 1e-9
+  of a stronger peak. Refine its index by
   0.5*(D[i-1]-D[i+1])/(D[i-1]-2D[i]+D[i+1]), clamped to ±0.5 index
   units when the curvature is less than -1e-6. The returned center is
-  b*0.25*(i+refinement), or zero if there is no positive drop.
+  b*0.25*(i+refinement), or zero for a flat profile.
 - trilinear_depth_stack_kernel runs one thread per (u,v,depth).
   Let q=P+(d+center)*n where unshifted sampling uses center zero.
   Write q=floor(q)+f. Each corner (i,j,k) has product weight
@@ -846,3 +838,28 @@ PNG, counted 426,776 OBJ vertices and 777,178 faces, and read all 65 TIFFs
 at 765 x 1131. Python compilation passed. Synthetic checks covered
 tangent diffusion beyond the overlap rim, fixed outer anchors,
 normal-only snapping and partial CT cache coverage.
+
+GFX1201 DIRECT XYZ MERGE VERIFICATION
+------------------------------------
+
+The offline Stage 5 run discovered 93 certified charts in all 20 cached
+patch directories, found 21 overlap links and formed 73 components. The
+cross-Z link joins [9072,11120) and [10096,12144). The merge kept 3,900,445
+of 4,093,467 source samples after clearance-ordered deduplication within
+1.5 voxels. Its cylindrical grid had 722,122 supported vertices at
+4.798 micrometers per pixel. Cached CT supported 207,227 pre-ARAP snaps.
+
+Whole-assembly HIP ARAP ran at strides 8, 4, 2 and 1. The accepted
+backtracked update used a fraction of 0.125. Cleanup retained 89.60% of
+the union before pinhole fills and exported 647,206 vertices (89.63%)
+after 193 CT-supported fills. Median spacing across adjacent vertices
+with different source labels was 2.154 voxels after the pre-ARAP ridge
+snap and 2.141 voxels at export. The retained mesh has positive local
+Jacobians, spacing from 1.189 to 3.700 voxels and a maximum absolute UV
+cosine of 0.349997.
+
+Verification confirmed that both Z windows contribute vertices to
+assembly_0001. It counted 1,221,568 OBJ faces, decoded all 65 TIFFs at
+795 x 1523 and read the 2385 x 1523 three-panel PNG. The CT cache manifest
+hash matched before and after the run. Python compilation, the HIP sampler
+build and the CPU/HIP benchmark on eight assembly tiles passed.

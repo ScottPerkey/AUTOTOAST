@@ -11,7 +11,7 @@ import subprocess
 
 import numpy as np
 from scipy import ndimage as ndi
-from scipy.interpolate import RBFInterpolator
+from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from run_pipeline import (
@@ -26,8 +26,10 @@ MATCH_CELL = SEARCH_RADIUS + 2 * 1.85
 VOXEL_MM = 0.002399
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.85
-RBF_SIGMA_UV_PIXELS = 120.0
-SEAM_ITERATIONS = 20
+MERGE_RADIUS = 1.5
+FIT_GRID_STEP = 8
+FIT_NEIGHBORS = 512
+SUPPORT_RADIUS = 1.5
 RIDGE_SEARCH = 6.0
 RIM = ndi.generate_binary_structure(2, 1)
 RIM[1, 1] = False
@@ -95,20 +97,6 @@ class Chart:
             x[ids[usable]] = -1
         return normals
 
-    @cached_property
-    def uv_pitch(self):
-        # Calibrate the native chart axes from measured surface arc increments.
-        pitches = []
-        step = 4
-        for xyz, valid in ((self.xyz, self.valid), (self.xyz.swapaxes(0, 1), self.valid.T)):
-            part, mask = xyz[::step], valid[::step]
-            edges = mask[:, :-1] & mask[:, 1:]
-            pitches.append(float(np.median(np.linalg.norm(
-                np.diff(part, axis=1)[edges], axis=1,
-            ))))
-        return np.array(pitches)
-
-
 def load_charts(paths):
     folders = set()
     for path in paths:
@@ -150,7 +138,6 @@ class StitchHIP:
         self.lib = library("libhip_stitch.so")
         p, i, f = C.c_void_p, C.c_int, C.c_float
         self.lib.stitch_match_surface.argtypes = [p, i, i, p, p, i, p, i, f, f, p]
-        self.lib.stitch_uv_raster.argtypes = [p, p, p, i, i, i, i, f, p, p, p]
         self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f, f, f]
 
     def match_surface(self, chart, queries, lo, hi):
@@ -175,19 +162,6 @@ class StitchHIP:
         ))
         return result
 
-    def raster(self, chart, projected, shape):
-        xyz = np.ascontiguousarray(chart.xyz, np.float32)
-        valid = np.ascontiguousarray(chart.valid)
-        output = np.empty((*shape, 3), np.float32)
-        normals = np.empty_like(output)
-        status = np.empty(shape, np.uint8)
-        check(self.lib.stitch_uv_raster(
-            ptr(xyz), ptr(projected), ptr(valid), *valid.shape, *shape,
-            MAX_SURFACE_DISTANCE, ptr(output), ptr(normals), ptr(status),
-        ))
-        return output, normals, status
-
-
 def shared_quads(valid):
     return valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
 
@@ -199,11 +173,10 @@ def overlap_for_pair(a, b, hip):
         return None
 
     distances, alignments = [], []
-    uv_a, uv_b = [], []
     # Both directions use the closest point on the actual triangles. A bound
     # on the tangent component excludes tangential extrapolation past a rim.
-    for query, target, first, second in ((a, b, uv_a, uv_b), (b, a, uv_b, uv_a)):
-        xyz, uv, normal = query.samples
+    for query, target in ((a, b), (b, a)):
+        xyz, _, normal = query.samples
         nearby = ((xyz >= lo) & (xyz <= hi)).all(axis=-1)
         if not nearby.any():
             continue
@@ -213,8 +186,6 @@ def overlap_for_pair(a, b, hip):
         distances.append(pairs[:, 0])
         target_normal = target.tangent_normals(pairs[:, 2:4], pairs[:, 4:7])
         alignments.append(np.clip(np.sum(normal[nearby][hit] * target_normal, axis=1), -1, 1))
-        first.append(uv[nearby][hit])
-        second.append(pairs[:, 2:4])
 
     if not distances or sum(map(len, distances)) < 3:
         return None
@@ -224,100 +195,11 @@ def overlap_for_pair(a, b, hip):
     signed_alignment = float(dots.mean())
     if distance > MAX_SURFACE_DISTANCE or alignment < MIN_NORMAL_ALIGNMENT or signed_alignment == 0:
         return None
-    base = np.concatenate(uv_a) * a.uv_pitch
-    patch = np.concatenate(uv_b) * b.uv_pitch
-    polarity = 1 if signed_alignment > 0 else -1
-    transform, shift, residual = fit_uv(base, patch, polarity)
-    evidence = dict(matches=len(base), median_distance_voxels=distance,
-                    mean_normal_alignment=alignment, mean_signed_normal_alignment=signed_alignment,
-                    normal_polarity=polarity, uv_residual_voxels=residual,
-                    transform=transform.tolist(), shift=shift.tolist(),
-                    base_center=np.median(base, axis=0).tolist())
-    if a.z_bounds is not None and b.z_bounds is not None and a.z_bounds != b.z_bounds:
-        keep = (np.concatenate(distances) <= MAX_SURFACE_DISTANCE) & (polarity * dots >= MIN_NORMAL_ALIGNMENT)
-        try:
-            forward = ThinPlateWarp(patch[keep], base[keep], b, transform, shift)
-            reverse = ThinPlateWarp(base[keep], patch[keep], a, transform.T, -shift @ transform.T)
-        except np.linalg.LinAlgError:
-            return None
-        errors = np.linalg.norm(forward(patch) - base, axis=1)
-        evidence.update(registration="thin_plate_spline", rigid_uv_residual_voxels=residual,
-                        uv_residual_voxels=float(np.median(errors)),
-                        uv_residual_p95_voxels=float(np.percentile(errors, 95)),
-                        spline_correspondences=int(keep.sum()), _warps=(forward, reverse))
-    return evidence
-
-
-class ThinPlateWarp:
-    def __init__(self, source, target, chart, rotation, shift):
-        # Keep one actual 3D correspondence per cell. The control count
-        # scales with overlap area and does not follow the vertex density.
-        spacing = 16.0
-        cells = np.floor(source / spacing).astype(int)
-        _, inverse = np.unique(cells, axis=0, return_inverse=True)
-        order = np.argsort(np.linalg.norm(source / spacing - cells - 0.5, axis=1))
-        _, first = np.unique(inverse[order], return_index=True)
-        chosen = order[first]
-        controls = source[chosen]
-        values = target[chosen]
-
-        if len(controls) < 3 or np.linalg.matrix_rank(controls - controls[0]) < 2:
-            raise np.linalg.LinAlgError("Cross-window overlap has too few independent TPS controls")
-        self.spacing = spacing
-        self.center = controls.mean(axis=0)
-        self.rotation = rotation
-        self.shift = shift
-        xy = controls - self.center
-        # Estimate the affine continuation from overlap displacements, with
-        # a ridge penalty on deviation from the rigid orientation.
-        reference = self.center @ rotation + shift
-        displacement = values - (xy @ rotation + reference)
-        ridge = len(xy) * 300.0**2
-        gradient = np.linalg.solve(xy.T @ xy + ridge * np.eye(2), xy.T @ displacement)
-        self.affine = rotation + gradient
-        self.offset = reference + displacement.mean(axis=0)
-
-        high = (np.array(chart.valid.shape[::-1]) - 1) * chart.uv_pitch
-        rim = []
-        for axis in range(2):
-            for fixed in (0., high[axis]):
-                boundary = np.empty((int(high[1-axis] / 64) + 2, 2))
-                boundary[:, axis] = fixed
-                boundary[:, 1-axis] = np.linspace(0, high[1-axis], len(boundary))
-                rim.extend(boundary)
-        rim = np.unique(rim, axis=0)
-        self.overlap = cKDTree(source)
-        rim = rim[self.overlap.query(rim)[0] >= 128]
-        knots = np.concatenate((controls, rim))
-        residual = np.concatenate((values - self.linear(controls), np.zeros_like(rim)))
-        self.spline = RBFInterpolator((knots - self.center) / self.spacing, residual,
-                                      kernel="thin_plate_spline", smoothing=0.08)
-
-    def linear(self, uv):
-        return (uv - self.center) @ self.affine + self.offset
-
-    def __call__(self, uv):
-        # The fit uses metric UVs in voxel units; the Gaussian uses assembly pixels.
-        distance = self.overlap.query(uv)[0] / UV_PITCH
-        weight = np.exp(-0.5 * (distance / RBF_SIGMA_UV_PIXELS)**2)
-        rigid = uv @ self.rotation + self.shift
-        warped = self.linear(uv) + self.spline((uv - self.center) / self.spacing)
-        return rigid + weight[:, None] * (warped - rigid)
-
-
-def fit_uv(base, patch, polarity):
-    """Robust rigid fit between metric UV coordinates of shared tangent points."""
-    weights = np.ones(len(base))
-    for _ in range(6):
-        a, b = (np.average(uv, axis=0, weights=weights) for uv in (base, patch))
-        u, _, vh = np.linalg.svd((patch - b).T @ (weights[:, None] * (base - a)))
-        u[:, -1] *= polarity * np.sign(np.linalg.det(u @ vh))
-        rotation = u @ vh
-        shift = a - b @ rotation
-        errors = np.linalg.norm(patch @ rotation + shift - base, axis=1)
-        cutoff = max(0.75, 1.5 * np.median(errors))
-        weights = np.minimum(1, cutoff / np.maximum(errors, 1e-8))
-    return rotation, shift, float(np.median(errors))
+    return dict(matches=len(dots), median_distance_voxels=distance,
+                mean_normal_alignment=alignment, mean_signed_normal_alignment=signed_alignment,
+                normal_polarity=1 if signed_alignment > 0 else -1,
+                cross_z=a.z_bounds is not None and b.z_bounds is not None
+                and a.z_bounds != b.z_bounds)
 
 
 def audit(chart):
@@ -422,48 +304,6 @@ def surface_normals(chart):
     return normals
 
 
-def seam_edges(owner):
-    return tuple((source[:, 1:] != source[:, :-1]) & (source[:, 1:] >= 0) & (source[:, :-1] >= 0)
-                 for source in (owner, owner.T))
-
-
-def seam_median(chart, edges):
-    steps = [np.linalg.norm(points[:, 1:][edge] - points[:, :-1][edge], axis=1)
-             for points, edge in zip((chart.xyz, chart.xyz.swapaxes(0, 1)), edges)]
-    return float(np.median(np.concatenate(steps))) if any(len(step) for step in steps) else None
-
-
-def diffuse_seam(chart, normals, edges, overlap):
-    """Relax the seam in the source tangent frames with fixed outer anchors."""
-    valid = chart.valid
-    seam = np.zeros_like(valid)
-    for edge, boundary, shared, mask in zip(edges, (seam, seam.T),
-                                            (overlap, overlap.T), (valid, valid.T)):
-        overlap_rim = (shared[:, 1:] != shared[:, :-1]) & mask[:, 1:] & mask[:, :-1]
-        edge = edge | overlap_rim
-        boundary[:, 1:] |= edge
-        boundary[:, :-1] |= edge
-    if not seam.any():
-        return
-
-    band = ndi.binary_dilation(seam, iterations=SEAM_ITERATIONS, mask=valid)
-    rows, cols = np.nonzero(band)
-    normal = normals[rows, cols]
-    xyz = np.pad(chart.xyz, ((1, 1), (1, 1), (0, 0)))
-    supported = np.pad(valid, 1)
-    rows, cols = rows + 1, cols + 1
-    neighbors = [(rows + dy, cols + dx) for dy, dx in ((0, -1), (0, 1), (-1, 0), (1, 0))]
-    weights = [supported[index][:, None] for index in neighbors]
-    count = np.maximum(np.sum(weights, axis=0), 1).astype(np.float32)
-    for _ in range(SEAM_ITERATIONS):
-        point = xyz[rows, cols]
-        residual = sum((xyz[index] - point) * weight
-                       for index, weight in zip(neighbors, weights)) / count
-        tangent = residual - np.sum(residual * normal, axis=1, keepdims=True) * normal
-        xyz[rows, cols] = point + 0.5 * tangent
-    chart.xyz[:] = xyz[1:-1, 1:-1]
-
-
 def snap_composite(chart, normals, cfg, relaxer):
     """Search the cached CT profile along each composite vertex's unit normal."""
     geometry = module("03_expand_and_certify")
@@ -514,7 +354,7 @@ def snap_composite(chart, normals, cfg, relaxer):
             peaks = ((center >= 2) & (center >= left) & (center >= right) & (curvature >= 0.12)
                      & supported[:-2] & supported[1:-1] & supported[2:])
             # Keep sound vertices on the nearby ridge. The wider search is
-            # for gaps and distorted cells in the feathered seam.
+            # for gaps and distorted cells in the reparameterized surface.
             wide = original_bad[y, x]
             peaks &= wide | (np.abs(offsets[1:-1, None]) <= 0.5)
             score = np.where(peaks, center - 1.5 * offsets[1:-1, None] ** 2, -np.inf)
@@ -545,7 +385,7 @@ def snap_composite(chart, normals, cfg, relaxer):
         accepted[retry] = False
 
 
-def relax_welded(chart, normals, conflict, cfg, relaxer, hip):
+def relax_welded(chart, normals, cfg, relaxer, hip):
     geometry = module("03_expand_and_certify")
     proposed, _ = relaxer.relax_chart(
         chart.xyz, normals, chart.valid, cfg, spacing=UV_PITCH, welded=True,
@@ -574,7 +414,7 @@ def relax_welded(chart, normals, conflict, cfg, relaxer, hip):
         if fraction is not None:
             candidate = Chart(chart.xyz + fraction * delta, valid, chart.name)
         try:
-            candidate, metrics = clean_weld(candidate, valid, conflict, cfg, relaxer, hip)
+            candidate, metrics = clean_weld(candidate, valid, cfg, relaxer, hip)
         except WeldedGeometryError as error:
             failed_attempts.append(dict(
                 update_fraction=minimum if fraction is None else fraction,
@@ -588,7 +428,21 @@ def relax_welded(chart, normals, conflict, cfg, relaxer, hip):
     raise WeldedGeometryError(failed_attempts[-1]["reason"], cleanup=failed_attempts)
 
 
-def clean_weld(candidate, valid_before, conflict, cfg, relaxer, hip):
+def largest_surface(mask):
+    """Keep the vertices incident to the largest edge-connected quad component."""
+    quads, count = ndi.label(shared_quads(mask))
+    surface = np.zeros_like(mask)
+    if count:
+        sizes = np.bincount(quads.ravel())
+        sizes[0] = 0
+        keep = quads == sizes.argmax()
+        for y in (0, 1):
+            for x in (0, 1):
+                surface[y:y + keep.shape[0], x:x + keep.shape[1]] |= keep
+    return surface
+
+
+def clean_weld(candidate, valid_before, cfg, relaxer, hip):
     geometry = module("03_expand_and_certify")
     before_pixels = int(valid_before.sum())
     mask = np.ascontiguousarray(valid_before & geometry.G.in_bounds(candidate.xyz, cfg))
@@ -598,26 +452,25 @@ def clean_weld(candidate, valid_before, conflict, cfg, relaxer, hip):
                                   orientation_only=True)
         check(hip.lib.stitch_clean(ptr(candidate.xyz), ptr(mask), ptr(folds), ptr(fill),
                                    *mask.shape, MAX_UV_COSINE, MIN_SPACING, MAX_SPACING))
-        # Export a single edge-connected triangle mesh. Vertex-only bridges
-        # in the input mask do not connect the incident faces in the OBJ.
-        quads, count = ndi.label(shared_quads(mask))
-        surface = np.zeros_like(mask)
-        if count:
-            sizes = np.bincount(quads.ravel())
-            sizes[0] = 0
-            keep = quads == sizes.argmax()
-            for y in (0, 1):
-                for x in (0, 1):
-                    surface[y:y + keep.shape[0], x:x + keep.shape[1]] |= keep
-        candidate.valid = surface
+        mask = largest_surface(mask)
+        candidate.valid = mask
         metrics = audit(candidate)
-        mask = surface
         if metrics is not None and metrics["maximum_abs_uv_cosine"] <= MAX_UV_COSINE:
             break
 
+    # A defective articulation can survive HIP's connectivity-preserving
+    # pruning. Drop unresolved cells and certify the largest remaining mesh.
+    while metrics is None or metrics["maximum_abs_uv_cosine"] > MAX_UV_COSINE:
+        unresolved = metric_violations(candidate, MAX_UV_COSINE)
+        if not unresolved.any():
+            break
+        mask = largest_surface(mask & ~unresolved)
+        candidate.valid = mask
+        metrics = audit(candidate)
+
     # Recheck the four-connected rim after removing any source fragments.
     rows, cols = np.nonzero(
-        (fill > 0) & ~conflict & (ndi.convolve(mask.astype(np.uint8), RIM, mode="constant") == 4)
+        (fill > 0) & (ndi.convolve(mask.astype(np.uint8), RIM, mode="constant") == 4)
     )
     # Verify the proposal against CT while keeping its geometry-tested XYZ.
     points = candidate.xyz[rows, cols]
@@ -725,162 +578,200 @@ def connected_groups(charts, hip):
     return groups, edges
 
 
-def component_placements(group, edges, charts):
-    """Synchronize overlap rotations, then solve translations at overlap centers."""
-    indices = {chart_id: k for k, chart_id in enumerate(group)}
-    links = [(indices[i], indices[j], data) for i, j, data in edges
-             if i in indices and j in indices]
-    transforms = {0: np.eye(2)}
-    paths = {0: ()} if any("_warps" in data for _, _, data in links) else {}
-    # Initialize orientations along the best supported edges, including UV
-    # handedness. Each fitted pair maps patch UV into base UV.
-    # Cross-window components also compose maps along this tree.
-    remaining = sorted(links, key=lambda e: -link_weight(e[2]))
-    while len(transforms) < len(group):
-        for i, j, data in remaining:
-            if (i in transforms) == (j in transforms):
-                continue
-            rotation = np.asarray(data["transform"])
-            forward = i in transforms
-            source, target = (j, i) if forward else (i, j)
-            linear = rotation if forward else rotation.T
-            transforms[source] = linear @ transforms[target]
-            if paths:
-                shift = np.asarray(data["shift"])
-                if "_warps" in data:
-                    warp = data["_warps"][0 if forward else 1]
-                else:
-                    warp = (linear, shift if forward else -shift @ linear)
-                paths[source] = (warp, *paths[target])
-            break
-
-    for i, j, data in links:
-        if np.sign(np.linalg.det(transforms[i] @ transforms[j])) != data["normal_polarity"]:
-            raise WeldedGeometryError("Inconsistent normal polarity around a welded chart cycle")
-
-    angles = np.array([np.arctan2(*transforms[k][0, ::-1]) for k in range(len(group))])
-    handedness = np.array([np.sign(np.linalg.det(transforms[k])) for k in range(len(group))])
-    matrix = np.zeros((len(links), len(group)))
-    correction = np.empty(len(links))
-    for row, (i, j, data) in enumerate(links):
-        weight = link_weight(data)
-        matrix[row, [i, j]] = [-weight, weight]
-        expected = np.asarray(data["transform"]) @ transforms[i]
-        delta = np.arctan2(expected[0, 1], expected[0, 0]) - angles[j]
-        correction[row] = weight * ((delta + np.pi) % (2 * np.pi) - np.pi)
-    if links:
-        angles[1:] += np.linalg.lstsq(matrix[:, 1:], correction, rcond=None)[0]
-    c, s = np.cos(angles), np.sin(angles)
-    rotations = np.stack((c, s, -s * handedness, c * handedness), axis=1).reshape(-1, 2, 2)
-    offsets = np.zeros((len(group), 2))
-    if links:
-        rhs = []
-        for row, (i, j, data) in enumerate(links):
-            center = np.asarray(data["base_center"])
-            patch = (center - data["shift"]) @ np.asarray(data["transform"]).T
-            rhs.append(matrix[row, j] * (center @ rotations[i] - patch @ rotations[j]))
-        offsets[1:] = np.linalg.lstsq(matrix[:, 1:], rhs, rcond=None)[0]
-    placements = [
-        dict(patch=charts[i].name, rotation=rotation.tolist(),
-             offset_uv_voxels=offset.tolist(), normal_polarity=int(np.sign(np.linalg.det(rotation))),
-             input_uv_pitch_voxels=charts[i].uv_pitch.tolist())
-        for i, rotation, offset in zip(group, rotations, offsets)
-    ]
-    for k, path in paths.items():
-        placements[k]["registration"] = ["thin_plate_spline" if callable(warp) else "rigid"
-                                         for warp in path]
-    return placements, [paths.get(k) for k in range(len(group))]
+def component_polarities(group, edges):
+    neighbors = {i: [] for i in group}
+    for i, j, evidence in edges:
+        if i in neighbors and j in neighbors:
+            sign = evidence["normal_polarity"]
+            neighbors[i].append((j, sign))
+            neighbors[j].append((i, sign))
+    order = [group[0]]
+    signs = {order[0]: 1}
+    for i in order:
+        for j, sign in neighbors[i]:
+            expected = signs[i] * sign
+            if j not in signs:
+                signs[j] = expected
+                order.append(j)
+            elif signs[j] != expected:
+                raise WeldedGeometryError("Inconsistent normal polarity around a chart cycle")
+    return signs
 
 
-def link_weight(data):
-    return np.sqrt(data["matches"]) / max(0.75, data["uv_residual_voxels"])
-
-
-def project_chart(chart, placement, path):
-    y, x = np.nonzero(chart.valid)
-    if path is None:
-        transform = np.asarray(placement["rotation"]) * chart.uv_pitch[:, None]
-        offset = np.asarray(placement["offset_uv_voxels"])
-        uv = np.column_stack((x, y)) @ transform + offset
-    else:
-        # Evaluate the smooth warp on a four-pixel lattice, then lift to
-        # native vertices before rasterizing the original CT triangles.
-        step = 4
-        h, w = chart.valid.shape
-        v, u = np.mgrid[:(h-1)//step+2, :(w-1)//step+2] * step
-        grid = np.column_stack((u.ravel(), v.ravel())) * chart.uv_pitch
-        for warp in path:
-            grid = warp(grid) if callable(warp) else grid @ warp[0] + warp[1]
-        coords = np.array([y, x], dtype=np.float64) / step
-        uv = np.column_stack([
-            ndi.map_coordinates(axis.reshape(u.shape), coords, order=1)
-            for axis in grid.T
-        ])
-    uv /= UV_PITCH
-    low = np.ceil(uv.min(axis=0) - 1e-8).astype(int)
-    high = np.floor(uv.max(axis=0) + 1e-8).astype(int)
-    projected = np.zeros((*chart.valid.shape, 2), np.float32)
-    projected[chart.valid] = uv - low
-    return projected, low, high
-
-
-def composite_component(group, placements, paths, charts, hip):
-    projections = [project_chart(charts[i], placement, path)
-                   for i, placement, path in zip(group, placements, paths)]
-    low = np.min([start for _, start, _ in projections], axis=0)
-    high = np.max([stop for _, _, stop in projections], axis=0)
-    shape = tuple((high - low + 1)[::-1])
-    xyz = np.zeros((*shape, 3), np.float32)
-    normals = np.zeros_like(xyz)
-    anchor = np.zeros_like(xyz)
-    total_weight = np.zeros(shape, np.float32)
-    clearance = np.zeros(shape, np.float32)
-    conflict = np.zeros(shape, bool)
-    overlap = np.zeros(shape, bool)
-    owner = np.full(shape, -1, np.int32)
-    for i, placement, (projected, start, stop) in zip(group, placements, projections):
+def merge_component(group, charts, signs):
+    """Keep the most interior sample in each cross-chart XYZ neighborhood."""
+    clouds, normals, clearance = [], [], []
+    for i in group:
         chart = charts[i]
-        if np.any(start > stop):
+        clouds.append(chart.xyz[chart.valid])
+        normals.append(surface_normals(chart)[chart.valid] * signs[i])
+        distance = ndi.distance_transform_edt(np.pad(chart.valid, 1))[1:-1, 1:-1]
+        clearance.append(distance[chart.valid])
+    starts = np.r_[0, np.cumsum([len(points) for points in clouds])]
+    priorities, duplicates = [], []
+    for a, b in combinations(range(len(group)), 2):
+        first, second = clouds[a], clouds[b]
+        lo = np.maximum(first.min(axis=0), second.min(axis=0)) - MERGE_RADIUS
+        hi = np.minimum(first.max(axis=0), second.max(axis=0)) + MERGE_RADIUS
+        if np.any(lo > hi):
             continue
-        raster, raster_normals, status = hip.raster(chart, projected, tuple((stop - start + 1)[::-1]))
-        x0, y0 = start - low
-        x1, y1 = stop - low + 1
-        region = np.s_[y0:y1, x0:x1]
-        supported = status == 1
-        occupied = total_weight[region] > 0
-        shared = supported & occupied
-        overlap[region] |= shared
-        common = shared & ~conflict[region]
-        delta = raster[common] - anchor[region][common]
-        conflict[region][common] = np.linalg.norm(delta, axis=1) > MAX_SURFACE_DISTANCE
-        conflict[region] |= status == 2
-        anchor[region][supported & ~occupied] = raster[supported & ~occupied]
-        distance = ndi.distance_transform_edt(np.pad(supported, 1))[1:-1, 1:-1].astype(np.float32)
-        # Accumulate every supported chart's contribution before normalizing.
-        weight = distance[supported] ** 2
-        xyz[region][supported] += weight[:, None] * raster[supported]
-        normals[region][supported] += (
-            (weight * placement["normal_polarity"])[:, None] * raster_normals[supported]
-        )
-        total_weight[region][supported] += weight
-        # Keep the deepest chart for source-pixel accounting.
-        take = distance > clearance[region]
-        clearance[region][take] = distance[take]
-        owner[region][take] = i
-        placement["raster_pixels"] = int(supported.sum())
-    valid = total_weight > 0
+        left = np.flatnonzero(((first >= lo) & (first <= hi)).all(axis=1))
+        right = np.flatnonzero(((second >= lo) & (second <= hi)).all(axis=1))
+        tree = cKDTree(second[right])
+        for start in range(0, len(left), 32768):
+            batch = left[start:start + 32768]
+            neighbors = tree.query_ball_point(first[batch], MERGE_RADIUS, workers=4)
+            counts = np.fromiter(map(len, neighbors), dtype=np.intp, count=len(batch))
+            i = np.repeat(batch, counts)
+            if not len(i):
+                continue
+            j = right[np.concatenate(neighbors[counts > 0]).astype(np.intp)]
+            interior = clearance[a][i] >= clearance[b][j]
+            priorities.append(np.where(interior, starts[a] + i, starts[b] + j))
+            duplicates.append(np.where(interior, starts[b] + j, starts[a] + i))
+
+    # Select the highest-priority remaining samples first. A discarded
+    # sample cannot suppress another sample just outside a winner's radius.
+    retained = np.ones(starts[-1], bool)
+    if priorities:
+        winner, loser = np.concatenate(priorities), np.concatenate(duplicates)
+        blocked = np.zeros_like(retained)
+        while len(winner):
+            blocked[loser] = True
+            selected = ~blocked[winner]
+            retained[loser[selected]] = False
+            pending = blocked[winner] & retained[winner] & retained[loser]
+            blocked[loser] = False
+            winner, loser = winner[pending], loser[pending]
+    keep = np.split(retained, starts[1:-1])
+    placements = [
+        dict(patch=charts[i].name, normal_polarity=signs[i], source_samples=len(mask),
+             merged_samples=int(mask.sum()))
+        for i, mask in zip(group, keep)
+    ]
+    xyz = np.concatenate([points[mask] for points, mask in zip(clouds, keep)])
+    unit_normals = np.concatenate([n[mask] for n, mask in zip(normals, keep)])
+    owners = np.repeat(group, [placement["merged_samples"] for placement in placements])
+    return xyz, unit_normals, owners, placements
+
+
+def surface_coordinates(xyz, normals):
+    """Choose a planar or cylindrical projection from the cloud's PCA frame."""
+    centered = xyz - xyz.mean(axis=0, dtype=np.float64)
+    _, basis = np.linalg.eigh(centered.T @ centered)
+    # Sample without a fixed stride, which can align with the native rows.
+    sample = slice(None)
+    if len(xyz) > 65536:
+        sample = np.random.default_rng(0).choice(len(xyz), 65536, replace=False)
+    u, axial = basis[:, 1:].T
+    if abs(u[2]) > abs(axial[2]):
+        u, axial = axial, u
+    if axial[2] < 0:
+        axial = -axial
+    across = np.cross(axial, u)
+    reference = normals[sample]
+    planar_dot = reference @ np.cross(u, axial)
+    planar_u = -u if planar_dot.mean() < 0 else u
+
+    # Fit a transverse circle around the longitudinal PCA axis. Use its
+    # unwrapped arc only when it gives the cloud a more transverse projection.
+    transverse = np.column_stack((u, across))
+    xy = centered[sample] @ transverse
+    squared_radius = np.sum(xy**2, axis=1)
+    seed, _, rank, _ = np.linalg.lstsq(
+        np.column_stack((2 * xy, np.ones(len(xy)))), squared_radius, rcond=None,
+    )
+    if rank == 3:
+        radius = np.sqrt(max(0, seed[2] + np.dot(seed[:2], seed[:2])))
+        circle = least_squares(
+            lambda c: np.linalg.norm(xy - c[:2], axis=1) - c[2],
+            [*seed[:2], radius], loss="soft_l1", f_scale=40,
+        ).x
+        radial = xy - circle[:2]
+        norm = np.linalg.norm(radial, axis=1)
+        radial_dot = np.sum(radial * (reference @ transverse), axis=1) / np.maximum(norm, 1e-8)
+        if circle[2] > 0 and np.abs(radial_dot).mean() > np.abs(planar_dot).mean() + 0.015:
+            all_radial = centered @ transverse - circle[:2]
+            angle = np.arctan2(all_radial[:, 1], all_radial[:, 0])
+            ordered = np.sort(angle)
+            gaps = np.diff(np.r_[ordered, ordered[0] + 2 * np.pi])
+            gap = gaps.argmax()
+            if gaps[gap] * circle[2] > 2 * UV_PITCH:
+                cut = ordered[gap] + gaps[gap] / 2
+                arc = ((angle - cut) % (2 * np.pi) - np.pi) * circle[2]
+                if radial_dot.mean() < 0:
+                    arc = -arc
+                return np.column_stack((arc, centered @ axial)), "cylindrical"
+    return centered @ np.column_stack((planar_u, axial)), "pca"
+
+
+def grid_surface(xyz, normals, owners):
+    """Fit one smooth XYZ field and sample it over the merged cloud's support."""
+    uv, parameterization = surface_coordinates(xyz, normals)
+    low = np.floor(uv.min(axis=0) / UV_PITCH).astype(int)
+    high = np.ceil(uv.max(axis=0) / UV_PITCH).astype(int)
+    uv = uv / UV_PITCH - low
+    shape = tuple((high - low + 1)[::-1])
+    tree = cKDTree(uv)
+    valid = np.empty(shape, bool)
+    owner = np.full(shape, -1, np.int32)
+    for start in range(0, shape[0], 64):
+        rows, cols = np.mgrid[start:min(start + 64, shape[0]), :shape[1]]
+        distance, nearest = tree.query(np.stack((cols, rows), axis=-1), workers=4)
+        covered = distance <= SUPPORT_RADIUS / UV_PITCH
+        valid[start:start + len(rows)] = covered
+        owner[start:start + len(rows)] = np.where(covered, owners[nearest], -1)
     if not shared_quads(valid).any():
-        raise WeldedGeometryError("Component has no rasterized certified quads")
-    xyz[valid] /= total_weight[valid, None]
-    normals[valid] /= total_weight[valid, None]
-    chart = Chart(xyz, valid, "connected_sheet")
-    length = np.linalg.norm(normals, axis=-1)
-    usable = valid & (length > 1e-8)
-    normals[usable] /= length[usable, None]
-    if np.any(valid & ~usable):
-        # Opposing incident triangles can cancel at a folded overlap.
-        normals[valid & ~usable] = surface_normals(chart)[valid & ~usable]
-    return chart, normals, owner, conflict, overlap, low.tolist()
+        raise WeldedGeometryError("Merged component has no supported UV quads")
+
+    # Fit a local affine surface at coarse lattice sites, then evaluate a
+    # common cubic interpolant. The affine term preserves linear ramps at rims.
+    step = FIT_GRID_STEP
+    h, w = shape
+    y, x = np.mgrid[-1:(h - 1)//step + 3, -1:(w - 1)//step + 3]
+    coarse = np.column_stack((x.ravel(), y.ravel())) * step
+    fits = np.zeros((len(coarse), 6), np.float32)
+    k = min(FIT_NEIGHBORS, len(uv))
+    for start in range(0, len(coarse), 512):
+        nodes = coarse[start:start + 512]
+        dist, ids = tree.query(nodes, k=np.arange(1, k + 1), workers=4)
+        offsets = uv[ids] - nodes[:, None]
+        # Far outside support, fit at the nearest cloud point for stable padding.
+        offsets -= np.where(dist[:, :1, None] > 4 * step, offsets[:, :1], 0)
+        weight = np.exp(-np.sum(offsets**2, axis=-1) / (2 * step**2))
+        design = np.concatenate((np.ones((*ids.shape, 1)), offsets), axis=-1)
+        weighted = design.transpose(0, 2, 1) * weight[:, None]
+        values = np.concatenate((xyz[ids] - xyz[ids[:, :1]], normals[ids]), axis=-1)
+        gram = weighted @ design
+        gram[:, 1, 1] += 0.1
+        gram[:, 2, 2] += 0.1
+        fitted = np.linalg.solve(gram, weighted @ values)[:, 0]
+        fitted[:, :3] += xyz[ids[:, 0]]
+        fits[start:start + len(nodes)] = fitted
+    fits = fits.reshape(*x.shape, 6)
+    rows, cols = np.indices(shape, dtype=np.float32)
+    coordinates = np.stack((rows, cols)) / step + 1
+    grid = np.stack([ndi.map_coordinates(fits[..., i], coordinates, order=3)
+                     for i in range(6)], axis=-1)
+    xyz_grid = np.ascontiguousarray(grid[..., :3])
+    normal_grid = np.ascontiguousarray(grid[..., 3:])
+    normal_grid /= np.maximum(np.linalg.norm(normal_grid, axis=-1, keepdims=True), 1e-8)
+    return Chart(xyz_grid, valid, "connected_sheet"), normal_grid, owner, low.tolist(), parameterization
+
+
+def ownership_steps(chart, owner):
+    """Measure spacing across source labels on the shared XYZ field."""
+    steps = []
+    for xyz, valid, labels in ((chart.xyz, chart.valid, owner),
+                               (chart.xyz.swapaxes(0, 1), chart.valid.T, owner.T)):
+        edges = (valid[:, :-1] & valid[:, 1:] & (labels[:, :-1] >= 0)
+                 & (labels[:, 1:] >= 0) & (labels[:, :-1] != labels[:, 1:]))
+        steps.append(np.linalg.norm(xyz[:, 1:][edges] - xyz[:, :-1][edges], axis=1))
+    steps = np.concatenate(steps)
+    if not len(steps):
+        return dict(edges=0)
+    return dict(edges=len(steps), median_voxels=float(np.median(steps)),
+                p95_voxels=float(np.percentile(steps, 95)), maximum_voxels=float(steps.max()))
 
 
 def main():
@@ -910,11 +801,10 @@ def main():
                        min_mean_normal_alignment=MIN_NORMAL_ALIGNMENT)
 
     groups, edges = connected_groups(charts, hip)
-    cross_z = {i for i, _, data in edges if "_warps" in data}
+    cross_z = {i for i, _, data in edges if data["cross_z"]}
     groups.sort(key=lambda group: cross_z.isdisjoint(group))
     diagnostics["overlaps"] = [
-        dict(base=charts[i].name, patch=charts[j].name,
-             **{key: value for key, value in evidence.items() if not key.startswith("_")})
+        dict(base=charts[i].name, patch=charts[j].name, **evidence)
         for i, j, evidence in edges
     ]
     print(f"Registered {len(edges)} local overlaps in {len(groups)} components", flush=True)
@@ -927,46 +817,42 @@ def main():
     best_pixels = 0
     best_cross_z = False
     for group, diagnostic in zip(groups, diagnostics["components"]):
+        linked_across_z = not cross_z.isdisjoint(group)
+        if best_cross_z and not linked_across_z:
+            diagnostic["skipped"] = "Passing cross-Z component has export priority"
+            continue
         try:
-            placements, paths = component_placements(group, edges, charts)
-            chart, normals, owner, conflict, overlap, origin = composite_component(
-                group, placements, paths, charts, hip,
-            )
-            potential_fill = (~chart.valid & ~conflict
-                              & (ndi.convolve(chart.valid.astype(np.uint8), RIM,
-                                              mode="constant") == 4))
+            signs = component_polarities(group, edges)
+            xyz, cloud_normals, sources, placements = merge_component(group, charts, signs)
+            chart, normals, owner, origin, parameterization = grid_surface(xyz, cloud_normals, sources)
+            merged_samples = len(xyz)
+            del xyz, cloud_normals, sources
             projected_pixels = int(chart.valid.sum())
-            upper_bound = projected_pixels + int(potential_fill.sum())
+            upper_bound = projected_pixels + int((~chart.valid & (
+                ndi.convolve(chart.valid.astype(np.uint8), RIM, mode="constant") == 4
+            )).sum())
             diagnostic.update(canvas_origin_uv=origin, projected_uv_shape=list(chart.valid.shape),
-                              conflict_pixels=int(conflict.sum()), projected_valid_pixels=projected_pixels,
-                              max_export_pixels=upper_bound)
-            linked_across_z = not cross_z.isdisjoint(group)
-            if not linked_across_z and (best_cross_z or upper_bound <= best_pixels):
+                              projected_valid_pixels=projected_pixels, max_export_pixels=upper_bound,
+                              parameterization=parameterization, merged_samples=merged_samples)
+            if not linked_across_z and upper_bound <= best_pixels:
                 continue
             if args.require_full_sheet and (min(chart.valid.shape) < 1800
                     or (min(chart.valid.shape) - 1) * MAX_SPACING * VOXEL_MM < 15):
-                raise WeldedGeometryError("Projected canvas cannot reach the full-sheet size target")
+                raise WeldedGeometryError("Reparameterized canvas cannot reach the full-sheet size target")
             spans = physical_spans(chart)
             diagnostic.update(projected_width_mm=spans[0], projected_height_mm=spans[1])
             print(f"Component of {len(group)} charts on {chart.valid.shape}, "
-                  f"projected span {spans[0]:.3f} × {spans[1]:.3f} mm, "
-                  f"{conflict.sum()} conflicting UV pixels", flush=True)
+                  f"{merged_samples} merged samples and {projected_pixels} grid vertices", flush=True)
+            ridge_vertices = snap_composite(chart, normals, cfg, relaxer)
+            diagnostic["ridge_vertices"] = ridge_vertices
             if len(group) > 1:
-                edges_at_seam = seam_edges(owner)
-                feathered_step = seam_median(chart, edges_at_seam)
-                diffuse_seam(chart, normals, edges_at_seam, overlap)
-                diffused_step = seam_median(chart, edges_at_seam)
-                ridge_vertices = snap_composite(chart, normals, cfg, relaxer)
-                diagnostic["pre_arap_seam"] = dict(
-                    harmonic_iterations=SEAM_ITERATIONS, ridge_vertices=ridge_vertices,
-                    feathered_median_step_voxels=feathered_step,
-                    diffused_median_step_voxels=diffused_step,
-                    snapped_median_step_voxels=seam_median(chart, edges_at_seam),
-                )
-                print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
-            chart, metrics = relax_welded(chart, normals, conflict, cfg, relaxer, hip)
+                diagnostic["pre_arap_source_boundary_steps"] = ownership_steps(chart, owner)
+            print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
+            chart, metrics = relax_welded(chart, normals, cfg, relaxer, hip)
             region = crop_region(chart.valid)
             chart = Chart(chart.xyz[region], chart.valid[region], chart.name)
+            if len(group) > 1:
+                diagnostic["final_source_boundary_steps"] = ownership_steps(chart, owner[region])
             retained = np.bincount(owner[region][chart.valid] + 1, minlength=len(charts) + 1)
             for i, placement in zip(group, placements):
                 placement["retained_source_pixels"] = int(retained[i + 1])

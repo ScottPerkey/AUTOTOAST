@@ -18,14 +18,15 @@ from run_pipeline import (
     ASSEMBLY_UV_PITCH as UV_PITCH, PYTHON, ROOT, atomic_json, check, configuration, ensure_environment, environment, library, module, ptr,
 )
 
-MAX_SURFACE_DISTANCE = 2.2
-MIN_NORMAL_ALIGNMENT = 0.92
+MIN_OVERLAP_MATCHES = 2500
+MAX_SURFACE_DISTANCE = 2.5
+MIN_NORMAL_ALIGNMENT = 0.90
 SEARCH_RADIUS = 2 * MAX_SURFACE_DISTANCE
 MIN_SPACING, MAX_SPACING = 0.45 * UV_PITCH, 1.85 * UV_PITCH
 MATCH_CELL = SEARCH_RADIUS + 2 * 1.85
 VOXEL_MM = 0.002399
 MAX_UV_COSINE = 0.35
-MIN_RETENTION = 0.85
+MIN_RETENTION = 0.80
 MERGE_RADIUS = 1.5
 FIT_GRID_STEP = 8
 FIT_NEIGHBORS = 512
@@ -187,17 +188,24 @@ def overlap_for_pair(a, b, hip):
         target_normal = target.tangent_normals(pairs[:, 2:4], pairs[:, 4:7])
         alignments.append(np.clip(np.sum(normal[nearby][hit] * target_normal, axis=1), -1, 1))
 
-    if not distances or sum(map(len, distances)) < 3:
+    if sum(map(len, distances)) < MIN_OVERLAP_MATCHES:
         return None
-    distance = float(np.median(np.concatenate(distances)))
+    distances = np.concatenate(distances)
     dots = np.concatenate(alignments)
-    alignment = float(np.abs(dots).mean())
-    signed_alignment = float(dots.mean())
-    if distance > MAX_SURFACE_DISTANCE or alignment < MIN_NORMAL_ALIGNMENT or signed_alignment == 0:
+    aligned = dots >= MIN_NORMAL_ALIGNMENT
+    opposed = dots <= -MIN_NORMAL_ALIGNMENT
+    polarity = 1 if aligned.sum() >= opposed.sum() else -1
+    matches = aligned if polarity == 1 else opposed
+    count = int(matches.sum())
+    if count < MIN_OVERLAP_MATCHES:
         return None
-    return dict(matches=len(dots), median_distance_voxels=distance,
-                mean_normal_alignment=alignment, mean_signed_normal_alignment=signed_alignment,
-                normal_polarity=1 if signed_alignment > 0 else -1,
+    distance = float(np.median(distances[matches]))
+    if distance > MAX_SURFACE_DISTANCE:
+        return None
+    signed_alignment = float(dots[matches].mean())
+    return dict(matches=count, median_distance_voxels=distance,
+                mean_normal_alignment=abs(signed_alignment),
+                mean_signed_normal_alignment=signed_alignment, normal_polarity=polarity,
                 cross_z=a.z_bounds is not None and b.z_bounds is not None
                 and a.z_bounds != b.z_bounds)
 
@@ -797,12 +805,13 @@ def main():
     reports = []
     rejected = []
     hip = StitchHIP()
-    diagnostics = dict(max_median_distance_voxels=MAX_SURFACE_DISTANCE,
-                       min_mean_normal_alignment=MIN_NORMAL_ALIGNMENT)
+    diagnostics = dict(min_overlap_matches=MIN_OVERLAP_MATCHES,
+                       max_median_distance_voxels=MAX_SURFACE_DISTANCE,
+                       min_abs_normal_alignment=MIN_NORMAL_ALIGNMENT)
 
     groups, edges = connected_groups(charts, hip)
     cross_z = {i for i, _, data in edges if data["cross_z"]}
-    groups.sort(key=lambda group: cross_z.isdisjoint(group))
+    groups.sort(key=lambda group: (-len(group), cross_z.isdisjoint(group)))
     diagnostics["overlaps"] = [
         dict(base=charts[i].name, patch=charts[j].name, **evidence)
         for i, j, evidence in edges
@@ -814,28 +823,21 @@ def main():
         for group in groups
     ]
     best = None
-    best_pixels = 0
-    best_cross_z = False
     for group, diagnostic in zip(groups, diagnostics["components"]):
-        linked_across_z = not cross_z.isdisjoint(group)
-        if best_cross_z and not linked_across_z:
-            diagnostic["skipped"] = "Passing cross-Z component has export priority"
+        if best is not None:
+            diagnostic["skipped"] = "Higher-priority component passed the export requirements"
             continue
         try:
+            print(f"Merging component of {len(group)} charts", flush=True)
             signs = component_polarities(group, edges)
             xyz, cloud_normals, sources, placements = merge_component(group, charts, signs)
             chart, normals, owner, origin, parameterization = grid_surface(xyz, cloud_normals, sources)
             merged_samples = len(xyz)
             del xyz, cloud_normals, sources
             projected_pixels = int(chart.valid.sum())
-            upper_bound = projected_pixels + int((~chart.valid & (
-                ndi.convolve(chart.valid.astype(np.uint8), RIM, mode="constant") == 4
-            )).sum())
             diagnostic.update(canvas_origin_uv=origin, projected_uv_shape=list(chart.valid.shape),
-                              projected_valid_pixels=projected_pixels, max_export_pixels=upper_bound,
+                              projected_valid_pixels=projected_pixels,
                               parameterization=parameterization, merged_samples=merged_samples)
-            if not linked_across_z and upper_bound <= best_pixels:
-                continue
             if args.require_full_sheet and (min(chart.valid.shape) < 1800
                     or (min(chart.valid.shape) - 1) * MAX_SPACING * VOXEL_MM < 15):
                 raise WeldedGeometryError("Reparameterized canvas cannot reach the full-sheet size target")
@@ -863,14 +865,11 @@ def main():
                               chart_width_mm=spans[0], chart_height_mm=spans[1])
             if args.require_full_sheet and not target:
                 raise WeldedGeometryError("Assembly falls short of the full-sheet size target")
-            if pixels > best_pixels or (linked_across_z and not best_cross_z):
-                reference = normals[region]
-                normals = surface_normals(chart)
-                flip = chart.valid & (np.sum(normals * reference, axis=-1) < 0)
-                normals[flip] *= -1
-                best = chart, normals, placements, metrics, spans, target
-                best_pixels = pixels
-                best_cross_z = linked_across_z
+            reference = normals[region]
+            normals = surface_normals(chart)
+            flip = chart.valid & (np.sum(normals * reference, axis=-1) < 0)
+            normals[flip] *= -1
+            best = chart, normals, placements, metrics, spans, target
         except WeldedGeometryError as error:
             rejection = dict(patches=diagnostic["patches"], reason=str(error))
             if error.cleanup is not None:

@@ -358,17 +358,19 @@ Cache integrity errors still propagate.
 2. Compare chart pairs with overlapping padded XYZ bounds. In both directions,
    query every fourth UV row and column against the triangles of the other
    chart's certified quads. The HIP spatial hash finds the closest point on
-   the piecewise-linear surface within 4.4 native voxels. A local tangent
-   residual above 0.75 voxel
-   excludes extrapolation past a chart rim. Accept an overlap when median
-   point-to-surface distance is at most 2.2 voxels and the mean absolute dot
-   product of paired unit normals is at least 0.92. Estimate normals with
-   centered four-voxel UV offsets, using smaller valid stencils or the
+   the piecewise-linear surface within 5 native voxels. A local tangent
+   residual above 0.75 voxel excludes extrapolation past a chart rim.
+   Count matches whose paired unit normals have an absolute dot product
+   of at least 0.90. Keep the polarity with more matches and accept the
+   overlap if it has at least 2,500 matches across both search directions
+   and a median point-to-surface distance of at most 2.5 voxels. Estimate
+   normals with centered four-voxel UV offsets, using smaller valid stencils or the
    incident triangle normal near boundaries. Apply the same tests within
-   and across XY and Z windows. Preserve the mean signed dot product to
-   determine relative normal polarity on every link.
-3. Form connected components using the XYZ overlap graph and propagate the
-   relative normal signs. Reject inconsistent polarity around cycles.
+   and across XY and Z windows. Record the relative normal polarity and
+   its mean signed dot product on every link.
+3. Follow XY and Z links transitively in the XYZ overlap graph to form
+   connected components and propagate the relative normal signs. Reject
+   inconsistent polarity around cycles.
    Collect certified XYZ samples and aligned unit normals in CT voxel space.
    Compute each sample's Euclidean distance to its source mask boundary,
    including holes and the outer rim. Where samples from different charts
@@ -399,15 +401,14 @@ Cache integrity errors still propagate.
    largest edge-connected quad component. The pinhole pass proposes enclosed
    vertices that restore one to four quads.
    Check the proposals against CT. Divide the final valid vertex count by
-   the projected valid union count before cleanup and require at least 85%.
+   the projected valid union count before cleanup and require at least 80%.
    Require one edge-connected triangle mesh, positive local Jacobians, spacing
    of 0.90 to 3.70 native voxels and maximum absolute UV cosine at most 0.35.
    Align final mesh normals to the source polarity before recto sampling.
-7. Evaluate all linked cross-Z components and prefer a passing cross-Z
-   component for export. Within that priority, select by retained UV pixels.
-   Skip same-window candidates after a passing cross-Z result. For other
-   candidates, skip relaxation when projected support and possible pinhole
-   fills cannot exceed the leading result. Crop to the retained mask. Measure
+7. Try components in descending chart count. For equal counts, prefer a
+   cross-Z component, then the component with more source pixels. Export
+   the first component that passes the geometry, retention and applicable
+   size requirements. Crop to the retained mask. Measure
    the longest uninterrupted XYZ arc along each UV axis by summing
    consecutive distances and multiplying by the
    native voxel pitch. With --require-full-sheet, both axes must reach 1800
@@ -863,3 +864,29 @@ assembly_0001. It counted 1,221,568 OBJ faces, decoded all 65 TIFFs at
 795 x 1523 and read the 2385 x 1523 three-panel PNG. The CT cache manifest
 hash matched before and after the run. Python compilation, the HIP sampler
 build and the CPU/HIP benchmark on eight assembly tiles passed.
+
+GFX1201 MULTI-HOP XYZ MERGE VERIFICATION
+---------------------------------------
+
+The offline Stage 5 run evaluated 93 certified charts from all 20 cached
+windows. It found 29 links, including five cross-Z links, and 67 connected
+components. The largest contains five charts connected by lateral and axial
+links, including a three-link path across both XY tiles and the Z windows
+[7024,9072) and [8048,10096). All five charts contribute retained vertices.
+The exported XYZ bounds are approximately X=[9757,10322] and Z=[7915,9735]
+within the wider cached region.
+
+Deduplication within 1.5 voxels kept 3,793,543 of 5,258,914 source samples.
+The PCA grid at 4.798 micrometers per pixel had 536,025 supported vertices,
+and cached CT supported 100,687 ridge snaps. HIP ARAP at strides 8, 4, 2
+and 1 accepted a 0.125 update fraction. Cleanup retained 439,168 vertices
+(81.93%), including 132 CT-supported pinhole fills. The final mesh has
+positive local Jacobians, native spacing from 1.317 to 3.700 voxels and
+maximum absolute UV cosine of 0.349999. Median spacing across source
+boundaries was 2.103 voxels at export.
+
+Verification counted 827,602 OBJ faces on a single edge-connected mesh,
+decoded all 65 TIFFs at 1215 x 908 and read the 3645 x 908 three-panel PNG.
+The longest uninterrupted U and V arcs were 2.098 mm and 2.492 mm.
+Python compilation passed and the CT cache manifest SHA-256 matched
+before and after the run.

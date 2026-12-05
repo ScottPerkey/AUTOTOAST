@@ -15,7 +15,8 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from run_pipeline import (
-    ASSEMBLY_UV_PITCH as UV_PITCH, PYTHON, ROOT, atomic_json, check, configuration, ensure_environment, environment, library, module, ptr,
+    ASSEMBLY_UV_PITCH as UV_PITCH, NATIVE_VOXEL_UM, PYTHON, ROOT, atomic_json, check,
+    configuration, ensure_environment, environment, library, module, ptr,
 )
 
 MIN_OVERLAP_MATCHES = 2500
@@ -24,9 +25,12 @@ MIN_NORMAL_ALIGNMENT = 0.90
 SEARCH_RADIUS = 2 * MAX_SURFACE_DISTANCE
 MIN_SPACING, MAX_SPACING = 0.45 * UV_PITCH, 1.85 * UV_PITCH
 MATCH_CELL = SEARCH_RADIUS + 2 * 1.85
-VOXEL_MM = 0.002399
+VOXEL_MM = NATIVE_VOXEL_UM / 1000
+MAX_GAP = 12.0
+MIN_GAP_MATCHES = 6
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.80
+FULL_SHEET_SPAN_MM = 15.0
 MERGE_RADIUS = 1.5
 FIT_GRID_STEP = 8
 FIT_NEIGHBORS = 512
@@ -558,6 +562,44 @@ def export_obj(path, chart, normals):
             np.savetxt(obj, np.repeat(triangles, 3, axis=1), fmt="f %d/%d/%d %d/%d/%d %d/%d/%d")
 
 
+def boundary_gap(a, b, rims):
+    """Find paired tangent rims with a signed normal and XYZ gap limit."""
+    lo = np.maximum(a.world_bounds[0], b.world_bounds[0]) - MAX_GAP
+    hi = np.minimum(a.world_bounds[1], b.world_bounds[1]) + MAX_GAP
+    if np.any(lo > hi):
+        return None
+    boundaries = []
+    for chart in (a, b):
+        if chart.name not in rims:
+            rim = chart.valid & ~ndi.binary_erosion(chart.valid)
+            rims[chart.name] = chart.xyz[rim], surface_normals(chart)[rim]
+        xyz, normals = rims[chart.name]
+        keep = ((xyz >= lo) & (xyz <= hi)).all(axis=1)
+        boundaries.append((xyz[keep], normals[keep]))
+    (left, nl), (right, nr) = boundaries
+    if not len(left) or not len(right):
+        return None
+    distance, j = cKDTree(right).query(left, distance_upper_bound=np.nextafter(MAX_GAP, np.inf))
+    i = np.flatnonzero(np.isfinite(distance))
+    j = j[i]
+    gap = right[j] - left[i]
+    dots = np.sum(nl[i] * nr[j], axis=1)
+    # Limit normal displacement from both endpoints so parallel wraps with
+    # close projected rims cannot join across the scroll thickness.
+    aligned = ((dots >= MIN_NORMAL_ALIGNMENT)
+               & (np.abs(np.sum(nl[i] * gap, axis=1)) <= MAX_SURFACE_DISTANCE)
+               & (np.abs(np.sum(nr[j] * gap, axis=1)) <= MAX_SURFACE_DISTANCE))
+    i, j = i[aligned], j[aligned]
+    if min(len(i), len(np.unique(j))) < MIN_GAP_MATCHES:
+        return None
+    return dict(matches=len(i), median_distance_voxels=float(np.median(distance[i])),
+                max_distance_voxels=float(distance[i].max()),
+                min_normal_dot=float(dots[aligned].min()),
+                mean_signed_normal_alignment=float(dots[aligned].mean()),
+                normal_polarity=1, cross_z=a.z_bounds != b.z_bounds,
+                joins=(left[i], right[j], nl[i], nr[j]))
+
+
 def connected_groups(charts, hip):
     """Build connected components of the local surface overlap graph."""
     neighbors = [[] for _ in charts]
@@ -568,22 +610,42 @@ def connected_groups(charts, hip):
             neighbors[i].append(j)
             neighbors[j].append(i)
             edges.append((i, j, evidence))
-    groups = []
-    visited = set()
-    for i in range(len(charts)):
-        if i in visited:
+    def components():
+        groups = []
+        visited = set()
+        for i in range(len(charts)):
+            if i in visited:
+                continue
+            group = [i]
+            visited.add(i)
+            for j in group:
+                for k in neighbors[j]:
+                    if k not in visited:
+                        group.append(k)
+                        visited.add(k)
+            groups.append(group)
+        return groups
+
+    overlap_groups = components()
+    membership = {}
+    for group in overlap_groups:
+        membership.update((i, group[0]) for i in group)
+    rims = {}
+    gaps = []
+    for i, j in combinations(range(len(charts)), 2):
+        if membership[i] == membership[j]:
             continue
-        group = [i]
-        visited.add(i)
-        for j in group:
-            for k in neighbors[j]:
-                if k not in visited:
-                    group.append(k)
-                    visited.add(k)
-        groups.append(group)
+        evidence = boundary_gap(charts[i], charts[j], rims)
+        if evidence is not None:
+            gaps.append((i, j, evidence))
+    for i, j, evidence in gaps:
+        neighbors[i].append(j)
+        neighbors[j].append(i)
+    groups = components()
+    edges.extend(gaps)
     sizes = [np.count_nonzero(chart.valid) for chart in charts]
     groups.sort(key=lambda group: sum(sizes[i] for i in group), reverse=True)
-    return groups, edges
+    return groups, edges, overlap_groups
 
 
 def component_polarities(group, edges):
@@ -606,7 +668,7 @@ def component_polarities(group, edges):
     return signs
 
 
-def merge_component(group, charts, signs):
+def merge_component(group, charts, signs, edges):
     """Keep the most interior sample in each cross-chart XYZ neighborhood."""
     clouds, normals, clearance = [], [], []
     for i in group:
@@ -660,6 +722,24 @@ def merge_component(group, charts, signs):
     xyz = np.concatenate([points[mask] for points, mask in zip(clouds, keep)])
     unit_normals = np.concatenate([n[mask] for n, mask in zip(normals, keep)])
     owners = np.repeat(group, [placement["merged_samples"] for placement in placements])
+    bridges = []
+    for i, j, evidence in edges:
+        if i not in signs or j not in signs or "joins" not in evidence:
+            continue
+        a, b, na, nb = evidence["joins"]
+        # Add interior support at no more than one native voxel per step.
+        # Synthetic support carries no source ownership.
+        intervals = np.ceil(np.linalg.norm(b - a, axis=1)).astype(np.intp)
+        step, pair = np.nonzero(np.arange(1, int(MAX_GAP))[:, None] < intervals)
+        weights = ((step + 1) / intervals[pair]).astype(np.float32)[:, None]
+        points = a[pair] + weights * (b[pair] - a[pair])
+        first, last = na[pair] * signs[i], nb[pair] * signs[j]
+        normals = first + weights * (last - first)
+        bridges.append((points, normals))
+    if bridges:
+        xyz = np.concatenate([xyz, *(points for points, _ in bridges)])
+        unit_normals = np.concatenate([unit_normals, *(n for _, n in bridges)])
+        owners = np.pad(owners, (0, len(xyz) - len(owners)), constant_values=-1)
     return xyz, unit_normals, owners, placements
 
 
@@ -713,13 +793,19 @@ def surface_coordinates(xyz, normals):
     return centered @ np.column_stack((planar_u, axial)), "pca"
 
 
-def grid_surface(xyz, normals, owners):
+def grid_surface(xyz, normals, owners, *, require_full_sheet=False):
     """Fit one smooth XYZ field and sample it over the merged cloud's support."""
     uv, parameterization = surface_coordinates(xyz, normals)
     low = np.floor(uv.min(axis=0) / UV_PITCH).astype(int)
     high = np.ceil(uv.max(axis=0) / UV_PITCH).astype(int)
     uv = uv / UV_PITCH - low
     shape = tuple((high - low + 1)[::-1])
+    max_short_span = (min(shape) - 1) * MAX_SPACING * VOXEL_MM
+    if require_full_sheet and max_short_span < FULL_SHEET_SPAN_MM:
+        raise WeldedGeometryError(
+            f"Reparameterized canvas {shape[1]} × {shape[0]} has a shorter-axis "
+            f"upper bound of {max_short_span:.3f} mm"
+        )
     tree = cKDTree(uv)
     valid = np.empty(shape, bool)
     owner = np.full(shape, -1, np.int32)
@@ -788,7 +874,7 @@ def main():
     parser.add_argument("--patch-dir", type=Path, action="append", default=[],
                         help="Additional pipeline run or certified sheet directory (repeatable)")
     parser.add_argument("--require-full-sheet", action="store_true",
-                        help="Export only assemblies spanning at least 15 mm and 1800 UV pixels on each axis")
+                        help="Export only assemblies spanning at least 15 mm of continuous arc on each axis")
     args = parser.parse_args()
     ensure_environment()
     out = args.output_dir.resolve()
@@ -807,40 +893,55 @@ def main():
     hip = StitchHIP()
     diagnostics = dict(min_overlap_matches=MIN_OVERLAP_MATCHES,
                        max_median_distance_voxels=MAX_SURFACE_DISTANCE,
-                       min_abs_normal_alignment=MIN_NORMAL_ALIGNMENT)
+                       min_abs_normal_alignment=MIN_NORMAL_ALIGNMENT,
+                       max_gap_voxels=MAX_GAP, min_gap_normal_dot=MIN_NORMAL_ALIGNMENT)
 
-    groups, edges = connected_groups(charts, hip)
+    groups, edges, overlap_groups = connected_groups(charts, hip)
     cross_z = {i for i, _, data in edges if data["cross_z"]}
     groups.sort(key=lambda group: (-len(group), cross_z.isdisjoint(group)))
     diagnostics["overlaps"] = [
         dict(base=charts[i].name, patch=charts[j].name, **evidence)
-        for i, j, evidence in edges
+        for i, j, evidence in edges if "joins" not in evidence
     ]
-    print(f"Registered {len(edges)} local overlaps in {len(groups)} components", flush=True)
+    diagnostics["gap_bridges"] = [
+        dict(base=charts[i].name, patch=charts[j].name,
+             **{key: value for key, value in evidence.items() if key != "joins"})
+        for i, j, evidence in edges if "joins" in evidence
+    ]
+    print(f"Registered {len(diagnostics['overlaps'])} overlaps and "
+          f"{len(diagnostics['gap_bridges'])} gap bridges in {len(groups)} components", flush=True)
     diagnostics["components"] = [
         dict(patches=[charts[i].name for i in group],
              source_pixels=sum(int(charts[i].valid.sum()) for i in group))
         for group in groups
     ]
+    overlap_edges = [(i, j, data) for i, j, data in edges if "joins" not in data]
+    candidates = [(group, diagnostic, edges)
+                  for group, diagnostic in zip(groups, diagnostics["components"])]
+    combined = {frozenset(group) for group in groups}
+    for group in sorted(overlap_groups, key=len, reverse=True):
+        if frozenset(group) not in combined:
+            diagnostic = dict(patches=[charts[i].name for i in group], overlap_only=True)
+            candidates.append((group, diagnostic, overlap_edges))
+            diagnostics["components"].append(diagnostic)
     best = None
-    for group, diagnostic in zip(groups, diagnostics["components"]):
+    for group, diagnostic, component_edges in candidates:
         if best is not None:
             diagnostic["skipped"] = "Higher-priority component passed the export requirements"
             continue
         try:
             print(f"Merging component of {len(group)} charts", flush=True)
-            signs = component_polarities(group, edges)
-            xyz, cloud_normals, sources, placements = merge_component(group, charts, signs)
-            chart, normals, owner, origin, parameterization = grid_surface(xyz, cloud_normals, sources)
+            signs = component_polarities(group, component_edges)
+            xyz, cloud_normals, sources, placements = merge_component(group, charts, signs, component_edges)
+            chart, normals, owner, origin, parameterization = grid_surface(
+                xyz, cloud_normals, sources, require_full_sheet=args.require_full_sheet,
+            )
             merged_samples = len(xyz)
             del xyz, cloud_normals, sources
             projected_pixels = int(chart.valid.sum())
             diagnostic.update(canvas_origin_uv=origin, projected_uv_shape=list(chart.valid.shape),
                               projected_valid_pixels=projected_pixels,
                               parameterization=parameterization, merged_samples=merged_samples)
-            if args.require_full_sheet and (min(chart.valid.shape) < 1800
-                    or (min(chart.valid.shape) - 1) * MAX_SPACING * VOXEL_MM < 15):
-                raise WeldedGeometryError("Reparameterized canvas cannot reach the full-sheet size target")
             spans = physical_spans(chart)
             diagnostic.update(projected_width_mm=spans[0], projected_height_mm=spans[1])
             print(f"Component of {len(group)} charts on {chart.valid.shape}, "
@@ -859,7 +960,7 @@ def main():
             for i, placement in zip(group, placements):
                 placement["retained_source_pixels"] = int(retained[i + 1])
             spans = physical_spans(chart)
-            target = min(chart.valid.shape) >= 1800 and min(spans) >= 15
+            target = min(spans) >= FULL_SHEET_SPAN_MM
             pixels = int(chart.valid.sum())
             diagnostic.update(retained_pixels=pixels, final_uv_shape=list(chart.valid.shape),
                               chart_width_mm=spans[0], chart_height_mm=spans[1])
@@ -900,7 +1001,7 @@ def main():
             chart_width_mm=width_mm, chart_height_mm=height_mm,
             target_size_reached=target,
             ct_only=True, artifacts=str(dest),
-            sampling_benchmark=json.loads((dest / "sampling_report.json").read_text()).get("benchmark"),
+            sampling_report=str(dest / "sampling_report.json"),
             inference_report=str(dest / "04_report.json"),
         )
         atomic_json(dest / "stitch_report.json", report)

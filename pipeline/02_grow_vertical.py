@@ -1,6 +1,7 @@
 """Bidirectional CT ridge growth using a transported 3D tangent frame."""
 
 import ctypes as C
+from itertools import product
 import json
 
 import numpy as np
@@ -74,7 +75,7 @@ def triangles(xyz, valid):
     )
 
 
-def sample_points(reader, xyz, normal, valid, offsets, *, side=0, stack=None):
+def sample_points(reader, xyz, normal, valid, offsets, *, side=0, stack=None, partial=False):
     """GPU trilinear normal stacks in small chart tiles; there is no CPU fallback."""
     lib = library("libhip_surface_sampler.so")
     function = lib.sample_recto_depth_stack_hip if side else lib.sample_surface_depth_stack_hip
@@ -102,7 +103,8 @@ def sample_points(reader, xyz, normal, valid, offsets, *, side=0, stack=None):
     if stack is None:
         stack = np.zeros((len(offsets), h, w), np.uint8)
     coverage = np.zeros((h, w), bool)
-    for sl, ct, local, norms, mask in sampling_tiles(reader, xyz, normal, valid, lower, upper):
+    tiles = sampling_tiles(reader, xyz, normal, valid, lower, upper, offsets if partial else None)
+    for sl, ct, local, norms, mask in tiles:
         result = np.empty((len(offsets), *mask.shape), np.uint8)
         good = np.empty_like(result)
         check(
@@ -125,7 +127,38 @@ def sample_points(reader, xyz, normal, valid, offsets, *, side=0, stack=None):
     return stack, coverage
 
 
-def sampling_tiles(reader, xyz, normal, valid, lower, upper):
+def cached_sampling_brick(reader, lo, hi, points, normals, mask, offsets):
+    """Mask stacks whose trilinear stencils touch a missing offline chunk."""
+    brick = np.zeros(tuple((hi - lo)[::-1]), np.uint8)
+    pitch = reader.chunks[::-1]
+    available = np.ones(brick.shape, bool)
+    ranges = [range(a, b + 1) for a, b in zip(lo // pitch, (hi - 1) // pitch)]
+    for key in product(*ranges):
+        origin = np.asarray(key) * pitch
+        start = np.maximum(origin, lo)
+        stop = np.minimum(origin + pitch, hi)
+        dst = tuple(slice(a, b) for a, b in zip((start - lo)[::-1], (stop - lo)[::-1]))
+        src = tuple(slice(a, b) for a, b in zip((start - origin)[::-1], (stop - origin)[::-1]))
+        try:
+            brick[dst] = reader.chunk(key[::-1])[src]
+        except FileNotFoundError:
+            available[dst] = False
+    # Erode toward the lower corner of each trilinear stencil.
+    support = available.copy()
+    for axis in range(3):
+        lower, upper = [slice(None)] * 3, [slice(None)] * 3
+        lower[axis], upper[axis] = slice(None, -1), slice(1, None)
+        support[tuple(lower)] &= support[tuple(upper)]
+    active = mask.view(bool)
+    local = points[active] - lo + offsets[:, None, None] * normals[active]
+    indices = np.floor(local).astype(np.intp)
+    inside = ((indices >= 0) & (indices < hi - lo - 1)).all(axis=-1)
+    indices = np.clip(indices, 0, hi - lo - 1)
+    active[active] = (inside & support[tuple(indices[..., ::-1].transpose(2, 0, 1))]).all(axis=0)
+    return brick
+
+
+def sampling_tiles(reader, xyz, normal, valid, lower, upper, partial_offsets=None):
     """Yield a CT support brick and local geometry for each covered UV tile."""
     h, w = valid.shape
     for y in range(0, h, 32):
@@ -156,7 +189,12 @@ def sampling_tiles(reader, xyz, normal, valid, lower, upper):
             hi = np.minimum(hi, reader.shape[::-1])
             if np.any(hi <= lo):
                 continue
-            ct = reader.read(lo, hi)
+            try:
+                ct = reader.read(lo, hi)
+            except FileNotFoundError:
+                if partial_offsets is None or not reader.offline:
+                    raise
+                ct = cached_sampling_brick(reader, lo, hi, points, norms, mask, partial_offsets)
             local = np.ascontiguousarray(points - lo, np.float64)
             yield sl, ct, local, norms, mask
 

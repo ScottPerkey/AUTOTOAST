@@ -21,6 +21,9 @@ PYTHON = "/home/arch/.conda/envs/vesuvius-rocm/bin/python"
 PRELOAD = "/opt/rocm/lib/libhsa-runtime64.so"
 NO_PATCH_GEOMETRY = 2
 ASSEMBLY_UV_PITCH = 2
+NATIVE_VOXEL_UM = 2.399
+MODEL_PITCH_UM = 7.91
+MODEL_PITCH_VOXELS = MODEL_PITCH_UM / NATIVE_VOXEL_UM
 STAGES = (
     "01_stream_and_seed",
     "02_grow_vertical",
@@ -110,6 +113,21 @@ def patch_windows(low, high, width, overlap):
     ]
 
 
+def expanded_windows(low, high, base, width, overlap):
+    """Extend both ends of the original window lattice and preserve its IDs."""
+    windows = patch_windows(*base, width, overlap)
+    left, right = [], []
+    edge = windows[0][0]
+    while low < edge:
+        edge = max(low, edge - (width - overlap))
+        left.append((edge, min(high, edge + width)))
+    edge = windows[-1][1]
+    while high > edge:
+        edge = min(high, edge + width - overlap)
+        right.append((max(low, edge - width), edge))
+    return list(dict.fromkeys([*reversed(left), *windows, *right]))
+
+
 def run_stage(stage, out, extra=()):
     print(f"Stage {stage}: {STAGES[stage - 1]} ({out})", flush=True)
     subprocess.run(
@@ -151,18 +169,32 @@ def completed_patch(path):
 
 def tiled_patches(out, cfg, stages):
     x0, y0, x1, y1 = cfg["xy_bounds"]
+    z0, z1 = cfg["z_bounds"]
+    base = cfg.get("tile_base_bounds", cfg)
+    bx0, by0, bx1, by1 = base["xy_bounds"]
     windows = product(
-        patch_windows(*cfg["z_bounds"], 2048, 1024),
-        patch_windows(y0, y1, 3000, 1024),
-        patch_windows(x0, x1, 3000, 1024),
+        expanded_windows(z0, z1, base["z_bounds"], 2048, 1024),
+        expanded_windows(y0, y1, (by0, by1), 3000, 1024),
+        expanded_windows(x0, x1, (bx0, bx1), 3000, 1024),
     )
-    for (za, zb), (ya, yb), (xa, xb) in windows:
-        patch = out / "patches" / f"z{za}_{zb}_y{ya}_{yb}_x{xa}_{xb}"
-        if completed_patch(patch):
+    # Reuse any completed windows from earlier expansions, including edge
+    # windows that moved when a later expansion extended the lattice farther.
+    reused = set()
+    for patch in sorted((out / "patches").glob("*")):
+        if not completed_patch(patch):
+            continue
+        saved = configuration(patch)
+        xa, ya, xb, yb = saved["xy_bounds"]
+        za, zb = saved["z_bounds"]
+        if x0 <= xa < xb <= x1 and y0 <= ya < yb <= y1 and z0 <= za < zb <= z1:
+            reused.add(patch)
             print(f"Reusing Stage 3 results: {patch}", flush=True)
             if 4 in stages and not any(stage < 4 for stage in stages):
                 run_stage(4, patch)
             yield patch
+    for (za, zb), (ya, yb), (xa, xb) in windows:
+        patch = out / "patches" / f"z{za}_{zb}_y{ya}_{yb}_x{xa}_{xb}"
+        if patch in reused:
             continue
         if any(stage < 5 for stage in stages):
             atomic_json(patch / "run_config.json", dict(
@@ -196,7 +228,7 @@ def main():
     parser.add_argument("--tile-patches", action=argparse.BooleanOptionalAction, default=None,
                         help="Run stages 1–4 on overlapping native CT windows before stage 5")
     parser.add_argument("--require-full-sheet", action=argparse.BooleanOptionalAction, default=None,
-                        help="Require a stage 5 assembly spanning 15 mm and 1800 UV pixels on both axes")
+                        help="Require a stage 5 assembly spanning 15 mm of continuous arc on both axes")
     parser.add_argument(
         "--offline",
         action=argparse.BooleanOptionalAction,
@@ -266,11 +298,19 @@ def main():
         source_level=0,
     )
     if prior:
-        for key in ("xy_bounds", "z_bounds", "seed_z"):
-            if config[key] != prior[key]:
-                parser.error(
-                    f"{key} differs from the saved run; use a new output directory"
-                )
+        if xy != prior["xy_bounds"] or zb != prior["z_bounds"]:
+            px0, py0, px1, py1 = prior["xy_bounds"]
+            x0, y0, x1, y1 = xy
+            pz0, pz1 = prior["z_bounds"]
+            if not (tiled and prior.get("tile_patches") and x0 <= px0 and y0 <= py0
+                    and x1 >= px1 and y1 >= py1 and zb[0] <= pz0 and zb[1] >= pz1):
+                parser.error("Saved bounds can only expand in a tiled run")
+        if seed != prior["seed_z"]:
+            parser.error("seed-z differs from the saved run; use a new output directory")
+        if tiled and prior.get("tile_patches"):
+            config["tile_base_bounds"] = prior.get("tile_base_bounds", {
+                "xy_bounds": prior["xy_bounds"], "z_bounds": prior["z_bounds"],
+            })
         # Resume preserves settings unless an option was explicitly supplied.
         explicit = {arg.split("=", 1)[0] for arg in sys.argv[1:]}
         for key in ("offline", "max_seeds", "expand_steps", "fit_iterations"):

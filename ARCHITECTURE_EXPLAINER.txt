@@ -308,14 +308,14 @@ Cache integrity errors still propagate.
 
 1. Compute native-volume support boxes for 32-by-32 UV tiles, from the
    extrema of P+d*n (plus margins for interpolation and recto offsets).
-   Sample raw center depths -31..30 for a patch or -32..32 for an assembly.
-   In both cases save the seven center layers -3..3 as fibers7.tif. Write
-   an assembly's 65 unshifted layers individually, numbered 00 through 64.
-   The assembly sampler uploads each CT brick once. Its fused HIP kernel
-   computes both face centers and samples the 65 unshifted and 136 shifted
-   layers in one launch. The workspace reuses pinned CT and output buffers
-   across tiles. The host prefetches the next brick during sampling. TIFF and
-   model input stacks are written on disk by UV tile.
+   For a patch, sample raw center depths -31..30. For an assembly, use HIP
+   trilinear interpolation on the original CT at (layer - 32) * 7.91 µm
+   along the unit normal. This is 7.91 / 2.399 native voxels per layer.
+   Keep the two-voxel UV grid in the exported 65 TIFFs numbered 00 through 64.
+   Save the seven central layers as fibers7.tif and record pitch and
+   CT coverage in sampling_report.json and inference_valid.npy. If an offline
+   tile has a missing chunk, keep stacks with complete trilinear stencils
+   and mask stacks that would touch missing CT.
 2. For patch inference, sample the recto-aligned stack for each face (Reverse uses side -1,
    Forward +1). The GPU finds a sub-voxel surface-face center along each
    normal, then samples all 68 offsets -34..33 from it. Keep a pixel for
@@ -339,24 +339,27 @@ Cache integrity errors still propagate.
    including genuine zero-intensity CT values. Empty tiles borrow the nearest
    populated transfer curve. Interpolate the curves at valid pixels and leave
    invalid pixels black in all three panels.
-5. For a stitched assembly, run the Torch process directly on the 65 registered
-   TIFFs. The current 3-D checkpoint takes one input channel with 62 depth
-   layers, so select TIFFs 01 through 62 (offsets -31..30 from layer 32).
-   Intersect the nonzero depth footprint with the saved masks when present.
+5. For a stitched assembly, resample UV from the two-voxel export grid to
+   7.91 µm per model pixel using mask-normalized antialiasing. The checkpoint
+   takes one input channel with 62 layers, so select TIFFs 01 through 62.
+   At 7.91 µm spacing, the 62 layer centers span 482.51 µm and cover
+   490.42 µm including the half-layer extent at each end.
    Standardize each 256-by-256 tile using one mean and standard deviation
    across the selected depths and valid UV pixels. Masked and padded inputs
    are zero. Use stride 128 and a final tile flush to the edge. Run identity,
    a 90-degree rotation, a horizontal flip, and rotation followed by flip.
    Undo each transform on the logits, average, interpolate to tile size,
    blend overlapping logits with the floored Hann window, then apply sigmoid.
-6. Save tta_probability.tif as the raw float probability map. Estimate the
+6. Interpolate the fused probability back onto the full export UV grid,
+   normalize by interpolated mask support and zero invalid pixels. Save
+   tta_probability.tif as the raw float probability map. Estimate the
    local probability background as G_48*p divided by G_48*valid and save the
    signed difference in high_pass_residual.tif. The PNG shows the center
    seven-layer CLAHE texture, the raw TTA probability, and the high-pass
    residual with valid-mask CLAHE. Map probability and residual display
    values through their valid 2nd and 98th percentiles. Stage 4 records the
    selected layers, GPU, TTA counts, timings and display ranges in 04_report.json.
-   To rerender an existing export from its TIFFs alone, run
+   To rerender an export with the 7.91 µm TIFFs and their sampling report, run
    "$PYTHON" pipeline/04_infer_and_render.py --assembly <assembly-dir>.
 
 05 — Patch discovery, registration, welded geometry and export
@@ -368,7 +371,10 @@ Cache integrity errors still propagate.
    adjacent starts, maintaining at least 1024 voxels of overlap.
    Run each unfinished window at its central seed Z. A valid 03_report.json
    with matching per-sheet certificates and readable arrays reuses the Stage 3
-   results. Empty or uncertifiable windows are skipped. CT, runtime and other
+   results. Expanding a saved tiled ROI keeps the original window lattice
+   and includes certified windows from earlier expansions. New windows extend
+   the lattice to the requested bounds. Empty or uncertifiable windows are skipped.
+   CT, runtime and other
    failures propagate. Stage 5 can also accept repeated --patch-dir
    arguments pointing to certified charts or pipeline runs. Discovery walks
    patches/*/surfaces/sheet_* and checks the per-sheet certified and ct_only
@@ -386,13 +392,19 @@ Cache integrity errors still propagate.
    incident triangle normal near boundaries. Apply the same tests within
    and across XY and Z windows. Record the relative normal polarity and
    its mean signed dot product on every link.
-3. Follow XY and Z links transitively in the XYZ overlap graph to form
-   connected components and propagate the relative normal signs. Reject
-   inconsistent polarity around cycles.
+3. First group the overlap links, then test rims between distinct groups.
+   A gap link requires at least six distinct matched rim samples on each side.
+   Each pair must be within 12 native voxels in XYZ, with a signed normal
+   dot product of at least 0.90 and at most 2.5 voxels of displacement along
+   either endpoint normal. Wraps separated by 16 voxels cannot pass the
+   distance limit. Follow XY and Z links transitively and propagate the
+   relative normal signs. Reject inconsistent polarity around cycles.
    Collect certified XYZ samples and aligned unit normals in CT voxel space.
    Compute each sample's Euclidean distance to its source mask boundary,
    including holes and the outer rim. Where samples from different charts
    lie within 1.5 voxels, favor the sample with higher interior clearance.
+   Interpolate XYZ and normals between accepted rim pairs at intervals of
+   at most one voxel. Interpolated support carries no source ownership.
 4. Derive a fresh orthonormal PCA frame from the merged XYZ cloud and
    orient it using the source normals. Fit a transverse circle about the
    longitudinal PCA axis. Use cylindrical arc length when radial directions
@@ -429,8 +441,8 @@ Cache integrity errors still propagate.
    size requirements. Crop to the retained mask. Measure
    the longest uninterrupted XYZ arc along each UV axis by summing
    consecutive distances and multiplying by the
-   native voxel pitch. With --require-full-sheet, both axes must reach 1800
-   samples and 15 mm of arc. A passing assembly writes native XYZ positions
+   native voxel pitch. With --require-full-sheet, both axes must reach
+   15 mm of arc. A passing assembly writes native XYZ positions
    and UVs ((u+0.5)/W, 1-(v+0.5)/H) to surface.obj. Stage 5 calls the Stage 4
    sampler to write 65 registered TIFF layers, then runs tiled TTA inference
    in a separate Stage 4 process to render the native-size three-panel PNG.
@@ -442,7 +454,7 @@ Cache integrity errors still propagate.
 Example expanded run:
   PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
   "$PYTHON" pipeline/run_pipeline.py --output-dir outputs/recto_15mm_verify \
-    --xy-bounds 7500 4800 12200 9500 --z-bounds 6000 12144 \
+    --xy-bounds 7500 4800 12200 9500 --z-bounds 6000 13168 \
     --tile-patches --require-full-sheet --max-seeds 6 --stages 1,2,3,5
 For already generated tiled patches, run the same output directory with
 --stages 5. Explicit --patch-dir arguments can supplement tiled patches.
@@ -922,3 +934,27 @@ Mask-normalized Gaussian smoothing at sigma 48 yielded a valid-pixel
 standard deviation of 0.05030 on the raw probability and 0.01243 on the
 high-pass residual. The mesh, all 65 source TIFFs and the CT cache manifest
 matched their pre-inference SHA-256 hashes.
+
+PHYSICAL-SCALE AND GAP-BRIDGE VERIFICATION
+-------------------------------------------
+
+The initial offline pass registered 29 overlaps and 19 gap links across
+93 charts from 20 cached windows. The combined graph had 56 components.
+The seven-chart candidate failed the 80% post-ARAP retention gate. A
+five-chart candidate retained 883,728 of 971,667 projected vertices and
+formed one edge-connected quad component on a 1387 x 1546 UV grid.
+Its nominal UV extent was 6.650 x 7.413 mm and its longest uninterrupted
+XYZ arcs were 2.759 x 2.598 mm.
+
+Offline physical-scale sampling retained 883,714 vertices with complete
+CT stencils. Verification decoded all 65 TIFFs and compared them with
+direct CPU trilinear CT values at seven vertices. The RX 9070 evaluated
+168 model views across 42 tiles. The full-resolution PNG decoded at
+4161 x 1546 and the saved probability and residual maps were finite and
+zero outside the inference mask.
+
+Expanding Z to [6000,13168) reused all 20 existing windows and certified
+21 more charts across four added windows. Stage 5 evaluated 114 charts
+and found 37 overlap links and 25 gap links in 67 components. The largest
+shorter-axis upper bound was 12.303 mm. The full-sheet gate rejected
+every candidate and left the verified five-chart export in place.

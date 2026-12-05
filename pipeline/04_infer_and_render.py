@@ -2,12 +2,9 @@
 
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-import ctypes as C
 import json
 from pathlib import Path
 import subprocess
-import sys
 from time import perf_counter
 
 import cv2
@@ -18,23 +15,21 @@ from scipy.special import expit
 
 from run_pipeline import (
     ASSEMBLY_UV_PITCH,
+    MODEL_PITCH_UM,
+    MODEL_PITCH_VOXELS,
     PYTHON,
     ROOT,
     atomic_json,
-    check,
     configuration,
     ensure_environment,
     environment,
     module,
-    library,
-    ptr,
 )
 
 
 SLIDES = tuple(range(-3, 4))
 MODEL_OFFSETS = np.arange(-31, 31)
 SLIDING_OFFSETS = np.arange(-34, 34)
-RECTO_DROP_EPSILON = 1e-9
 SURFACE_DEPTH = 65
 TILE_SIZE = 256
 TILE_STRIDE = 128
@@ -42,106 +37,26 @@ TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
 BACKGROUND_SIGMA = 48
 
 
-def cpu_assembly_tile(ct, xyz, normals, mask):
-    """SciPy reference for the three fused stacks, including recto offsets."""
-    points, directions = xyz[mask], normals[mask]
-
-    def sample(depth):
-        coordinates = points[None, :, :] + depth[..., None] * directions[None, :, :]
-        return ndi.map_coordinates(
-            ct, coordinates[..., ::-1].transpose(2, 0, 1), order=1,
-            prefilter=False, output=np.float64, cval=np.nan,
-        )
-
-    stacks = [sample(np.arange(-32, 33)[:, None])]
-    for side in (-1, 1):
-        profile = sample(side * (np.arange(22)[:, None] - 2) * 0.25)
-        drops = profile[:-4] - profile[4:]
-        search = np.where(np.isfinite(drops[1:17]), drops[1:17], -np.inf)
-        peak = search.max(axis=0)
-        # Keep the first of numerically tied candidates, as in the HIP sampler.
-        best = 1 + (search >= peak - RECTO_DROP_EPSILON).argmax(axis=0)
-        ix = np.arange(len(best))
-        strength = drops[best, ix]
-        left, right = drops[best - 1, ix], drops[best + 1, ix]
-        curvature = left - 2 * strength + right
-        refinement = np.divide(0.5 * (left - right), curvature, out=np.zeros_like(curvature),
-                               where=curvature < -1e-6)
-        center = np.where(peak > RECTO_DROP_EPSILON,
-                          side * 0.25 * (best + refinement.clip(-0.5, 0.5)), 0)
-        stacks.append(sample(SLIDING_OFFSETS[:, None] + center))
-    return np.concatenate(stacks)
-
-
 def sample_assembly(folder, reader, xyz, normal, valid, geometry):
-    paths, stacks = [], []
-    if folder is not None:
-        paths = [folder / name for name in
-                 (".unshifted.tif", "reverse_recto_depth68.tif", "forward_recto_depth68.tif")]
-        stacks = [tifffile.memmap(path, shape=(depth, *valid.shape), dtype=np.uint8,
-                                 bigtiff=True, photometric="minisblack")
-                  for path, depth in zip(paths, (65, 68, 68))]
-    lib = library("libhip_surface_sampler.so")
-    p = C.c_void_p
-    lib.assembly_sampler_create.argtypes = [C.POINTER(p)]
-    lib.assembly_sampler_destroy.argtypes = [p]
-    lib.assembly_sampler_destroy.restype = None
-    lib.assembly_sample_tile.argtypes = [p, p] + [C.c_int] * 3 + [p] * 3 + [C.c_int, p, p]
-    handle = p()
-    inference = np.zeros_like(valid) if folder is not None else None
-    benchmark = dict(tiles=0, valid_pixels=0, cpu_seconds=0.0, hip_seconds=0.0)
+    """Export a full UV grid with direct CT samples at each physical depth."""
+    volume = folder / "surface_volume"
+    volume.mkdir(exist_ok=True)
+    scratch = folder / ".surface_stack.tif"
+    stack = tifffile.memmap(scratch, shape=(SURFACE_DEPTH, *valid.shape),
+                            dtype=np.uint8, bigtiff=True, photometric="minisblack")
     try:
-        check(lib.assembly_sampler_create(C.byref(handle)))
-        tiles = geometry.sampling_tiles(reader, xyz, normal, valid, -39, 38)
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ct-assembly-tiles") as prefetch:
-            pending = prefetch.submit(next, tiles, None)
-            while (tile := pending.result()) is not None:
-                pending = prefetch.submit(next, tiles, None)
-                sl, ct, points, normals, mask = tile
-                pixels = mask.size
-                result = np.empty((201, *mask.shape), np.uint8)
-                missing = np.empty(mask.shape, np.uint32)
-                start = perf_counter()
-                check(lib.assembly_sample_tile(
-                    handle, ptr(ct), *ct.shape, ptr(points), ptr(normals), ptr(mask), pixels,
-                    ptr(result), ptr(missing),
-                ))
-                hip_seconds = perf_counter() - start
-                active = mask.view(bool)
-                if benchmark["tiles"] < 8 and np.count_nonzero(active) >= 128:
-                    start = perf_counter()
-                    reference = cpu_assembly_tile(ct, points, normals, active)
-                    benchmark["cpu_seconds"] += perf_counter() - start
-                    benchmark["hip_seconds"] += hip_seconds
-                    benchmark["tiles"] += 1
-                    benchmark["valid_pixels"] += int(active.sum())
-                    rounded = np.nan_to_num(reference + 0.5).astype(np.uint8)
-                    # The CPU and HIP may round opposite ways at an exact half-step.
-                    np.testing.assert_allclose(result[:, active].astype(np.int16), rounded, atol=1, rtol=0)
-                if folder is None:
-                    if benchmark["tiles"] == 8:
-                        break
-                    continue
-                current = active.copy()
-                for bit, stack, source in zip((1, 2, 4), stacks, (result[:65], result[65:133], result[133:])):
-                    current &= (missing & bit) == 0
-                    source[:, ~current] = 0
-                    stack[(slice(None), *sl)] = source
-                inference[sl] = current
-    finally:
-        lib.assembly_sampler_destroy(handle)
-    if folder is not None:
-        volume = folder / "surface_volume"
-        volume.mkdir(exist_ok=True)
-        for i, layer in enumerate(stacks[0]):
+        offsets = (np.arange(SURFACE_DEPTH) - SURFACE_DEPTH // 2) * MODEL_PITCH_VOXELS
+        _, coverage = geometry.sample_points(
+            reader, xyz, normal, valid, offsets, stack=stack, partial=reader.offline,
+        )
+        for i, layer in enumerate(stack):
+            layer[~coverage] = 0
             tifffile.imwrite(volume / f"{i:02d}.tif", layer)
-        tifffile.imwrite(folder / "fibers7.tif", stacks[0][29:36])
-        for stack in stacks:
-            stack.flush()
-        paths[0].unlink()
-    if benchmark["tiles"]:
-        benchmark["speedup"] = benchmark["cpu_seconds"] / benchmark["hip_seconds"]
-    return inference, benchmark
+        tifffile.imwrite(folder / "fibers7.tif", stack[29:36], photometric="minisblack")
+    finally:
+        del stack
+        scratch.unlink(missing_ok=True)
+    return coverage
 
 
 def sample_worker(out, folder, assembly):
@@ -155,9 +70,9 @@ def sample_worker(out, folder, assembly):
     xyz = np.load(folder / "xyz.npy", mmap_mode="r")
     normal = np.load(folder / "normals.npy", mmap_mode="r")
     valid = np.load(folder / "valid.npy")
-    benchmark = None
     if assembly:
-        valid, benchmark = sample_assembly(folder, reader, xyz, normal, valid, geometry)
+        (folder / "sampling_report.json").unlink(missing_ok=True)
+        valid = sample_assembly(folder, reader, xyz, normal, valid, geometry)
     else:
         stack, coverage = geometry.sample_points(reader, xyz, normal, valid, MODEL_OFFSETS)
         valid &= coverage
@@ -182,13 +97,14 @@ def sample_worker(out, folder, assembly):
     atomic_json(
         folder / "sampling_report.json",
         dict(
-            device="HIP GPU fused trilinear" if assembly else "HIP GPU trilinear",
-            benchmark=benchmark,
-            recto_faces={"reverse": -1, "forward": 1},
-            recto_search="outward CT density drop with quarter-voxel sampling and quadratic peak refinement",
-            texture_offsets=SLIDES,
-            model_offsets=MODEL_OFFSETS.tolist(),
-            sliding_offsets=SLIDES,
+            device="HIP GPU trilinear",
+            **(dict(normal_pitch_um=MODEL_PITCH_UM, normal_pitch_voxels=MODEL_PITCH_VOXELS,
+                    surface_depth=SURFACE_DEPTH, uv_pitch_voxels=ASSEMBLY_UV_PITCH)
+               if assembly else dict(
+                   recto_faces={"reverse": -1, "forward": 1},
+                   recto_search="outward CT density drop with quarter-voxel sampling and quadratic peak refinement",
+                   texture_offsets=SLIDES, model_offsets=MODEL_OFFSETS.tolist(), sliding_offsets=SLIDES,
+               )),
             valid_pixels=int(valid.sum()),
         ),
     )
@@ -310,7 +226,8 @@ def load_surface_volume(folder):
     stack = np.stack([tifffile.imread(path) for path in paths])
     if stack.ndim != 3 or stack.dtype != np.uint8:
         raise ValueError("Expected 65 matching 2-D uint8 surface TIFFs")
-    valid = np.any(stack != 0, axis=0)
+    valid = np.ones(stack.shape[1:], bool)
+    has_mask = False
     for name in ("valid.npy", "inference_valid.npy"):
         path = folder / name
         if path.is_file():
@@ -318,6 +235,9 @@ def load_surface_volume(folder):
             if mask.shape != valid.shape:
                 raise ValueError(f"{name} does not match the surface TIFF dimensions")
             valid &= mask.astype(bool)
+            has_mask = True
+    if not has_mask:
+        valid = np.any(stack != 0, axis=0)
     if not valid.any():
         raise ValueError("The surface volume has no valid pixels")
     return stack, valid
@@ -355,9 +275,35 @@ def dihedral_logits(tile, model, torch, functional):
         )[0, 0].cpu().numpy()
 
 
+def uv_transform(image, shape, scale):
+    """Map pixel centers around the same origin at a specified physical pitch."""
+    return cv2.warpAffine(image, np.array([[scale, 0, 0], [0, scale, 0]]),
+                          shape[::-1], flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
+
+def model_uv_stack(stack, valid):
+    step = MODEL_PITCH_VOXELS / ASSEMBLY_UV_PITCH
+    shape = tuple(int(np.ceil((size - 1) / step)) + 1 for size in valid.shape)
+    def resample(values):
+        return uv_transform(ndi.gaussian_filter(values, (step - 1) / 2), shape, step)
+
+    support = resample(valid.astype(np.float32))
+    model_valid = support > 1e-4
+    layers = np.stack([
+        np.divide(resample(layer.astype(np.float32) * valid), support,
+                  out=np.zeros(shape, np.float32), where=model_valid)
+        for layer in stack
+    ])
+    return layers, model_valid
+
+
 def infer_assembly(folder, model, torch, functional):
     start = perf_counter()
-    stack, valid = load_surface_volume(folder)
+    report_path = folder / "sampling_report.json"
+    if (not report_path.is_file()
+            or json.loads(report_path.read_text()).get("normal_pitch_um") != MODEL_PITCH_UM):
+        raise ValueError("Use Stage 5 sampling to regenerate the 65-layer 7.91 µm surface volume")
+    stack, full_valid = load_surface_volume(folder)
     stem = next(
         layer for layer in model.modules()
         if isinstance(layer, (torch.nn.Conv2d, torch.nn.Conv3d))
@@ -370,7 +316,7 @@ def infer_assembly(folder, model, torch, functional):
         raise ValueError(f"Expected a checkpoint with {TILE_SIZE}-pixel input tiles")
     # For even depths, retain the extra sample on the negative-offset side.
     first = SURFACE_DEPTH // 2 - depth // 2
-    layers = stack[first:first + depth]
+    layers, valid = model_uv_stack(stack[first:first + depth], full_valid)
     tiles, window = surface_tiles(valid)
     accumulated = np.zeros(valid.shape, np.float32)
     weights = np.zeros_like(accumulated)
@@ -395,6 +341,15 @@ def infer_assembly(folder, model, torch, functional):
         raise RuntimeError("Uncovered valid pixels or nonfinite ink logits")
     probability = np.zeros_like(accumulated)
     probability[valid] = expit(accumulated[valid] / weights[valid])
+    model_shape = probability.shape
+    step = ASSEMBLY_UV_PITCH / MODEL_PITCH_VOXELS
+    support = uv_transform(valid.astype(np.float32), full_valid.shape, step)
+    probability = uv_transform(probability, full_valid.shape, step)
+    valid = full_valid
+    if np.any(valid & (support <= 0)):
+        raise RuntimeError("The physical UV grid left unsupported export pixels")
+    probability[valid] /= support[valid]
+    probability[~valid] = 0
     support = ndi.gaussian_filter(valid.astype(np.float32), BACKGROUND_SIGMA)
     background = ndi.gaussian_filter(probability, BACKGROUND_SIGMA)
     residual = np.zeros_like(probability)
@@ -415,6 +370,11 @@ def infer_assembly(folder, model, torch, functional):
         id=folder.name,
         input="surface_volume/00.tif..64.tif",
         uv_shape=list(valid.shape),
+        model_uv_shape=list(model_shape),
+        model_uv_pitch_um=MODEL_PITCH_UM,
+        model_normal_pitch_um=MODEL_PITCH_UM,
+        checkpoint_sample_span_um=(depth - 1) * MODEL_PITCH_UM,
+        checkpoint_depth_extent_um=depth * MODEL_PITCH_UM,
         checkpoint_input_channels=stem.in_channels,
         checkpoint_input_depth=depth,
         layer_indices=[first, first + depth - 1],

@@ -172,19 +172,22 @@ class NativeCT:
         """Read half-open XYZ bounds into a uint8 ZYX array."""
         return self.read_many([(low, high)])[0]
 
-    def read_many(self, bounds):
-        """Group ROI transfers by chunk, with a 256 Mi-voxel output limit."""
+    def read_many(self, bounds, *, outputs=None):
+        """Read chunk intersections into ZYX arrays or caller-provided views."""
         jobs = {}
         results = []
         voxels = 0
-        for low, high in bounds:
+        for i, (low, high) in enumerate(bounds):
             low, high = np.asarray(low, int)[::-1], np.asarray(high, int)[::-1]
             if np.any(low < 0) or np.any(high > self.shape) or np.any(high <= low):
                 raise ValueError(f"CT bounds outside source: {low[::-1]} .. {high[::-1]}")
             voxels += int(np.prod(high - low, dtype=np.int64))
             if voxels > 256 * 1024 * 1024:
                 raise MemoryError("Read smaller CT slabs: limit is 256 Mi voxels per read")
-            result = np.empty(tuple(high - low), np.uint8)
+            shape = tuple(high - low)
+            result = np.empty(shape, np.uint8) if outputs is None else outputs[i]
+            if result.shape != shape or result.dtype != np.uint8:
+                raise ValueError("CT destination must match its ZYX region and uint8 dtype")
             results.append(result)
             ranges = [
                 range(int(a // c), int((b - 1) // c) + 1)
@@ -219,6 +222,9 @@ class NativeCT:
                     with self.lock:
                         names = [",".join(map(str, key)) for key in batch]
                         cached = [self.memory.get(name) for name in names]
+                        for name, data in zip(names, cached):
+                            if data is not None:
+                                self.memory.move_to_end(name)
                         for name, data in zip(names, cached):
                             if data is not None:
                                 self.memory.move_to_end(name)
@@ -279,6 +285,56 @@ class RidgeField:
             self.tiles.popitem(last=False)
         return result
 
+    def fill_tiles(self, keys, tiles, availability, *, partial):
+        """Read CT chunks directly into the caller's haloed staging buffer."""
+        reader = self.reader
+        shape = np.asarray(tiles.shape[1:][::-1])  # XYZ dimensions of one ZYX tile
+        bounds, outputs = [], []
+        availability.fill(0)
+        records = reader.manifest.get("records", {})
+        for i, key in enumerate(keys):
+            cached = self.tiles.get(tuple(key))
+            if cached is not None:
+                tiles[i] = cached
+                availability[i] = 255
+                continue
+            origin = key * self.core - self.halo
+            low = np.maximum(origin, 0)
+            high = np.minimum(origin + shape, reader.shape[::-1])
+            region = tuple(slice(a, b) for a, b in zip((low-origin)[::-1], (high-origin)[::-1]))
+            if not partial:
+                if np.any(high-low != shape):
+                    tiles[i].fill(0)
+                bounds.append((low, high))
+                outputs.append(tiles[i][region])
+                availability[i] = 255
+                continue
+            first, last = low // 128, (high - 1) // 128
+            pieces = []
+            for index in itertools.product(*(range(a, b + 1) for a, b in zip(first, last))):
+                record = records.get(",".join(map(str, index[::-1])))
+                if not record or not (reader.cache / record["path"]).is_file():
+                    continue
+                xyz = np.asarray(index)
+                left, right = np.maximum(low, xyz*128), np.minimum(high, (xyz+1)*128)
+                pieces.append((left, right))
+                availability[i] |= 1 << int((xyz - first) @ [1, 2, 4])
+            total = int(np.prod(last-first+1))
+            if len(pieces) == total:
+                if np.any(high-low != shape):
+                    tiles[i].fill(0)
+                bounds.append((low, high))
+                outputs.append(tiles[i][region])
+                availability[i] = 255
+            else:
+                tiles[i].fill(0)
+                for left, right in pieces:
+                    region = tuple(slice(a, b) for a, b in zip((left-origin)[::-1],
+                                                              (right-origin)[::-1]))
+                    bounds.append((left, right))
+                    outputs.append(tiles[i][region])
+        reader.read_many(bounds, outputs=outputs)
+
     def query(self, xyz, reference=None, search=1.0):
         xyz = np.ascontiguousarray(xyz, np.float32)
         ref = np.zeros_like(xyz) if reference is None else np.ascontiguousarray(reference, np.float32)
@@ -326,45 +382,105 @@ def tangent_part(vectors, normals):
     return vectors - np.sum(vectors * normals, axis=-1, keepdims=True) * normals
 
 
-def trace_anchors(field, starts, normals, low, high):
-    """Transport each chain tangent in 3D and snap along the tensor normal."""
-    halves = []
-    for sign, steps in ((-1, 255), (1, 256)):
-        points, n = starts.copy(), normals.copy()
-        tangent = unit(np.cross([0, 0, 1], n)) * sign
-        active = np.ones(len(starts), bool)
-        gaps = np.zeros(len(starts), int)
-        histories = [[(p, normal, True)] for p, normal in zip(starts, normals)]
-        for _ in range(steps):
-            ids = np.flatnonzero(active)
-            if not len(ids):
-                break
-            v = unit(tangent_part(tangent[ids], n[ids]))
-            predicted = points[ids] + 4 * v
-            snapped, new_n, strength = field.query(predicted, n[ids], search=2)
-            hit = strength > 0
-            gaps[ids] = np.where(hit, 0, gaps[ids] + 1)
-            keep = (gaps[ids] <= 6) & ((snapped >= low) & (snapped < high)).all(axis=1)
-            active[ids] = keep
-            # Transport the old direction and gently favor the horizontal
-            # circumferential direction in the current 3D tangent plane.
-            azimuth = unit(np.cross([0, 0, 1], new_n)) * sign
-            tangent[ids] = unit(0.75 * tangent_part(v, new_n) + 0.25 * azimuth)
-            points[ids], n[ids] = snapped, new_n
-            for index, p, normal, supported in zip(ids[keep], snapped[keep], new_n[keep], hit[keep]):
-                histories[index].append((p, normal, supported))
-        for history in histories:
-            while not history[-1][2]:
-                history.pop()
-        halves.append(histories)
-    return [left[:0:-1] + right for left, right in zip(*halves)]
+class TileLoader:
+    signature = C.CFUNCTYPE(C.c_int, C.POINTER(C.c_int), C.c_int, C.c_void_p, C.c_void_p)
+
+    def __init__(self, field, *, partial=False):
+        self.error = None
+        shape = tuple((field.core + 2 * field.halo)[::-1])
+        tile_bytes = int(np.prod(shape))
+
+        @self.signature
+        def load(keys, count, destination, availability):
+            try:
+                indices = np.ctypeslib.as_array(keys, shape=(count * 3,)).reshape(count, 3)
+                tiles = np.ctypeslib.as_array(
+                    (C.c_uint8 * (count * tile_bytes)).from_address(destination),
+                ).reshape(count, *shape)
+                available = np.ctypeslib.as_array((C.c_uint8 * count).from_address(availability))
+                field.fill_tiles(indices, tiles, available, partial=partial)
+                return 0
+            except BaseException as error:
+                self.error = error
+                return 1
+
+        self.callback = load
+
+    def check(self, status):
+        if self.error is not None:
+            error, self.error = self.error, None
+            raise error
+        check(status)
+
+
+class ResidentCT:
+    def __init__(self, lib, loader, bounds, shape):
+        self.lib = lib
+        self.handle = C.c_void_p()
+        p = C.c_void_p
+        self.lib.sheet_ct_create.argtypes = [p, p, TileLoader.signature, C.POINTER(p)]
+        self.lib.sheet_ct_free.argtypes = [p]
+        self.lib.sheet_ct_free.restype = None
+        bounds = np.asarray(bounds, np.int32)
+        volume = np.asarray(shape, np.int32)
+        check(self.lib.sheet_ct_create(
+            ptr(bounds), ptr(volume), loader.callback, C.byref(self.handle),
+        ))
+        self.loader = loader
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.lib.sheet_ct_free(self.handle)
+        self.handle = C.c_void_p()
+
+
+class SeedField(ResidentCT):
+    def __init__(self, reader, xy, zb):
+        lib = library("libhip_sheet_geometry.so")
+        p, i = C.c_void_p, C.c_int
+        lib.sheet_seed_queries.argtypes = [p, p, i, p, p, p]
+        lib.sheet_trace_anchors.argtypes = [p, p, p, i, p, p, p, p, p]
+        x0, y0, x1, y1 = xy
+        # A prediction can step beyond the trace bounds before it is rejected.
+        bounds = [x0-16, y0-16, zb[0]-16, x1+16, y1+16, zb[1]+16]
+        super().__init__(lib, TileLoader(RidgeField(reader)), bounds, reader.shape[::-1])
+
+    def query(self, xyz):
+        xyz = np.ascontiguousarray(xyz, np.float32)
+        points, normals = np.empty_like(xyz), np.empty_like(xyz)
+        scores = np.empty(len(xyz), np.float32)
+        if len(xyz):
+            self.loader.check(self.lib.sheet_seed_queries(
+                self.handle, ptr(xyz), len(xyz), ptr(points), ptr(normals), ptr(scores),
+            ))
+        return points, normals, scores
+
+    def trace_anchors(self, starts, normals, low, high):
+        count = len(starts)
+        bounds = np.array([*low, *high], np.float32)
+        points = np.empty((count, 512, 3), np.float32)
+        directions = np.empty_like(points)
+        supported = np.empty((count, 512), bool)
+        lengths = np.empty((2, count), np.int32)
+        self.loader.check(self.lib.sheet_trace_anchors(
+            self.handle, ptr(starts), ptr(normals), count, ptr(bounds), ptr(points),
+            ptr(directions), ptr(supported), ptr(lengths),
+        ))
+        points[:, 255], directions[:, 255], supported[:, 255] = starts, normals, True
+        chains = []
+        for i, (left, right) in enumerate(lengths.T):
+            span = slice(255 - left, 256 + right)
+            chains.append(list(zip(points[i, span], directions[i, span], supported[i, span])))
+        return chains
 
 
 def detect_seeds(field, xy, zb, z, max_seeds):
     x0, y0, x1, y1 = xy
     yy, xx = np.mgrid[y0 + 12:y1 - 12:4, x0 + 12:x1 - 12:4]
     queries = np.column_stack((xx.ravel(), yy.ravel(), np.full(xx.size, z)))
-    points, directions, score = field.query(queries, search=3)
+    points, directions, score = field.query(queries)
     score[np.abs(directions[:, 2]) > 0.8] = 0
     # Limit candidates per spatial bucket so a bright region cannot dominate
     # the shortlist. Rank resulting chains by supported extent.
@@ -381,8 +497,8 @@ def detect_seeds(field, xy, zb, z, max_seeds):
         shortlist.append(i)
     if not shortlist:
         return [], int((score > 0).sum())
-    chains = trace_anchors(
-        field, points[shortlist], directions[shortlist],
+    chains = field.trace_anchors(
+        points[shortlist], directions[shortlist],
         np.array([x0, y0, zb[0]]) + [4, 4, 0],
         np.array([x1, y1, zb[1]]) - [4, 4, 0],
     )
@@ -411,10 +527,10 @@ def main():
     out = stage_output()
     cfg = configuration(out)
     reader = NativeCT(offline=cfg["offline"])
-    seeds, hits = detect_seeds(
-        RidgeField(reader), cfg["xy_bounds"], cfg["z_bounds"],
-        cfg["seed_z"], cfg["max_seeds"],
-    )
+    with SeedField(reader, cfg["xy_bounds"], cfg["z_bounds"]) as field:
+        seeds, hits = detect_seeds(
+            field, cfg["xy_bounds"], cfg["z_bounds"], cfg["seed_z"], cfg["max_seeds"],
+        )
     atomic_json(out / "seeds.json", seeds)
     atomic_json(out / "anchors_3d.json", seeds)
     atomic_json(out / "01_report.json", dict(

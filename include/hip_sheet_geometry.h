@@ -28,12 +28,28 @@ int sheet_prolong_tangent(float *xyz, const float *normals, const uint8_t *valid
    128-cubed source chunks touching the tile, with bit index z*4+y*2+x. */
 typedef int (*sheet_load_tiles)(const int *xyz_keys, int count, uint8_t *tiles,
                                 uint8_t *availability);
+/* Persistent CT for initial ridge queries and the bidirectional Stage 1 march.
+   The trace returns 512 slots per seed, with the start at slot 255 supplied by
+   the caller, and two arrays of supported lengths (left followed by right). */
+int sheet_ct_create(const int *bounds, const int *volume, sheet_load_tiles load,
+                    void **handle);
+void sheet_ct_free(void *handle);
+int sheet_seed_queries(void *handle, const float *xyz, int count,
+                       float *points, float *normals, float *scores);
+int sheet_trace_anchors(void *handle, const float *starts, const float *normals,
+                        int count, const float *bounds, float *points,
+                        float *directions, uint8_t *support, int *lengths);
 /* For marching, bridge_mask flags predicted intervals excluded from mask.
    The welded path accepts a null bridge_mask. */
 int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
                    int h, int w, int spacing, int steps, int iterations, int welded,
                    const int *bounds, const int *volume, sheet_load_tiles load,
                    float *output, uint8_t *mask, uint8_t *bridge_mask, int *output_width);
+/* Reuse a CT directory between charts within the same bounds and source. */
+int sheet_resident_cached(void *handle, const float *xyz, const float *normals,
+                          const uint8_t *valid, int h, int w, int spacing,
+                          int steps, int iterations, int welded, float *output,
+                          uint8_t *mask, uint8_t *bridge_mask, int *output_width);
 
 #ifdef __cplusplus
 }

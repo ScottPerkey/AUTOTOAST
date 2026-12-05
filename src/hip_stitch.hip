@@ -272,3 +272,5 @@ extern "C" int stitch_clean(float *xyz, uint8_t *valid, const uint8_t *fold,
 }
 
 #include "hip_stitch_uv.inc"
+
+#include "hip_stitch_cloud.inc"

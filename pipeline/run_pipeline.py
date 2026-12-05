@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 
@@ -49,12 +50,34 @@ def ensure_environment():
         os.execve(PYTHON, [PYTHON, *sys.argv], environment())
 
 
+def json_scalar(value):
+    """Convert NumPy scalars wherever the JSON encoder encounters them."""
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.generic):
+        scalar = value.item()
+        if not isinstance(scalar, np.generic):
+            return scalar
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".partial")
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
-    temporary.replace(path)
+    payload = json.dumps(value, indent=2, allow_nan=False, default=json_scalar) + "\n"
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                            suffix=".partial", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(payload)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def module(name):

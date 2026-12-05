@@ -1,8 +1,8 @@
 """GPU CT ridge expansion, global ARAP relaxation and geometry certification."""
 
+from contextlib import nullcontext
 import ctypes as C
 import json
-from itertools import product
 from time import perf_counter
 from uuid import uuid4
 
@@ -13,7 +13,6 @@ from scipy import ndimage as ndi
 from run_pipeline import (
     NO_PATCH_GEOMETRY,
     atomic_json,
-    check,
     configuration,
     library,
     module,
@@ -25,66 +24,36 @@ G = module("02_grow_vertical")
 
 
 class Relaxer:
-    tile_loader = C.CFUNCTYPE(C.c_int, C.POINTER(C.c_int), C.c_int, C.c_void_p, C.c_void_p)
-
     def __init__(self, reader, iterations):
         self.field = G.S.RidgeField(reader)
         self.iterations = iterations
-        self.resident = library("libhip_sheet_geometry.so").sheet_resident
-        self.resident.argtypes = [C.c_void_p] * 3 + [C.c_int] * 6 + [
-            C.c_void_p, C.c_void_p, self.tile_loader, C.c_void_p, C.c_void_p,
-            C.c_void_p, C.POINTER(C.c_int),
+        self.loader = G.S.TileLoader(self.field, partial=reader.offline)
+        self.lib = library("libhip_sheet_geometry.so")
+        self.resident = self.lib.sheet_resident_cached
+        self.resident.argtypes = [C.c_void_p] * 4 + [C.c_int] * 6 + [
+            C.c_void_p, C.c_void_p, C.c_void_p, C.POINTER(C.c_int),
         ]
+
+    def ct_cache(self, cfg):
+        x0, y0, x1, y1 = cfg["xy_bounds"]
+        z0, z1 = cfg["z_bounds"]
+        return G.S.ResidentCT(self.lib, self.loader, [x0, y0, z0, x1, y1, z1],
+                              self.field.reader.shape[::-1])
 
     def cached_tiles(self, keys):
         field = self.field
-        try:
-            return field.tile_batch(keys), np.full(len(keys), 255, np.uint8)
-        except FileNotFoundError:
-            if not field.reader.offline:
-                raise
-        # Read the available pieces of tiles that straddle the cache edge.
-        # The device checks the availability bits before sampling any voxel.
-        reader = field.reader
         shape = tuple((field.core + 2 * field.halo)[::-1])
-        tiles = np.zeros((len(keys), *shape), np.uint8)
-        availability = np.zeros(len(keys), np.uint8)
-        bounds, regions = [], []
-        for i, key in enumerate(keys):
-            if tuple(key) in field.tiles:
-                tiles[i] = field.tiles[tuple(key)]
-                availability[i] = 255
-                continue
-            origin = key * field.core - field.halo
-            low = np.maximum(origin, 0)
-            high = np.minimum(origin + shape[::-1], reader.shape[::-1])
-            first, last = low // 128, (high - 1) // 128
-            for index in product(*(range(a, b + 1) for a, b in zip(first, last))):
-                name = ",".join(map(str, index[::-1]))
-                record = reader.manifest.get("records", {}).get(name)
-                if not record or not (reader.cache / record["path"]).is_file():
-                    continue
-                xyz = np.asarray(index)
-                left = np.maximum(low, xyz * 128)
-                right = np.minimum(high, (xyz + 1) * 128)
-                region = tuple(slice(a, b) for a, b in zip((left - origin)[::-1],
-                                                          (right - origin)[::-1]))
-                bounds.append((left, right))
-                regions.append((i, region))
-                availability[i] |= 1 << int((xyz - first) @ [1, 2, 4])
-        for (i, region), values in zip(regions, reader.read_many(bounds)):
-            tiles[i][region] = values
+        tiles = np.empty((len(keys), *shape), np.uint8)
+        availability = np.empty(len(keys), np.uint8)
+        field.fill_tiles(keys, tiles, availability, partial=field.reader.offline)
         return tiles, availability
 
-    def relax_chart(self, xyz, normals, valid, cfg, *, spacing=1, steps=0, welded=False):
+    def relax_chart(self, xyz, normals, valid, cfg, *, spacing=1, steps=0, welded=False,
+                    cache=None):
         """March and relax in one native call, servicing only CT cache faults."""
         xyz = np.ascontiguousarray(xyz, np.float32)
         normals = np.ascontiguousarray(normals, np.float32)
-        valid = np.ascontiguousarray(valid, np.uint8)
-        x0, y0, x1, y1 = cfg["xy_bounds"]
-        z0, z1 = cfg["z_bounds"]
-        bounds = np.array([x0, y0, z0, x1, y1, z1], np.int32)
-        volume = np.array(self.field.reader.shape[::-1], np.int32)
+        valid = np.ascontiguousarray(valid, bool)
         h, w = valid.shape
         if welded:
             width = w
@@ -96,39 +65,18 @@ class Relaxer:
         mask = np.empty(h * width, bool)
         bridged = None if welded else np.empty(h * width, bool)
         actual = C.c_int()
-        tile_error = None
-
-        @self.tile_loader
-        def load_tiles(keys, count, destination, availability):
-            nonlocal tile_error
-            try:
-                keys = np.ctypeslib.as_array(keys, shape=(count * 3,)).reshape(count, 3)
-                tiles, available = self.cached_tiles(keys)
-                C.memmove(destination, tiles.ctypes.data, tiles.nbytes)
-                C.memmove(availability, available.ctypes.data, available.nbytes)
-                return 0
-            except BaseException as error:
-                tile_error = error
-                return 1
-
-        status = self.resident(
-            ptr(xyz), ptr(normals), ptr(valid), h, w, spacing, steps, self.iterations,
-            welded, ptr(bounds), ptr(volume), load_tiles, ptr(points), ptr(mask),
-            None if bridged is None else ptr(bridged), C.byref(actual),
-        )
-        if tile_error is not None:
-            raise tile_error
-        check(status)
+        with (self.ct_cache(cfg) if cache is None else nullcontext(cache)) as ct:
+            self.loader.check(self.resident(
+                ct.handle, ptr(xyz), ptr(normals), ptr(valid), h, w, spacing, steps,
+                self.iterations, welded, ptr(points), ptr(mask),
+                None if bridged is None else ptr(bridged), C.byref(actual),
+            ))
         shape = h, actual.value
         size = h * actual.value
         result = points[:size].reshape(*shape, 3), mask[:size].reshape(shape)
         if welded:
             return result
         return (*result, bridged[:size].reshape(shape))
-
-
-def overlap_triangles(tri, low, high):
-    return ((tri.max(axis=1) >= low - 8) & (tri.min(axis=1) <= high + 8)).all(axis=1)
 
 
 def certify_clearance(candidates, cfg):
@@ -143,16 +91,18 @@ def certify_clearance(candidates, cfg):
     try:
         for sheet in candidates:
             tri, owner = sheet["tri"], sheet["owner"]
-            lo, hi = sheet["bbox"]
             comparisons = []
-            for other in accepted:
-                inside = overlap_triangles(tri, *other["bbox"])
-                if inside.any():
-                    comparisons.append(other)
+            if accepted:
+                lo = np.minimum(np.minimum(tri[:, 0], tri[:, 1]), tri[:, 2])
+                hi = np.maximum(np.maximum(tri[:, 0], tri[:, 1]), tri[:, 2])
+                selected = np.zeros(len(tri), bool)
+                for other in accepted:
+                    low, high = other["bbox"]
+                    inside = ((hi >= low - 8) & (lo <= high + 8)).all(axis=1)
+                    if inside.any():
+                        comparisons.append(other)
+                        selected |= inside
             if comparisons:
-                selected = np.logical_or.reduce([
-                    overlap_triangles(tri, *other["bbox"]) for other in comparisons
-                ])
                 bound = float(grid.triangle_bounds(tri[selected], owner).min())
             else:
                 bound = 8.0
@@ -221,24 +171,30 @@ def trim_boundary_shear(xyz, valid):
         sizes = np.bincount(labels.ravel())
         sizes[0] = 0
         valid = labels == sizes.argmax()
+    du, dv = np.diff(xyz, axis=1), np.diff(xyz, axis=0)
+    lu, lv = np.linalg.norm(du, axis=-1), np.linalg.norm(dv, axis=-1)
+    cosine = np.abs(np.sum(du[:-1] * dv[:, :-1], axis=-1) /
+                    np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
+    pinched = cosine > 0.34
+    short_or_long_u = (lu < 0.45) | (lu > 1.85)
+    short_or_long_v = (lv < 0.45) | (lv > 1.85)
+    cross = np.cross(du[:-1], dv[:, :-1])
+    diagonal = xyz[1:, 1:] - xyz[:-1, :-1]
+    first = np.cross(du[:-1], diagonal)
+    second = np.cross(diagonal, dv[:, :-1])
+    del du, dv, lu, lv, cosine, diagonal
     for _ in range(24):
-        du, dv = np.diff(xyz, axis=1), np.diff(xyz, axis=0)
-        lu, lv = np.linalg.norm(du, axis=-1), np.linalg.norm(dv, axis=-1)
-        cosine = np.abs(np.sum(du[:-1] * dv[:, :-1], axis=-1) /
-                        np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
         cells = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
-        cross = np.cross(du[:-1], dv[:, :-1])
         local_reference = G.unit(ndi.gaussian_filter(
             np.where(cells[..., None], cross, 0), (2, 2, 0),
         ))
-        diagonal = xyz[1:, 1:] - xyz[:-1, :-1]
         jacobian = np.minimum(
-            np.sum(np.cross(du[:-1], diagonal) * local_reference, axis=-1),
-            np.sum(np.cross(diagonal, dv[:, :-1]) * local_reference, axis=-1),
+            np.sum(first * local_reference, axis=-1),
+            np.sum(second * local_reference, axis=-1),
         )
-        bad_cells = cells & ((cosine > 0.34) | (jacobian <= 1e-6))
-        bad_u = (valid[:, :-1] & valid[:, 1:]) & ((lu < 0.45) | (lu > 1.85))
-        bad_v = (valid[:-1] & valid[1:]) & ((lv < 0.45) | (lv > 1.85))
+        bad_cells = cells & (pinched | (jacobian <= 1e-6))
+        bad_u = (valid[:, :-1] & valid[:, 1:]) & short_or_long_u
+        bad_v = (valid[:-1] & valid[1:]) & short_or_long_v
         if not bad_cells.any() and not bad_u.any() and not bad_v.any():
             break
         remove = np.zeros_like(valid)
@@ -333,44 +289,46 @@ def main():
     reader = G.S.NativeCT(offline=cfg["offline"])
     relaxer = Relaxer(reader, cfg["fit_iterations"])
     sheets = []
-    for record in report["sheets"]:
-        name = record["id"]
-        prefix = out / "vertical" / name
-        xyz = np.load(str(prefix) + "_xyz.npy")
-        valid = np.load(str(prefix) + "_valid.npy")
-        normal_path = prefix.with_name(name + "_normals.npy")
-        normals = np.load(normal_path) if normal_path.exists() else G.normals(xyz)
-        spacing = record.get("column_spacing", 4)
-        print(f"{name}: marching and relaxing on HIP", flush=True)
-        before = perf_counter()
-        xyz, valid, bridged = relaxer.relax_chart(
-            xyz, normals, valid, cfg, spacing=spacing, steps=cfg["expand_steps"],
-        )
-        resident_seconds += perf_counter() - before
-        valid = trim_boundary_shear(xyz, valid)
-        valid &= G.in_bounds(xyz, cfg)
-        filled_mask = valid.copy()
-        filled = fill_interior_holes(xyz, filled_mask, relaxer.field, cfg, excluded=bridged)
-        metrics = geometry_metrics(xyz, filled_mask, mask_reference=True)
-        if not metrics["positive_local_jacobian"] and filled["holes"]:
-            metrics = geometry_metrics(xyz, valid, mask_reference=True)
-            filled = dict(holes=0, quads=0)
-        else:
-            valid = filled_mask
-        metrics["bridged_unsupported_pixels"] = int(bridged.sum())
-        metrics["interior_fill"] = filled
-        metric_pass = (
-            metrics["unit_spacing_pass"]
-            and metrics["positive_local_jacobian"]
-            and metrics["maximum_abs_uv_cosine"] < 0.35
-        )
-        tri = G.triangles(xyz, valid)
-        bbox = (xyz[valid].min(axis=0), xyz[valid].max(axis=0)) if valid.any() else None
-        sheets.append(dict(
-            record, xyz=xyz, valid=valid, metrics=metrics, metric_pass=metric_pass,
-            certified=False, tri=tri, bbox=bbox, bound=None,
-        ))
-        print(f"{name}: {metrics}", flush=True)
+    with relaxer.ct_cache(cfg) as cache:
+        for record in report["sheets"]:
+            name = record["id"]
+            prefix = out / "vertical" / name
+            xyz = np.load(str(prefix) + "_xyz.npy")
+            valid = np.load(str(prefix) + "_valid.npy")
+            normal_path = prefix.with_name(name + "_normals.npy")
+            normals = np.load(normal_path) if normal_path.exists() else G.normals(xyz)
+            spacing = record.get("column_spacing", 4)
+            print(f"{name}: marching and relaxing on HIP", flush=True)
+            before = perf_counter()
+            xyz, valid, bridged = relaxer.relax_chart(
+                xyz, normals, valid, cfg, spacing=spacing, steps=cfg["expand_steps"], cache=cache,
+            )
+            resident_seconds += perf_counter() - before
+            valid = trim_boundary_shear(xyz, valid)
+            valid &= G.in_bounds(xyz, cfg)
+            filled_mask = valid.copy()
+            filled = fill_interior_holes(xyz, filled_mask, relaxer.field, cfg, excluded=bridged)
+            metrics = geometry_metrics(xyz, filled_mask, mask_reference=True)
+            if not metrics["positive_local_jacobian"] and filled["holes"]:
+                metrics = geometry_metrics(xyz, valid, mask_reference=True)
+                filled = dict(holes=0, quads=0)
+            else:
+                valid = filled_mask
+            metrics["bridged_unsupported_pixels"] = int(bridged.sum())
+            metrics["interior_fill"] = filled
+            metric_pass = (
+                metrics["unit_spacing_pass"]
+                and metrics["positive_local_jacobian"]
+                and metrics["maximum_abs_uv_cosine"] < 0.35
+            )
+            tri = G.triangles(xyz, valid)
+            points = xyz[valid]
+            bbox = (points.min(axis=0), points.max(axis=0)) if len(points) else None
+            sheets.append(dict(
+                record, xyz=xyz, valid=valid, metrics=metrics, metric_pass=metric_pass,
+                certified=False, tri=tri, bbox=bbox, bound=None,
+            ))
+            print(f"{name}: {metrics}", flush=True)
 
     candidates = sorted(
         (sheet for sheet in sheets if sheet["metric_pass"]),
@@ -382,7 +340,7 @@ def main():
         xyz, valid, tri = sheet["xyz"], sheet["valid"], sheet["tri"]
         dest = out / "surfaces" / sheet["id"]
         dest.mkdir(parents=True, exist_ok=True)
-        np.save(dest / "xyz.npy", xyz.astype(np.float32))
+        np.save(dest / "xyz.npy", xyz.astype(np.float32, copy=False))
         np.save(dest / "normals.npy", G.normals(xyz).astype(np.float32))
         np.save(dest / "valid.npy", valid)
         tifxyz = dest / (sheet["id"] + ".tifxyz")

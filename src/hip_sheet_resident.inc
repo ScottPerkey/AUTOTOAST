@@ -13,7 +13,7 @@ enum { tile_w = 84, tile_h = 84, tile_d = 52,
 static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
                                        float search, float3 &snapped,
                                        float3 &normal, float &strength,
-                                       float min_alignment = 0) {
+                                       float min_alignment = 0, bool *fault = nullptr) {
   snapped = p;
   normal = n;
   strength = 0;
@@ -32,6 +32,7 @@ static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
   int id = (iz*ct.shape.y+iy)*ct.shape.x+ix;
   int slot = atomicAdd(ct.index+id, 0);
   if (slot < 0) {
+    if (fault) *fault = true;
     if (slot == -1 && atomicCAS(ct.index+id, -1, -2) == -1)
       ct.requests[atomicAdd(ct.missing, 1)] = id;
     return;
@@ -88,10 +89,15 @@ struct ResidentCT {
   ResidentBuffer<uint8_t> availability, pending_availability;
   ResidentBuffer<uint8_t *> slab_directory;
   std::vector<uint8_t *> slabs;
+  std::vector<int> ids;
+  uint8_t *staging = nullptr;
   int used = 0;
   int capacity = 0;
   sheet_load_tiles load;
-  ~ResidentCT() { for (auto slab : slabs) (void)hipFree(slab); }
+  ~ResidentCT() {
+    for (auto slab : slabs) if (slab) (void)hipFree(slab);
+    if (staging) (void)hipHostFree(staging);
+  }
 
   hipError_t init(const int *bounds, const int *volume, sheet_load_tiles loader) {
     load = loader;
@@ -125,14 +131,26 @@ struct ResidentCT {
     return hipMemset(missing.data, 0, sizeof(int));
   }
 
+  hipError_t trim_for_next_chart() {
+    constexpr size_t keep_budget = 768ull*1024*1024;
+    if ((size_t)used*tile_bytes <= keep_budget) return hipSuccess;
+    for (auto &slab : slabs) {
+      RES_TRY(hipFree(slab));
+      slab = nullptr;
+    }
+    slabs.clear();
+    used = 0;
+    return hipMemset(index.data, 0xff, (size_t)capacity*sizeof(int));
+  }
+
   hipError_t service(int count) {
     if (!count) return hipSuccess;
     if (count < 0 || count > capacity-used) return hipErrorInvalidValue;
-    std::vector<int> ids(count);
+    ids.resize(count);
     std::vector<uint8_t> available(count);
     RES_TRY(requests.download(ids.data(), count));
-    std::vector<int> keys(3*slab_tiles);
-    std::vector<uint8_t> tiles((size_t)slab_tiles*tile_bytes);
+    int keys[3*slab_tiles];
+    if (!staging) RES_TRY(hipHostMalloc(&staging, (size_t)slab_tiles*tile_bytes));
     int first_slot = used;
     for (int begin = 0; begin < count;) {
       int offset = used%slab_tiles;
@@ -151,8 +169,8 @@ struct ResidentCT {
         keys[3*i+1] = id%device.shape.y + device.first.y;
         keys[3*i+2] = id/device.shape.y + device.first.z;
       }
-      if (load(keys.data(), n, tiles.data(), available.data()+begin)) return hipErrorUnknown;
-      RES_TRY(hipMemcpy(slabs.back()+offset*tile_bytes, tiles.data(),
+      if (load(keys, n, staging, available.data()+begin)) return hipErrorUnknown;
+      RES_TRY(hipMemcpy(slabs.back()+offset*tile_bytes, staging,
                          (size_t)n*tile_bytes, hipMemcpyHostToDevice));
       used += n;
       begin += n;
@@ -163,6 +181,163 @@ struct ResidentCT {
     return hipMemsetAsync(missing.data, 0, sizeof(int));
   }
 };
+
+extern "C" int sheet_ct_create(const int *bounds, const int *volume,
+                                sheet_load_tiles load, void **handle) {
+  if (!load || !handle) return hipErrorInvalidValue;
+  std::unique_ptr<ResidentCT> ct(new (std::nothrow) ResidentCT);
+  if (!ct) return hipErrorOutOfMemory;
+  RES_TRY(ct->init(bounds,volume,load));
+  *handle = ct.release();
+  return hipSuccess;
+}
+
+extern "C" void sheet_ct_free(void *handle) { delete (ResidentCT *)handle; }
+
+static __global__ void query_resident(TileDirectory ct, const float3 *xyz, int count,
+                                       float3 *points, float3 *normals, float *scores) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= count || scores[i] >= 0) return;
+  bool fault = false;
+  float strength;
+  resident_ridge(ct,xyz[i],{},3,points[i],normals[i],strength,0,&fault);
+  scores[i] = fault ? -1.f : fmaxf(0.f,strength);
+}
+
+extern "C" int sheet_seed_queries(void *handle, const float *xyz, int count,
+                                   float *points, float *normals, float *scores) {
+  if (!handle || count < 1) return hipErrorInvalidValue;
+  auto &ct = *(ResidentCT *)handle;
+  ResidentBuffer<float3> query, point, normal;
+  ResidentBuffer<float> score;
+  RES_TRY(query.alloc(count));
+  RES_TRY(query.upload((const float3 *)xyz,count));
+  RES_TRY(point.alloc(count));
+  RES_TRY(normal.alloc(count));
+  RES_TRY(score.alloc(count));
+  RES_TRY(hipMemsetAsync(score.data,0xff,count*sizeof(float)));
+  int missing;
+  // The initial NaN marks unprocessed queries, and a fault leaves a negative score.
+  do {
+    query_resident<<<(count-1)/128+1,128>>>(ct.device,query.data,count,point.data,normal.data,score.data);
+    RES_TRY(hipGetLastError());
+    RES_TRY(ct.missing.download(&missing,1));
+    RES_TRY(ct.service(missing));
+  } while (missing);
+  RES_TRY(point.download((float3 *)points,count));
+  RES_TRY(normal.download((float3 *)normals,count));
+  return score.download(scores,count);
+}
+
+enum { anchor_samples = 512 };
+
+struct AnchorTrace {
+  float3 point, normal;
+  double3 tangent;
+  int step, gaps;
+};
+
+static __device__ double3 direction_unit(double3 v) {
+  double norm = fmax(1e-8,sqrt(v.x*v.x+v.y*v.y+v.z*v.z));
+  return make_double3(v.x/norm,v.y/norm,v.z/norm);
+}
+
+static __device__ double3 direction_project(double3 v, float3 n) {
+  double dot = v.x*n.x+v.y*n.y+v.z*n.z;
+  return make_double3(v.x-dot*n.x,v.y-dot*n.y,v.z-dot*n.z);
+}
+
+static __global__ void init_anchors(const float3 *starts, const float3 *normals,
+                                     int count, AnchorTrace *traces) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= 2*count) return;
+  int sign = i < count ? -1 : 1;
+  float3 n = normals[i%count];
+  traces[i] = {starts[i%count],n,direction_unit(make_double3(-sign*n.y,sign*n.x,0)),0,0};
+}
+
+static __global__ void trace_resident(TileDirectory ct, AnchorTrace *traces, int count,
+                                      float3 low, float3 high, float3 *points,
+                                      float3 *normals, uint8_t *support, int *lengths) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= 2*count) return;
+  int sign = i < count ? -1 : 1;
+  int limit = sign < 0 ? 255 : 256;
+  AnchorTrace trace = traces[i];
+  if (trace.step >= limit) return;
+  while (trace.step < limit) {
+    float3 p = trace.point, n = trace.normal;
+    double3 v = direction_unit(direction_project(trace.tangent,n));
+    float3 predicted = make_float3(p.x+4*v.x,p.y+4*v.y,p.z+4*v.z);
+    float3 point, normal;
+    float strength;
+    bool fault = false;
+    resident_ridge(ct,predicted,n,2,point,normal,strength,0,&fault);
+    if (fault) break;
+    bool hit = strength > 0;
+    trace.gaps = hit ? 0 : trace.gaps+1;
+    if (trace.gaps > 6 || !(point.x >= low.x && point.y >= low.y && point.z >= low.z &&
+                            point.x < high.x && point.y < high.y && point.z < high.z)) {
+      trace.step = limit;
+      break;
+    }
+    double3 azimuth = direction_unit(make_double3(-sign*normal.y,sign*normal.x,0));
+    double3 transport = direction_project(v,normal);
+    trace.tangent = direction_unit(make_double3(0.75*transport.x+0.25*azimuth.x,
+        0.75*transport.y+0.25*azimuth.y,0.75*transport.z+0.25*azimuth.z));
+    trace.point = point;
+    trace.normal = normal;
+    int column = 255+sign*(++trace.step);
+    int j = (i%count)*anchor_samples+column;
+    points[j] = point;
+    normals[j] = normal;
+    support[j] = hit;
+    if (hit) lengths[i] = trace.step;
+  }
+  traces[i] = trace;
+}
+
+extern "C" int sheet_trace_anchors(void *handle, const float *starts, const float *normals,
+                                    int count, const float *bounds, float *points,
+                                    float *directions, uint8_t *support, int *lengths) {
+  if (!handle || count < 1 || count > INT32_MAX/anchor_samples) return hipErrorInvalidValue;
+  auto &ct = *(ResidentCT *)handle;
+  ResidentBuffer<float3> start, normal, point, direction;
+  ResidentBuffer<AnchorTrace> traces;
+  ResidentBuffer<uint8_t> hits;
+  ResidentBuffer<int> lengths_gpu;
+  size_t samples = (size_t)count*anchor_samples;
+  RES_TRY(start.alloc(count));
+  RES_TRY(start.upload((const float3 *)starts,count));
+  RES_TRY(normal.alloc(count));
+  RES_TRY(normal.upload((const float3 *)normals,count));
+  RES_TRY(point.alloc(samples));
+  RES_TRY(direction.alloc(samples));
+  RES_TRY(hits.alloc(samples));
+  RES_TRY(lengths_gpu.alloc(2*count));
+  RES_TRY(traces.alloc(2*count));
+  RES_TRY(hipMemsetAsync(lengths_gpu.data,0,2*count*sizeof(int)));
+  RES_TRY(hipMemsetAsync(point.data,0,samples*sizeof(float3)));
+  RES_TRY(hipMemsetAsync(direction.data,0,samples*sizeof(float3)));
+  RES_TRY(hipMemsetAsync(hits.data,0,samples));
+  int blocks = (2*count-1)/64+1;
+  init_anchors<<<blocks,64>>>(start.data,normal.data,count,traces.data);
+  RES_TRY(hipGetLastError());
+  float3 low = make_float3(bounds[0],bounds[1],bounds[2]);
+  float3 high = make_float3(bounds[3],bounds[4],bounds[5]);
+  int missing;
+  do {
+    trace_resident<<<blocks,64>>>(ct.device,traces.data,count,low,high,point.data,
+                                  direction.data,hits.data,lengths_gpu.data);
+    RES_TRY(hipGetLastError());
+    RES_TRY(ct.missing.download(&missing,1));
+    RES_TRY(ct.service(missing));
+  } while (missing);
+  RES_TRY(point.download((float3 *)points,samples));
+  RES_TRY(direction.download((float3 *)directions,samples));
+  RES_TRY(hits.download(support,samples));
+  return lengths_gpu.download(lengths,2*count);
+}
 
 struct ChartGrid {
   float3 *xyz, *normal;
@@ -408,7 +583,7 @@ static __global__ void resume_front(MarchState *state) {
 
 static hipError_t march_chart(ChartGrid seed, ChartGrid expanded, ResidentCT &ct,
                               int left_budget, int capacity, int steps, int spacing,
-                              const int *bounds, MarchState &result) {
+                              MarchState &result) {
   ResidentBuffer<float3> vectors;
   ResidentBuffer<float> scalars;
   ResidentBuffer<uint8_t> masks;
@@ -426,8 +601,7 @@ static hipError_t march_chart(ChartGrid seed, ChartGrid expanded, ResidentCT &ct
   Front row = {v,v+h,v+2*h,v+3*h,v+4*h,v+5*h,v+6*h,v+7*h,v+8*h,v+9*h,
                scalars.data,scalars.data+h,scalars.data+2*h,
                masks.data,masks.data+h,masks.data+2*h,gap.data};
-  float3 low = make_float3(bounds[0],bounds[1],bounds[2]);
-  float3 high = make_float3(bounds[3],bounds[4],bounds[5]);
+  float3 low = ct.device.low, high = ct.device.high;
   for (int sign = -1; sign <= 1; sign += 2) {
     int budget = sign < 0 ? left_budget : min(steps, capacity-result.left);
     if (!budget) continue;
@@ -603,14 +777,15 @@ static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations,
   return hipGetLastError();
 }
 
-extern "C" int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
-                               int h, int w, int spacing, int steps, int iterations, int welded,
-                               const int *bounds, const int *volume, sheet_load_tiles load,
-                               float *output, uint8_t *mask, uint8_t *bridge_mask, int *output_width) {
-  if (h < 2 || w < 2 || h > INT32_MAX/w || (spacing != 1 && spacing != (welded ? 2 : 4)) ||
-      steps < 0 || iterations < 1 || !load || (!welded && !bridge_mask)) return hipErrorInvalidValue;
-  ResidentCT ct;
-  RES_TRY(ct.init(bounds,volume,load));
+extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float *normals,
+                                      const uint8_t *valid, int h, int w, int spacing,
+                                      int steps, int iterations, int welded, float *output,
+                                      uint8_t *mask, uint8_t *bridge_mask, int *output_width) {
+  if (!handle || h < 2 || w < 2 || h > INT32_MAX/w ||
+      (spacing != 1 && spacing != (welded ? 2 : 4)) ||
+      steps < 0 || iterations < 1 || (!welded && !bridge_mask)) return hipErrorInvalidValue;
+  auto &ct = *(ResidentCT *)handle;
+  RES_TRY(ct.trim_for_next_chart());
   ResidentBuffer<float3> seed_xyz, seed_normal, grown_xyz, grown_normal, points, directions;
   ResidentBuffer<uint8_t> seed_mask, grown_mask, fine_mask, bridged;
   size_t count = (size_t)h*w;
@@ -632,7 +807,7 @@ extern "C" int sheet_resident(const float *xyz, const float *normals, const uint
     RES_TRY(grown_mask.alloc(grown_size));
     ChartGrid grown = {grown_xyz.data,grown_normal.data,grown_mask.data,h,grown_width};
     MarchState march = {};
-    RES_TRY(march_chart(seed,grown,ct,left,capacity,steps/spacing,spacing,bounds,march));
+    RES_TRY(march_chart(seed,grown,ct,left,capacity,steps/spacing,spacing,march));
     fine.w = min(2048,(w+march.left+march.right-1)*spacing+1);
     count = (size_t)h*fine.w;
     if (count > INT32_MAX) return hipErrorInvalidValue;
@@ -657,4 +832,16 @@ extern "C" int sheet_resident(const float *xyz, const float *normals, const uint
   if (!welded) RES_TRY(bridged.download(bridge_mask,count));
   *output_width = fine.w;
   return hipSuccess;
+}
+
+
+extern "C" int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
+                               int h, int w, int spacing, int steps, int iterations, int welded,
+                               const int *bounds, const int *volume, sheet_load_tiles load,
+                               float *output, uint8_t *mask, uint8_t *bridge_mask, int *output_width) {
+  if (!load) return hipErrorInvalidValue;
+  ResidentCT ct;
+  RES_TRY(ct.init(bounds,volume,load));
+  return sheet_resident_cached(&ct,xyz,normals,valid,h,w,spacing,steps,iterations,welded,
+                                output,mask,bridge_mask,output_width);
 }

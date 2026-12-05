@@ -138,6 +138,8 @@ A valid quad needs all four vertices. For corners a=(v,u), b=(v,u+1),
 c=(v+1,u+1), d=(v+1,u), the triangles are (a,b,c) and (a,c,d).
 The launcher saves half-open bounds and configuration, then starts a fresh
 process per stage. Stage 4 further separates custom HIP sampling and Torch.
+Report writes encode nested NumPy scalar values as JSON types, reject
+nonfinite numbers, and atomically replace the report after serialization.
 
 01 — Native input and seed chains
 ---------------------------------
@@ -153,9 +155,12 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    fetch disjoint chunks for each ROI. Cached memory hits bypass the workers.
    Processes share the same disk cache. A writer lock and manifest reload let
    overlapping readers reuse chunks published by another process. Raw bytes
-   are synchronized before the integrity record is committed. RidgeField groups
-   XYZ queries into batches of up to 32 haloed tiles, groups their ROIs by
-   chunk, and prefetches one batch while HIP processes the current batch. It keeps up to 512 tiles on the host.
+   are synchronized before the integrity record is committed. Stage 1 uses a
+   resident HIP tile directory for the seed plane and both anchor marches.
+   On a tile fault, NativeCT writes the chunk intersections directly into
+   pinned halo buffers. The resulting 84 x 84 x 52 tiles stay in VRAM for
+   reuse by the march. Stage 2's RidgeField batches up to 32 haloed tiles and
+   prefetches one batch during the current query.
 2. The ridge kernel takes one query per thread. Compute central differences
    g=(I(x+1)-I(x-1), I(y+1)-I(y-1), I(z+1)-I(z-1)) in a 5-cubed window
    around the rounded query. Form J=sum_r w(r) g(r)g(r)^T, with separable
@@ -185,8 +190,9 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
    voxels, then snap with radius 2. The next tangent is the normalized sum
    of 0.75 times the transported tangent and 0.25 times the current signed
    azimuth. Stop a branch on a bounds exit or after more than six misses.
-   Strip unsupported tails and concatenate both branches through the seed.
-   Rank by supported length, require at least 12 vertices and reject chains
+   HIP keeps each branch's points, tangent, normals, and support in VRAM
+   until both branches terminate, then returns the chains with unsupported
+   tails trimmed. Rank by supported length, require at least 12 vertices and reject chains
    within eight native voxels of already accepted chains using a KD tree.
    Save XYZ, normals and support in seeds.json and anchors_3d.json.
 
@@ -229,11 +235,13 @@ The Stage 3 resident HIP entry point holds XYZ, normals, mask, front
 buffers and ARAP workspace on gfx1201 until both fronts and all four
 relaxation levels finish. Python passes the initial chart once and receives
 one final XYZ chart, its CT-support mask and a predicted-gap mask. The
-native scheduler queues up to 16 march
-steps between progress reads. Tile faults pause the current step before
-it updates the frontier. Python's NativeCT cache reader supplies the
-requested tiles, which remain in VRAM and are reused for the rest of the
-chart. With partial offline tiles, availability bits guard the tensor
+native scheduler queues up to 16 march steps between progress reads.
+Tile faults pause the current step before it updates the frontier.
+NativeCT copies chunk intersections directly into the pinned HIP staging
+slab. Marching and relaxation reuse the same resident directory, and
+successive charts in the window share the cache. The directory releases
+its tile slabs at a chart boundary once their payload exceeds 768 MiB.
+With partial offline tiles, availability bits guard the tensor
 and trilinear footprint. A front vertex reaching unavailable CT becomes
 invalid. An unavailable optional ARAP snap keeps the existing position.
 Cache integrity errors still propagate.
@@ -381,8 +389,10 @@ Cache integrity errors still propagate.
    fields directly.
 2. Compare chart pairs with overlapping padded XYZ bounds. In both directions,
    query every fourth UV row and column against the triangles of the other
-   chart's certified quads. The HIP spatial hash finds the closest point on
-   the piecewise-linear surface within 5 native voxels. A local tangent
+   chart's certified quads. HIP indexes certified quad anchors by XYZ cell,
+   radix-sorts the index, and caches it across overlap queries in a 512 MiB
+   LRU. The query kernel finds the closest point on the piecewise-linear
+   surface within 5 native voxels. A local tangent
    residual above 0.75 voxel excludes extrapolation past a chart rim.
    Count matches whose paired unit normals have an absolute dot product
    of at least 0.90. Keep the polarity with more matches and accept the
@@ -393,7 +403,9 @@ Cache integrity errors still propagate.
    and across XY and Z windows. Record the relative normal polarity and
    its mean signed dot product on every link.
 3. First group the overlap links, then test rims between distinct groups.
-   A gap link requires at least six distinct matched rim samples on each side.
+   HIP builds area-weighted rim normals and searches for the closest rim
+   sample using an XYZ cell index. A gap link requires at least six distinct
+   matched rim samples on each side.
    Each pair must be within 12 native voxels in XYZ, with a signed normal
    dot product of at least 0.90 and at most 2.5 voxels of displacement along
    either endpoint normal. Wraps separated by 16 voxels cannot pass the
@@ -402,8 +414,9 @@ Cache integrity errors still propagate.
    Collect certified XYZ samples and aligned unit normals in CT voxel space.
    Compute each sample's Euclidean distance to its source mask boundary,
    including holes and the outer rim. Where samples from different charts
-   lie within 1.5 voxels, favor the sample with higher interior clearance.
-   Interpolate XYZ and normals between accepted rim pairs at intervals of
+   lie within 1.5 voxels, HIP removes the lower-clearance sample. Equal
+   clearance favors the earlier source sample. Each round can suppress
+   neighbors only with a retained winner. Interpolate XYZ and normals between accepted rim pairs at intervals of
    at most one voxel. Interpolated support carries no source ownership.
 4. Derive a fresh orthonormal PCA frame from the merged XYZ cloud and
    orient it using the source normals. Fit a transverse circle about the
@@ -411,10 +424,13 @@ Cache integrity errors still propagate.
    align better with observed normals and an angular gap permits the unwrap.
    Otherwise use the planar PCA coordinates. Sample the coordinates on a
    uniform grid at two voxels per pixel (4.798 micrometers) and use proximity
-   to the merged samples to define the union mask. Fit weighted local affine
-   XYZ and normal fields at eight-pixel intervals, then evaluate them with
-   cubic interpolation on the export grid. Each component has one smooth
-   interpolant across all source charts. The nearest merged sample attributes
+   to the merged samples to define the union mask. HIP bins the planar or
+   cylindrical samples by Morton key and builds a hierarchy of occupied
+   bounds. It uses the nearest 512 available samples to fit weighted local
+   affine XYZ and normal fields at eight-pixel intervals. Separable cubic
+   B-spline filtering and evaluation produce the export grid. Each
+   component has one smooth interpolant across all source charts. The
+   nearest merged sample attributes
    each covered pixel for reporting.
 5. Normalize the interpolated normals and search along them for supported
    CT ridges. Interpolate the native CT tiles, score local contrast peaks
@@ -958,3 +974,75 @@ Expanding Z to [6000,13168) reused all 20 existing windows and certified
 and found 37 overlap links and 25 gap links in 67 components. The largest
 shorter-axis upper bound was 12.303 mm. The full-sheet gate rejected
 every candidate and left the verified five-chart export in place.
+
+GFX1201 RESIDENT SEED AND STITCH BENCHMARK
+----------------------------------------
+
+Before timings use commit 8080924 rebuilt from source. Both runs used the
+RX 9070 (gfx1201), the vesuvius-rocm Python environment, one OpenBLAS
+thread, an offline CT cache, and separate output directories. Wall
+seconds were measured around each stage's main function under cProfile.
+Stages 1 through 3 used z6000_8048_y4800_7800_x7500_10500, with the same
+saved seeds for Stage 2 and the same six vertical charts for Stage 3.
+Stage 4 used one fixed 767 x 1526 assembly and adds sampler subprocess
+wall time to the profiled inference main time. Stage 5 used all 36 patch
+windows and includes its sampling and inference subprocesses.
+
+Stage and workload              Before (s)     After (s)     Before / after
+01 Seed search and anchors        8.520289      3.861985          2.206x
+02 Vertical growth               27.448440     27.910570          0.983x
+03 Expansion and certification   62.468088     54.774348          1.140x
+04 Assembly sampling and render  28.315369     25.742443          1.100x
+05 Multi-window stitch          235.108712     91.390974          2.573x
+
+Stage 1's original anchor loop spent most of its time grouping, reading,
+stacking, and uploading tiles across repeated ridge queries. Both runs
+selected the same six chains with identical XYZ and support flags.
+Normal components agreed within 3e-8. Dense NMS hit counts were 248,314
+and 248,317. Stage 2 still spends most of its time in the vertical front
+loop and batched ridge queries. Stage 3 march and relaxation took
+33.126913 and 32.760592 seconds. Boundary trimming fell from 13.046 to
+8.958 seconds and clearance certification from 6.718 to 2.213 seconds.
+Both Stage 3 runs certified all six charts, with identical unsupported
+gap counts and less than 0.10% difference in retained vertices per chart.
+
+Stage 4 sampling took 4.731 and 5.002 seconds. The inference main took
+23.584369 and 20.740443 seconds, including checkpoint startup. Model
+tiling and inference used the same code and 84 views in both runs.
+The two fixed-input PNGs had identical SHA-256 hashes. The Stage 4
+ratio records elapsed variation between those runs.
+
+Stage 5 cumulative profile (seconds)      Before      After
+Registration and gap discovery           129.598     29.666
+  Point-to-surface query wrapper           38.285      4.704
+  Rim comparison and gap discovery        73.706      7.719
+Merge selected XYZ component              47.013      5.468
+UV support and interpolation               3.311      0.699
+
+Chart area normals accounted for 66.262 cumulative seconds across the
+original Stage 5 call sites and 0.325 seconds in the new native wrapper.
+World bounds and CT re-snapping account for 10.248 and 10.749 seconds
+in the optimized run. The original Stage 5 completed its PNG and then
+raised TypeError on the NumPy boolean in stitch_report.json. The
+optimized run includes both successful report writes.
+
+Both Stage 5 runs found 91 overlaps and 43 gap links in 90 components.
+The selected eight-chart component had 5,931,453 merged samples and
+764,104 supported grid vertices. The HIP run exported 615,266 vertices
+with 80.52% mask retention, positive local Jacobians, and an XYZ arc span
+of 2.922436 x 2.849441 mm. The verification used the ordinary export path.
+Its size flag is false under the 15 mm threshold.
+
+The offline run loaded 178 certified charts from all 36 cached windows
+and wrote outputs/recto_15mm_verify/.hip_offline_verify/05_report.json
+and stitched/assembly_0001/stitch_report.json within that run. Verification
+decoded the 2301 x 1526 three_panel.png and checked all 65 CT TIFF layers
+and the two inference maps. The CT cache manifest's SHA-256 matched
+before and after the offline runs. Stage 1 also reported zero downloads.
+
+Synthetic gfx1201 checks covered closest points on certified triangles,
+inclusive 1.5-voxel clearance-ordered deduplication, rim neighbors and
+planar and cylindrical UV fits. The cylindrical grid matched CPU
+coverage and source ownership with a maximum XYZ component difference
+of 0.00244140625 voxels. The native build, Python compilation and nested
+NumPy scalar serialization passed.

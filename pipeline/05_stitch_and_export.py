@@ -1,6 +1,7 @@
 """Assemble certified CT charts using local surface overlap and two-voxel UVs."""
 
 import argparse
+from collections import OrderedDict
 import ctypes as C
 from dataclasses import dataclass
 from functools import cached_property
@@ -12,7 +13,6 @@ import subprocess
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.optimize import least_squares
-from scipy.spatial import cKDTree
 
 from run_pipeline import (
     ASSEMBLY_UV_PITCH as UV_PITCH, NATIVE_VOXEL_UM, PYTHON, ROOT, atomic_json, check,
@@ -32,8 +32,6 @@ MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.80
 FULL_SHEET_SPAN_MM = 15.0
 MERGE_RADIUS = 1.5
-FIT_GRID_STEP = 8
-FIT_NEIGHBORS = 512
 SUPPORT_RADIUS = 1.5
 RIDGE_SEARCH = 6.0
 RIM = ndi.generate_binary_structure(2, 1)
@@ -135,37 +133,105 @@ def load_charts(paths):
             if xyz.shape != (*valid.shape, 3) or valid.ndim != 2 or valid.dtype != bool:
                 raise ValueError(f"Invalid certified chart array shape or mask: {folder}")
             if valid.any():
-                yield Chart(xyz, valid, str(folder))
+                yield Chart(np.asarray(xyz), np.asarray(valid), str(folder))
 
 
 class StitchHIP:
+    # Each resident surface uses 24 bytes per vertex for XYZ, keys and indices.
+    surface_budget = 512 * 1024**2
+
     def __init__(self):
         self.lib = library("libhip_stitch.so")
         p, i, f = C.c_void_p, C.c_int, C.c_float
-        self.lib.stitch_match_surface.argtypes = [p, i, i, p, p, i, p, i, f, f, p]
+        self.lib.stitch_surface_index.argtypes = [p, p, i, i, f, C.POINTER(p)]
+        self.lib.stitch_surface_free.argtypes = [p]
+        self.lib.stitch_surface_free.restype = None
+        self.lib.stitch_surface_query.argtypes = [p, p, i, f, p]
+        self.lib.stitch_vertex_normals.argtypes = [p, p, i, i, p, i, p]
+        self.lib.stitch_nearest_rim.argtypes = [p, i, p, i, f, p, p]
+        self.lib.stitch_deduplicate.argtypes = [p, p, p, i, f, p]
+        self.lib.stitch_grid.argtypes = [p, p, p, p, i, i, i, f, p, p, p, p]
         self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f, f, f]
+        self.surfaces = OrderedDict()
+        self.surface_bytes = 0
 
-    def match_surface(self, chart, queries, lo, hi):
-        xyz = np.ascontiguousarray(chart.xyz, np.float32)
-        anchors = xyz[:-1, :-1]
-        eligible = shared_quads(chart.valid)
-        for axis in range(3):
-            eligible &= ((anchors[..., axis] >= lo[axis] - MATCH_CELL)
-                         & (anchors[..., axis] <= hi[axis] + MATCH_CELL))
-        y, x = np.nonzero(eligible)
-        if not len(y):
-            return np.full((len(queries), 7), np.inf, np.float32)
-        cells = np.floor(anchors[y, x] / MATCH_CELL).astype(np.int64) + (1 << 20)
-        keys = (cells[:, 0] << 42) | (cells[:, 1] << 21) | cells[:, 2]
-        order = np.argsort(keys, kind="stable")
-        keys = keys[order]
-        ids = (y * xyz.shape[1] + x).astype(np.int32)[order]
+    def release_surfaces(self):
+        while self.surfaces:
+            self.evict_surface()
+
+    def evict_surface(self):
+        _, (handle, size) = self.surfaces.popitem(last=False)
+        self.lib.stitch_surface_free(handle)
+        self.surface_bytes -= size
+
+    def match_surface(self, chart, queries):
+        if chart.name not in self.surfaces:
+            size = 24 * chart.valid.size
+            while self.surfaces and self.surface_bytes + size > self.surface_budget:
+                self.evict_surface()
+            xyz = np.ascontiguousarray(chart.xyz, np.float32)
+            mask = np.ascontiguousarray(chart.valid)
+            handle = C.c_void_p()
+            check(self.lib.stitch_surface_index(
+                ptr(xyz), ptr(mask), *mask.shape, MATCH_CELL, C.byref(handle),
+            ))
+            self.surfaces[chart.name] = handle, size
+            self.surface_bytes += size
+        self.surfaces.move_to_end(chart.name)
+        handle, _ = self.surfaces[chart.name]
         result = np.empty((len(queries), 7), np.float32)
-        check(self.lib.stitch_match_surface(
-            ptr(xyz), chart.valid.size, xyz.shape[1], ptr(keys), ptr(ids), len(keys),
-            ptr(queries), len(queries), SEARCH_RADIUS, MATCH_CELL, ptr(result),
+        check(self.lib.stitch_surface_query(
+            handle, ptr(queries), len(queries), SEARCH_RADIUS, ptr(result),
         ))
         return result
+
+    def vertex_normals(self, chart, ids=None):
+        xyz = np.ascontiguousarray(chart.xyz, np.float32)
+        valid = np.ascontiguousarray(chart.valid)
+        if ids is None:
+            result = np.empty_like(xyz)
+            count = valid.size
+        else:
+            result = np.empty((len(ids), 3), np.float32)
+            count = len(ids)
+        if count:
+            check(self.lib.stitch_vertex_normals(
+                ptr(xyz), ptr(valid), *valid.shape, None if ids is None else ptr(ids),
+                count, ptr(result),
+            ))
+        return result
+
+    def nearest_rim(self, left, right):
+        left, right = (np.ascontiguousarray(p, np.float32) for p in (left, right))
+        ids = np.empty(len(left), np.int32)
+        distance = np.empty(len(left), np.float64)
+        check(self.lib.stitch_nearest_rim(
+            ptr(left), len(left), ptr(right), len(right), MAX_GAP, ptr(ids), ptr(distance),
+        ))
+        return distance, ids
+
+    def deduplicate(self, xyz, owners, clearance):
+        retained = np.empty(len(xyz), np.uint8)
+        check(self.lib.stitch_deduplicate(
+            ptr(xyz), ptr(owners), ptr(clearance), len(xyz), MERGE_RADIUS, ptr(retained),
+        ))
+        return retained == 1
+
+    def grid(self, uv, xyz, normals, owners, shape):
+        uv = np.ascontiguousarray(uv, np.float32)
+        xyz = np.ascontiguousarray(xyz, np.float32)
+        normals = np.ascontiguousarray(normals, np.float32)
+        owners = np.ascontiguousarray(owners, np.int32)
+        grid = np.empty((*shape, 3), np.float32)
+        directions = np.empty_like(grid)
+        valid = np.empty(shape, bool)
+        owner = np.empty(shape, np.int32)
+        check(self.lib.stitch_grid(
+            ptr(uv), ptr(xyz), ptr(normals), ptr(owners), len(uv), *shape,
+            SUPPORT_RADIUS / UV_PITCH, ptr(grid), ptr(directions), ptr(valid), ptr(owner),
+        ))
+        return grid, directions, valid, owner
+
 
 def shared_quads(valid):
     return valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
@@ -185,7 +251,7 @@ def overlap_for_pair(a, b, hip):
         nearby = ((xyz >= lo) & (xyz <= hi)).all(axis=-1)
         if not nearby.any():
             continue
-        result = hip.match_surface(target, np.ascontiguousarray(xyz[nearby]), lo, hi)
+        result = hip.match_surface(target, np.ascontiguousarray(xyz[nearby], np.float32))
         hit = np.isfinite(result[:, 0]) & (result[:, 1] <= 0.75)
         pairs = result[hit]
         distances.append(pairs[:, 0])
@@ -289,31 +355,6 @@ def crop_region(valid):
     rows = np.flatnonzero(valid.any(axis=1))
     cols = np.flatnonzero(valid.any(axis=0))
     return np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
-
-
-def surface_normals(chart):
-    """Accumulate oriented quad area normals at incident vertices."""
-    normals = np.zeros_like(chart.xyz)
-    for y in range(len(chart.valid) - 1):
-        x = np.flatnonzero(shared_quads(chart.valid[y:y + 2])[0])
-        a, b = chart.xyz[y, x], chart.xyz[y, x + 1]
-        c, d = chart.xyz[y + 1, x + 1], chart.xyz[y + 1, x]
-        first = np.cross(b - a, c - a)
-        second = np.cross(c - a, d - a)
-        normals[y, x] += first + second
-        normals[y, x + 1] += first
-        normals[y + 1, x + 1] += first + second
-        normals[y + 1, x] += second
-    # A few valid boundary vertices can lack an incident complete quad.
-    # Borrow the nearest oriented normal there, without differentiating padding.
-    missing = np.linalg.norm(normals, axis=-1) < 1e-8
-    if np.any(chart.valid & missing):
-        nearest = ndi.distance_transform_edt(
-            missing, return_distances=False, return_indices=True,
-        )
-        normals[chart.valid & missing] = normals[tuple(nearest[:, chart.valid & missing])]
-    normals /= np.maximum(np.linalg.norm(normals, axis=-1, keepdims=True), 1e-8)
-    return normals
 
 
 def snap_composite(chart, normals, cfg, relaxer):
@@ -562,7 +603,7 @@ def export_obj(path, chart, normals):
             np.savetxt(obj, np.repeat(triangles, 3, axis=1), fmt="f %d/%d/%d %d/%d/%d %d/%d/%d")
 
 
-def boundary_gap(a, b, rims):
+def boundary_gap(a, b, rims, hip):
     """Find paired tangent rims with a signed normal and XYZ gap limit."""
     lo = np.maximum(a.world_bounds[0], b.world_bounds[0]) - MAX_GAP
     hi = np.minimum(a.world_bounds[1], b.world_bounds[1]) + MAX_GAP
@@ -572,14 +613,15 @@ def boundary_gap(a, b, rims):
     for chart in (a, b):
         if chart.name not in rims:
             rim = chart.valid & ~ndi.binary_erosion(chart.valid)
-            rims[chart.name] = chart.xyz[rim], surface_normals(chart)[rim]
+            ids = np.flatnonzero(rim).astype(np.int32)
+            rims[chart.name] = chart.xyz[rim], hip.vertex_normals(chart, ids)
         xyz, normals = rims[chart.name]
         keep = ((xyz >= lo) & (xyz <= hi)).all(axis=1)
         boundaries.append((xyz[keep], normals[keep]))
     (left, nl), (right, nr) = boundaries
     if not len(left) or not len(right):
         return None
-    distance, j = cKDTree(right).query(left, distance_upper_bound=np.nextafter(MAX_GAP, np.inf))
+    distance, j = hip.nearest_rim(left, right)
     i = np.flatnonzero(np.isfinite(distance))
     j = j[i]
     gap = right[j] - left[i]
@@ -604,12 +646,15 @@ def connected_groups(charts, hip):
     """Build connected components of the local surface overlap graph."""
     neighbors = [[] for _ in charts]
     edges = []
-    for i, j in combinations(range(len(charts)), 2):
-        evidence = overlap_for_pair(charts[i], charts[j], hip)
-        if evidence is not None:
-            neighbors[i].append(j)
-            neighbors[j].append(i)
-            edges.append((i, j, evidence))
+    try:
+        for i, j in combinations(range(len(charts)), 2):
+            evidence = overlap_for_pair(charts[i], charts[j], hip)
+            if evidence is not None:
+                neighbors[i].append(j)
+                neighbors[j].append(i)
+                edges.append((i, j, evidence))
+    finally:
+        hip.release_surfaces()
     def components():
         groups = []
         visited = set()
@@ -635,7 +680,7 @@ def connected_groups(charts, hip):
     for i, j in combinations(range(len(charts)), 2):
         if membership[i] == membership[j]:
             continue
-        evidence = boundary_gap(charts[i], charts[j], rims)
+        evidence = boundary_gap(charts[i], charts[j], rims, hip)
         if evidence is not None:
             gaps.append((i, j, evidence))
     for i, j, evidence in gaps:
@@ -668,60 +713,34 @@ def component_polarities(group, edges):
     return signs
 
 
-def merge_component(group, charts, signs, edges):
+def merge_component(group, charts, signs, edges, hip):
     """Keep the most interior sample in each cross-chart XYZ neighborhood."""
     clouds, normals, clearance = [], [], []
     for i in group:
         chart = charts[i]
         clouds.append(chart.xyz[chart.valid])
-        normals.append(surface_normals(chart)[chart.valid] * signs[i])
-        distance = ndi.distance_transform_edt(np.pad(chart.valid, 1))[1:-1, 1:-1]
-        clearance.append(distance[chart.valid])
-    starts = np.r_[0, np.cumsum([len(points) for points in clouds])]
-    priorities, duplicates = [], []
-    for a, b in combinations(range(len(group)), 2):
-        first, second = clouds[a], clouds[b]
-        lo = np.maximum(first.min(axis=0), second.min(axis=0)) - MERGE_RADIUS
-        hi = np.minimum(first.max(axis=0), second.max(axis=0)) + MERGE_RADIUS
-        if np.any(lo > hi):
-            continue
-        left = np.flatnonzero(((first >= lo) & (first <= hi)).all(axis=1))
-        right = np.flatnonzero(((second >= lo) & (second <= hi)).all(axis=1))
-        tree = cKDTree(second[right])
-        for start in range(0, len(left), 32768):
-            batch = left[start:start + 32768]
-            neighbors = tree.query_ball_point(first[batch], MERGE_RADIUS, workers=4)
-            counts = np.fromiter(map(len, neighbors), dtype=np.intp, count=len(batch))
-            i = np.repeat(batch, counts)
-            if not len(i):
-                continue
-            j = right[np.concatenate(neighbors[counts > 0]).astype(np.intp)]
-            interior = clearance[a][i] >= clearance[b][j]
-            priorities.append(np.where(interior, starts[a] + i, starts[b] + j))
-            duplicates.append(np.where(interior, starts[b] + j, starts[a] + i))
-
-    # Select the highest-priority remaining samples first. A discarded
-    # sample cannot suppress another sample just outside a winner's radius.
-    retained = np.ones(starts[-1], bool)
-    if priorities:
-        winner, loser = np.concatenate(priorities), np.concatenate(duplicates)
-        blocked = np.zeros_like(retained)
-        while len(winner):
-            blocked[loser] = True
-            selected = ~blocked[winner]
-            retained[loser[selected]] = False
-            pending = blocked[winner] & retained[winner] & retained[loser]
-            blocked[loser] = False
-            winner, loser = winner[pending], loser[pending]
-    keep = np.split(retained, starts[1:-1])
+        ids = np.flatnonzero(chart.valid).astype(np.int32)
+        normals.append(hip.vertex_normals(chart, ids) * signs[i])
+        if len(group) > 1:
+            distance = ndi.distance_transform_edt(np.pad(chart.valid, 1))[1:-1, 1:-1]
+            # Squared EDT distances are integers. Preserve exact clearance ties.
+            clearance.append(np.rint(distance[chart.valid]**2).astype(np.int32))
+    counts = [len(points) for points in clouds]
+    starts = np.cumsum(counts)[:-1]
+    xyz = np.concatenate(clouds, dtype=np.float32)
+    unit_normals = np.concatenate(normals, dtype=np.float32)
+    owners = np.repeat(np.asarray(group, np.int32), counts)
+    if len(group) > 1:
+        retained = hip.deduplicate(xyz, owners, np.concatenate(clearance))
+        xyz, unit_normals, owners = xyz[retained], unit_normals[retained], owners[retained]
+    else:
+        retained = np.ones(len(xyz), bool)
+    keep = np.split(retained, starts)
     placements = [
         dict(patch=charts[i].name, normal_polarity=signs[i], source_samples=len(mask),
              merged_samples=int(mask.sum()))
         for i, mask in zip(group, keep)
     ]
-    xyz = np.concatenate([points[mask] for points, mask in zip(clouds, keep)])
-    unit_normals = np.concatenate([n[mask] for n, mask in zip(normals, keep)])
-    owners = np.repeat(group, [placement["merged_samples"] for placement in placements])
     bridges = []
     for i, j, evidence in edges:
         if i not in signs or j not in signs or "joins" not in evidence:
@@ -793,7 +812,7 @@ def surface_coordinates(xyz, normals):
     return centered @ np.column_stack((planar_u, axial)), "pca"
 
 
-def grid_surface(xyz, normals, owners, *, require_full_sheet=False):
+def grid_surface(xyz, normals, owners, hip, *, require_full_sheet=False):
     """Fit one smooth XYZ field and sample it over the merged cloud's support."""
     uv, parameterization = surface_coordinates(xyz, normals)
     low = np.floor(uv.min(axis=0) / UV_PITCH).astype(int)
@@ -806,50 +825,9 @@ def grid_surface(xyz, normals, owners, *, require_full_sheet=False):
             f"Reparameterized canvas {shape[1]} × {shape[0]} has a shorter-axis "
             f"upper bound of {max_short_span:.3f} mm"
         )
-    tree = cKDTree(uv)
-    valid = np.empty(shape, bool)
-    owner = np.full(shape, -1, np.int32)
-    for start in range(0, shape[0], 64):
-        rows, cols = np.mgrid[start:min(start + 64, shape[0]), :shape[1]]
-        distance, nearest = tree.query(np.stack((cols, rows), axis=-1), workers=4)
-        covered = distance <= SUPPORT_RADIUS / UV_PITCH
-        valid[start:start + len(rows)] = covered
-        owner[start:start + len(rows)] = np.where(covered, owners[nearest], -1)
+    xyz_grid, normal_grid, valid, owner = hip.grid(uv, xyz, normals, owners, shape)
     if not shared_quads(valid).any():
         raise WeldedGeometryError("Merged component has no supported UV quads")
-
-    # Fit a local affine surface at coarse lattice sites, then evaluate a
-    # common cubic interpolant. The affine term preserves linear ramps at rims.
-    step = FIT_GRID_STEP
-    h, w = shape
-    y, x = np.mgrid[-1:(h - 1)//step + 3, -1:(w - 1)//step + 3]
-    coarse = np.column_stack((x.ravel(), y.ravel())) * step
-    fits = np.zeros((len(coarse), 6), np.float32)
-    k = min(FIT_NEIGHBORS, len(uv))
-    for start in range(0, len(coarse), 512):
-        nodes = coarse[start:start + 512]
-        dist, ids = tree.query(nodes, k=np.arange(1, k + 1), workers=4)
-        offsets = uv[ids] - nodes[:, None]
-        # Far outside support, fit at the nearest cloud point for stable padding.
-        offsets -= np.where(dist[:, :1, None] > 4 * step, offsets[:, :1], 0)
-        weight = np.exp(-np.sum(offsets**2, axis=-1) / (2 * step**2))
-        design = np.concatenate((np.ones((*ids.shape, 1)), offsets), axis=-1)
-        weighted = design.transpose(0, 2, 1) * weight[:, None]
-        values = np.concatenate((xyz[ids] - xyz[ids[:, :1]], normals[ids]), axis=-1)
-        gram = weighted @ design
-        gram[:, 1, 1] += 0.1
-        gram[:, 2, 2] += 0.1
-        fitted = np.linalg.solve(gram, weighted @ values)[:, 0]
-        fitted[:, :3] += xyz[ids[:, 0]]
-        fits[start:start + len(nodes)] = fitted
-    fits = fits.reshape(*x.shape, 6)
-    rows, cols = np.indices(shape, dtype=np.float32)
-    coordinates = np.stack((rows, cols)) / step + 1
-    grid = np.stack([ndi.map_coordinates(fits[..., i], coordinates, order=3)
-                     for i in range(6)], axis=-1)
-    xyz_grid = np.ascontiguousarray(grid[..., :3])
-    normal_grid = np.ascontiguousarray(grid[..., 3:])
-    normal_grid /= np.maximum(np.linalg.norm(normal_grid, axis=-1, keepdims=True), 1e-8)
     return Chart(xyz_grid, valid, "connected_sheet"), normal_grid, owner, low.tolist(), parameterization
 
 
@@ -932,9 +910,9 @@ def main():
         try:
             print(f"Merging component of {len(group)} charts", flush=True)
             signs = component_polarities(group, component_edges)
-            xyz, cloud_normals, sources, placements = merge_component(group, charts, signs, component_edges)
+            xyz, cloud_normals, sources, placements = merge_component(group, charts, signs, component_edges, hip)
             chart, normals, owner, origin, parameterization = grid_surface(
-                xyz, cloud_normals, sources, require_full_sheet=args.require_full_sheet,
+                xyz, cloud_normals, sources, hip, require_full_sheet=args.require_full_sheet,
             )
             merged_samples = len(xyz)
             del xyz, cloud_normals, sources
@@ -960,14 +938,14 @@ def main():
             for i, placement in zip(group, placements):
                 placement["retained_source_pixels"] = int(retained[i + 1])
             spans = physical_spans(chart)
-            target = min(spans) >= FULL_SHEET_SPAN_MM
+            target = bool(min(spans) >= FULL_SHEET_SPAN_MM)
             pixels = int(chart.valid.sum())
             diagnostic.update(retained_pixels=pixels, final_uv_shape=list(chart.valid.shape),
                               chart_width_mm=spans[0], chart_height_mm=spans[1])
             if args.require_full_sheet and not target:
                 raise WeldedGeometryError("Assembly falls short of the full-sheet size target")
             reference = normals[region]
-            normals = surface_normals(chart)
+            normals = hip.vertex_normals(chart)
             flip = chart.valid & (np.sum(normals * reference, axis=-1) < 0)
             normals[flip] *= -1
             best = chart, normals, placements, metrics, spans, target

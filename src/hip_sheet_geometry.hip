@@ -1,6 +1,8 @@
 #include "hip_sheet_geometry.h"
 #include <hip/hip_runtime.h>
 #include <math.h>
+#include <memory>
+#include <new>
 #include <vector>
 
 static __host__ __device__ float3 add(float3 a, float3 b) {

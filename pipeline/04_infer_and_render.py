@@ -37,6 +37,9 @@ TILE_STRIDE = 128
 TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
 BACKGROUND_SIGMA = 48
 TILE_BATCH_SIZE = 8
+# The dark air population in the native uint8 CT peaks around 40–50.
+AIR_GAP_RIDGE_MAX = 60
+INTACT_PERCENTILE = 35
 
 
 def sample_assembly(folder, reader, xyz, normal, valid, geometry):
@@ -257,15 +260,19 @@ def load_surface_volume(folder):
     return stack, valid
 
 
-def normalized_tile(depth, valid):
-    """Normalize across the selected depth and valid UV pixels in one tile."""
+def normalized_tile(depth, valid, ridge, ct_valid):
+    """Fit the tile z-score to bright papyrus and zero masked model inputs."""
     h, w = valid.shape
-    tile = np.zeros((len(depth), TILE_SIZE, TILE_SIZE), np.float32)
-    samples = depth[:, valid].astype(np.float32)
+    threshold = max(AIR_GAP_RIDGE_MAX, np.percentile(ridge[ct_valid], INTACT_PERCENTILE))
+    intact = valid & (ridge > threshold)
+    if not intact.any():
+        return None
+    samples = depth[:, intact]
     mean = samples.mean(dtype=np.float64)
     deviation = samples.std(dtype=np.float64)
+    tile = np.zeros((len(depth), TILE_SIZE, TILE_SIZE), np.float32)
     interior = tile[:, :h, :w]
-    interior[:, valid] = (samples - mean) / max(deviation, 1e-6)
+    interior[:, valid] = (depth[:, valid] - mean) / max(deviation, 1e-6)
     return tile
 
 
@@ -296,14 +303,21 @@ def tile_batches(tiles, prepare, predict, torch):
         offset, batch_size = 0, TILE_BATCH_SIZE
         pending = [workers.submit(prepare, tile) for tile in tiles[:batch_size]]
         while offset < len(tiles):
-            batch = np.stack([job.result() for job in pending])
-            end = offset + len(batch)
+            prepared = [job.result() for job in pending]
+            end = offset + len(prepared)
             pending = [workers.submit(prepare, tile) for tile in tiles[end:end + batch_size]]
+            positions = [position for position, tile in zip(tiles[offset:end], prepared)
+                         if tile is not None]
+            offset = end
+            if not positions:
+                continue
+            batch = np.stack([tile for tile in prepared if tile is not None])
+            start = 0
             for size, logits in fit_tile_batch(batch, predict, torch):
-                if end < len(tiles):
+                if size < len(batch):
                     batch_size = min(batch_size, size)
-                yield tiles[offset:offset + size], logits
-                offset += size
+                yield positions[start:start + size], logits
+                start += size
 
 
 def fit_tile_batch(batch, predict, torch):
@@ -346,7 +360,7 @@ def model_uv_stack(stack, valid):
     return layers, model_valid
 
 
-def infer_assembly(folder, model, torch, functional):
+def infer_assembly(folder, model, torch, functional, *, reverse_depth=False):
     start = perf_counter()
     report_path = folder / "sampling_report.json"
     if (not report_path.is_file()
@@ -365,17 +379,31 @@ def infer_assembly(folder, model, torch, functional):
         raise ValueError(f"Expected a checkpoint with {TILE_SIZE}-pixel input tiles")
     # For even depths, retain the extra sample on the negative-offset side.
     first = SURFACE_DEPTH // 2 - depth // 2
-    layers, valid = model_uv_stack(stack[first:first + depth], full_valid)
+    center = SURFACE_DEPTH // 2
+    ridge = stack[center - 1:center + 2].max(axis=0)
+    papyrus = full_valid & (ridge > AIR_GAP_RIDGE_MAX)
+    if not papyrus.any():
+        raise ValueError("The surface volume has no bright papyrus")
+    selected = stack[first:first + depth]
+    layer_indices = [first, first + depth - 1]
+    if reverse_depth:
+        selected = selected[::-1]
+        layer_indices.reverse()
+    layers, valid = model_uv_stack(selected, papyrus)
+    ridge_layers, ct_valid = model_uv_stack(ridge[None], full_valid)
+    model_ridge = ridge_layers[0]
     tiles, window = surface_tiles(valid)
     accumulated = np.zeros(valid.shape, np.float32)
     weights = np.zeros_like(accumulated)
-    print(f"{folder.name}: TIFF layers {first:02d}..{first + depth - 1:02d}, "
+    print(f"{folder.name}: TIFF layers {layer_indices[0]:02d}..{layer_indices[1]:02d}, "
           f"{len(tiles)} tiles, {len(TTA_TRANSFORMS)} TTA views", flush=True)
     inference_start = perf_counter()
     def prepare(position):
         y, x = position
         region = np.s_[y:y + TILE_SIZE, x:x + TILE_SIZE]
-        return normalized_tile(layers[(slice(None), *region)], valid[region])
+        return normalized_tile(
+            layers[(slice(None), *region)], valid[region], model_ridge[region], ct_valid[region],
+        )
 
     def predict(batch):
         return dihedral_logits(batch.unsqueeze(1) if volumetric else batch, model, functional)
@@ -391,17 +419,18 @@ def infer_assembly(folder, model, torch, functional):
         done += len(positions)
         print(f"{folder.name}: inferred {done}/{len(tiles)} tiles", flush=True)
     inference_seconds = perf_counter() - inference_start
-    if (weights[valid] <= 0).any() or not np.isfinite(accumulated[valid]).all():
-        raise RuntimeError("Uncovered valid pixels or nonfinite ink logits")
+    valid &= weights > 0
+    if not valid.any() or not np.isfinite(accumulated[valid]).all():
+        raise RuntimeError("No usable tiles or nonfinite ink logits")
     probability = np.zeros_like(accumulated)
     probability[valid] = expit(accumulated[valid] / weights[valid])
     model_shape = probability.shape
     step = ASSEMBLY_UV_PITCH / MODEL_PITCH_VOXELS
     support = uv_transform(valid.astype(np.float32), full_valid.shape, step)
     probability = uv_transform(probability, full_valid.shape, step)
-    valid = full_valid
-    if np.any(valid & (support <= 0)):
-        raise RuntimeError("The physical UV grid left unsupported export pixels")
+    valid = papyrus & (support > 0)
+    if not valid.any():
+        raise RuntimeError("The physical UV grid left no supported export pixels")
     probability[valid] /= support[valid]
     probability[~valid] = 0
     support = ndi.gaussian_filter(valid.astype(np.float32), BACKGROUND_SIGMA)
@@ -409,14 +438,13 @@ def infer_assembly(folder, model, torch, functional):
     residual = np.zeros_like(probability)
     residual[valid] = probability[valid] - background[valid] / support[valid]
 
-    center = SURFACE_DEPTH // 2
     image = folder / "three_panel.png"
     def sharpen():
         high_pass, limits = percentile_image(residual, valid)
         return masked_clahe(high_pass, valid), limits
 
     with ThreadPoolExecutor(max_workers=4) as workers:
-        texture = workers.submit(masked_clahe, stack[center - 3:center + 4].max(axis=0), valid)
+        texture = workers.submit(masked_clahe, stack[center - 3:center + 4].max(axis=0), full_valid)
         raw_panel = workers.submit(percentile_image, probability, valid)
         sharpened = workers.submit(sharpen)
         files = [workers.submit(tifffile.imwrite, folder / name, values) for name, values in (
@@ -439,13 +467,20 @@ def infer_assembly(folder, model, torch, functional):
         checkpoint_sample_span_um=(depth - 1) * MODEL_PITCH_UM,
         checkpoint_depth_extent_um=depth * MODEL_PITCH_UM,
         checkpoint_input_channels=stem.in_channels,
+        checkpoint_stem_weight_shape=list(stem.weight.shape),
         checkpoint_input_depth=depth,
-        layer_indices=[first, first + depth - 1],
-        tiles=len(tiles),
-        model_evaluations=len(tiles) * len(TTA_TRANSFORMS),
+        layer_indices=layer_indices,
+        depth_direction="against stored normals" if reverse_depth else "along stored normals",
+        tiles=done,
+        model_evaluations=done * len(TTA_TRANSFORMS),
         autocast_dtype="bfloat16",
         tta=[dict(rot90=k, horizontal_flip=flip) for k, flip in TTA_TRANSFORMS],
-        normalization="valid-only z-score across depth and UV per tile; masked inputs zero",
+        normalization="per-tile z-score across depth and UV above valid ridge percentile",
+        normalization_ridge_percentile=INTACT_PERCENTILE,
+        air_gap_ridge_max=AIR_GAP_RIDGE_MAX,
+        air_gap_pixels=int((full_valid & ~papyrus).sum()),
+        ct_valid_pixels=int(full_valid.sum()),
+        bright_pixels_without_inference=int((papyrus & ~valid).sum()),
         probability_fusion="inverse-transform and average TTA logits, Hann blend, then sigmoid",
         valid_pixels=int(valid.sum()),
         probability_mean=float(probability[valid].mean(dtype=np.float64)),
@@ -531,7 +566,11 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--sample-only", metavar="SHEET_ID", help=argparse.SUPPRESS)
     parser.add_argument("--assembly", type=Path, help="Infer directly from an existing stitched surface volume")
+    parser.add_argument("--reverse-depth", action="store_true",
+                        help="Feed the assembly TIFFs in descending depth order")
     args = parser.parse_args()
+    if args.reverse_depth and (not args.assembly or args.sample_only):
+        parser.error("--reverse-depth requires assembly inference")
     if args.output_dir is None and (args.sample_only or not args.assembly):
         parser.error("--output-dir is required for sampling or patch inference")
     ensure_environment()
@@ -568,8 +607,11 @@ def main():
         .eval()
         .to("cuda")
     )
-    infer = infer_assembly if args.assembly else infer_surface
-    results = [infer(folder, model, torch, functional) for folder in folders]
+    if args.assembly:
+        results = [infer_assembly(args.assembly, model, torch, functional,
+                                  reverse_depth=args.reverse_depth)]
+    else:
+        results = [infer_surface(folder, model, torch, functional) for folder in folders]
     atomic_json(
         (args.assembly or out) / "04_report.json",
         dict(

@@ -352,23 +352,32 @@ Cache integrity errors still propagate.
    takes one input channel with 62 layers, so select TIFFs 01 through 62.
    At 7.91 µm spacing, the 62 layer centers span 482.51 µm and cover
    490.42 µm including the half-layer extent at each end.
-   Standardize each 256-by-256 tile using one mean and standard deviation
-   across the selected depths and valid UV pixels. Masked and padded inputs
-   are zero. Use stride 128 and a final tile flush to the edge. Run identity,
+   Detect dark air on the export UV grid from the maximum of TIFFs 31..33.
+   Valid pixels at or below 60 in this native uint8 CT have no ink output.
+   Resample model inputs using bright-papyrus support so air does not bleed
+   into the input stack. For each 256-by-256 tile, measure the 35th ridge
+   percentile over CT-valid model pixels. Fit a single mean and standard
+   deviation across the selected depths of papyrus pixels strictly above
+   that percentile and the air threshold. Apply the z-score to the valid
+   papyrus context. Masked and padded inputs are zero. Tiles with no pixels
+   eligible for fitting contribute no logits. Use stride 128 and a final
+   tile flush to the edge. Run identity,
    a 90-degree rotation, a horizontal flip, and rotation followed by flip.
    Undo each transform on the logits, average, interpolate to tile size,
    blend overlapping logits with the floored Hann window, then apply sigmoid.
 6. Interpolate the fused probability back onto the full export UV grid,
-   normalize by interpolated mask support and zero invalid pixels. Save
-   tta_probability.tif as the raw float probability map. Estimate the
-   local probability background as G_48*p divided by G_48*valid and save the
-   signed difference in high_pass_residual.tif. The PNG shows the center
-   seven-layer CLAHE texture, the raw TTA probability, and the high-pass
-   residual with valid-mask CLAHE. Map probability and residual display
-   values through their valid 2nd and 98th percentiles. Stage 4 records the
-   selected layers, GPU, TTA counts, timings and display ranges in 04_report.json.
+   normalize by interpolated mask support and zero invalid pixels and air
+   gaps. Save tta_probability.tif as the raw float probability map. Divide
+   G_48*p by G_48*support to estimate the local probability background.
+   Save the signed difference over supported papyrus in high_pass_residual.tif.
+   The PNG shows the center seven-layer CLAHE texture over all CT-valid
+   pixels, the raw TTA probability, and the high-pass residual with CLAHE.
+   Map the two ink panels through their supported papyrus 2nd and 98th
+   percentiles. Stage 4 records the selected layers in input order, GPU,
+   TTA counts, timings and display ranges in 04_report.json.
    To rerender an export with the 7.91 µm TIFFs and their sampling report, run
    "$PYTHON" pipeline/04_infer_and_render.py --assembly <assembly-dir>.
+   Add --reverse-depth to feed the same layers in descending order.
 
 05 — Patch discovery, registration, welded geometry and export
 -------------------------------------------------------------
@@ -1233,3 +1242,57 @@ upper bound in Stage 5 was 10.012 mm for the target grid alone and
 Both runs stopped at the 15 mm size gate before ink inference. The
 reports are in outputs/recto_clean_15mm/05_report_target_grid.json
 and outputs/recto_clean_15mm/05_report.json.
+
+INTACT PAPYRUS INFERENCE AND GOAL A CHECK
+----------------------------------------
+
+The local 1667_iter5 model loaded a Conv3d stem weight of shape
+[64, 1, 7, 7, 7]. Its config and model card specify a single
+grayscale channel with 62 depth samples and 256 × 256 UV input.
+The sampler writes 65 TIFFs as offsets (index - 32) × 7.91 µm
+along the stored normal. Stage 4 feeds TIFFs 01 through 62 in
+ascending order by default and can feed the same planes in
+descending order with --reverse-depth. The weights and accompanying
+metadata do not identify the physical recto side of these charts.
+
+The original 907 × 1135 UV assembly had 35.56% native ridge-snap
+support. Its cached TIFFs were rerun in both orders on the RX 9070
+(gfx1201), with 20 tiles and 80 BF16 TTA evaluations per order.
+The new mask forced probability and residual to zero at all 108169
+CT-valid air-gap pixels. On the same bright-papyrus mask, the share
+of raw probabilities above 0.95 was 11.03% before the change and
+9.65% in the ascending-order comparison. The descending-order
+rerender retained at the original assembly path measured 0.006%.
+Visual inspection of both orders showed fibers and localized
+contrast, without a readable Greek letter sequence.
+
+The cached screen covered 107 certified charts from recto_clean_15mm
+and 178 from recto_15mm_verify. The earlier 93-chart figure described
+an older offline Stage 5 run. The screen sampled every 16 native UV
+pixels, measuring bright support from cached CT at the chart and
+one native voxel to either side along its normal. 195 of the 285
+charts reached 75% on this coarse brightness screen. Stage 5's
+independent native ridge check required a snap within 0.75 voxels and
+absolute normal alignment of at least 0.90. Brightness and that
+geometric ridge-snap fraction were measured separately.
+
+The scan and registered-component trials are under
+outputs/goal_a_letters/chart_scan.json and
+outputs/goal_a_letters/registered/. Eight larger registered groups
+were tried through Stage 5 offline. None met its retention and
+75% ridge-snap requirements. The three-panel render uses the largest
+qualifying crop among eight individually audited charts, from the clean run's
+z3641_5689_y4017_8711_x8625_13319/surfaces/sheet_0005. Its uninterrupted
+UV arcs measure 2.72 × 4.13 mm. It has 363171 CT-valid pixels, 99.79%
+bright coverage and 75.40% native ridge-snap support. The largest
+eight-connected dark pocket within the CT-valid mask covers
+0.0067 mm². Geometry gaps remain in the texture panel.
+
+The 1824 × 848 PNG at outputs/goal_a_letters/three_panel.png uses
+eight 256 × 256 tiles, four BF16 TTA views and the masked high-pass
+residual. The two ink panels and both float TIFFs have zero values
+at invalid pixels and detected air gaps. The PNG decoded successfully
+and no raw probability exceeded 0.95 in the retained descending
+order. Inspection did not confirm localized multi-letter Greek text.
+The target 8 × 8 mm extent and Goal A remain unmet. The CT cache
+manifest SHA-256 was identical before and after these offline checks.

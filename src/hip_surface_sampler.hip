@@ -46,16 +46,15 @@ static __device__ double recto_center(const uint8_t *vol, int vz, int vy, int vx
   double drop[18];
   for (int i = 0; i < 18; ++i)
     drop[i] = profile[i] - profile[i + 4];
-  int best = 0;
-  double strength = 0.0;
-  for (int i = 1; i < 17; ++i) {
-    if (drop[i] > strength) {
-      strength = drop[i];
-      best = i;
-    }
-  }
-  if (best != 0) {
-    double curvature = drop[best - 1] - 2.0 * strength + drop[best + 1];
+  // Match the CPU reference for flat and numerically tied profiles.
+  const double epsilon = 1e-9;
+  double peak = 0.0;
+  for (int i = 1; i < 17; ++i)
+    peak = fmax(peak, drop[i]);
+  if (peak > epsilon) {
+    int best = 1;
+    while (!(drop[best] >= peak - epsilon)) ++best;
+    double curvature = drop[best - 1] - 2.0 * drop[best] + drop[best + 1];
     double refinement = curvature < -1e-6
         ? 0.5 * (drop[best - 1] - drop[best + 1]) / curvature : 0.0;
     return side * 0.25 * (best + fmin(0.5, fmax(-0.5, refinement)));

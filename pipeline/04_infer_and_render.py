@@ -33,6 +33,7 @@ from run_pipeline import (
 SLIDES = tuple(range(-3, 4))
 MODEL_OFFSETS = np.arange(-31, 31)
 SLIDING_OFFSETS = np.arange(-34, 34)
+RECTO_DROP_EPSILON = 1e-9
 
 
 def cpu_assembly_tile(ct, xyz, normals, mask):
@@ -51,14 +52,17 @@ def cpu_assembly_tile(ct, xyz, normals, mask):
         profile = sample(side * (np.arange(22)[:, None] - 2) * 0.25)
         drops = profile[:-4] - profile[4:]
         search = np.where(np.isfinite(drops[1:17]), drops[1:17], -np.inf)
-        best = 1 + search.argmax(axis=0)
+        peak = search.max(axis=0)
+        # Keep the first of numerically tied candidates, as in the HIP sampler.
+        best = 1 + (search >= peak - RECTO_DROP_EPSILON).argmax(axis=0)
         ix = np.arange(len(best))
         strength = drops[best, ix]
         left, right = drops[best - 1, ix], drops[best + 1, ix]
         curvature = left - 2 * strength + right
         refinement = np.divide(0.5 * (left - right), curvature, out=np.zeros_like(curvature),
                                where=curvature < -1e-6)
-        center = np.where(strength > 0, side * 0.25 * (best + refinement.clip(-0.5, 0.5)), 0)
+        center = np.where(peak > RECTO_DROP_EPSILON,
+                          side * 0.25 * (best + refinement.clip(-0.5, 0.5)), 0)
         stacks.append(sample(SLIDING_OFFSETS[:, None] + center))
     return np.concatenate(stacks)
 

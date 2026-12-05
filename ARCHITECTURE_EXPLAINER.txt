@@ -1444,10 +1444,12 @@ the failed window's completed Stage 1 and Stage 2 inputs.
 
   Step                                        Wall seconds
   py_compile                                0.059400199
-  Stage 1 seeding                           7.790239479
-  1 subprocess recorded for Stage 1.
-  Stage 3 expansion/certification         687.033113476
-  1 subprocess recorded for Stage 3.
+  Stage 1 seeding                          65.538432700
+  12 subprocesses recorded for Stage 1.
+  Stage 2 growth                         1964.271691538
+  10 subprocesses recorded for Stage 2.
+  Stage 3 expansion/certification        4899.421307573
+  10 subprocesses recorded for Stage 3.
 
 The dense window skipped 51 seed fragments
 and certified 105 of 226 expanded charts.
@@ -1456,7 +1458,8 @@ records the following in-process times.
   stage_seconds                           686.159528559
   march_and_relax_seconds                 505.055208450
 
-The full offline reconstruction was still running at this timing snapshot.
+  Offline runner                         6929.942327914
+The offline runner ended with exit=1. No 20 mm export was verified.
 
 Cached 12-chart retention and inference replay
 

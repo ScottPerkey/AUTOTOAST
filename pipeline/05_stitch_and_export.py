@@ -708,6 +708,7 @@ def composite_component(group, placements, paths, charts, hip):
     xyz = np.zeros((*shape, 3), np.float32)
     normals = np.zeros_like(xyz)
     anchor = np.zeros_like(xyz)
+    total_weight = np.zeros(shape, np.float32)
     clearance = np.zeros(shape, np.float32)
     conflict = np.zeros(shape, bool)
     owner = np.full(shape, -1, np.int32)
@@ -720,37 +721,38 @@ def composite_component(group, placements, paths, charts, hip):
         x1, y1 = stop - low + 1
         region = np.s_[y0:y1, x0:x1]
         supported = status == 1
-        occupied = clearance[region] > 0
+        occupied = total_weight[region] > 0
         common = supported & occupied & ~conflict[region]
         delta = raster[common] - anchor[region][common]
         conflict[region][common] = np.linalg.norm(delta, axis=1) > MAX_SURFACE_DISTANCE
         conflict[region] |= status == 2
         anchor[region][supported & ~occupied] = raster[supported & ~occupied]
         distance = ndi.distance_transform_edt(np.pad(supported, 1))[1:-1, 1:-1].astype(np.float32)
+        # Accumulate every supported chart's contribution before normalizing.
+        weight = distance[supported] ** 2
+        xyz[region][supported] += weight[:, None] * raster[supported]
+        normals[region][supported] += (
+            (weight * placement["normal_polarity"])[:, None] * raster_normals[supported]
+        )
+        total_weight[region][supported] += weight
+        # Keep the deepest chart for source-pixel accounting.
         take = distance > clearance[region]
-        direction = raster_normals * placement["normal_polarity"]
-        feather = np.zeros_like(supported)
-        if paths[0] is not None:
-            # Feather only where independent CT surfaces agree on the layer.
-            feather = common & ~conflict[region] & (
-                (normals[region] * direction).sum(axis=-1) >= MIN_NORMAL_ALIGNMENT
-            )
-            fraction = distance[feather] / (distance[feather] + clearance[region][feather])
-            fraction = (fraction**2 * (3 - 2 * fraction))[:, None]
-            xyz[region][feather] += fraction * (raster[feather] - xyz[region][feather])
-            normal = (1 - fraction) * normals[region][feather] + fraction * direction[feather]
-            normals[region][feather] = normal / np.linalg.norm(normal, axis=1, keepdims=True)
-        xyz[region][take & ~feather] = raster[take & ~feather]
-        normals[region][take & ~feather] = direction[take & ~feather]
         clearance[region][take] = distance[take]
         owner[region][take] = i
         placement["raster_pixels"] = int(supported.sum())
-    # Multiple welded charts can cover a UV pixel with different XYZ.
-    # Keep the max-clearance sample and let the mesh audit evaluate its seam.
-    valid = owner >= 0
+    valid = total_weight > 0
     if not shared_quads(valid).any():
         raise WeldedGeometryError("Component has no rasterized certified quads")
-    return Chart(xyz, valid, "connected_sheet"), normals, owner, conflict, low.tolist()
+    xyz[valid] /= total_weight[valid, None]
+    normals[valid] /= total_weight[valid, None]
+    chart = Chart(xyz, valid, "connected_sheet")
+    length = np.linalg.norm(normals, axis=-1)
+    usable = valid & (length > 1e-8)
+    normals[usable] /= length[usable, None]
+    if np.any(valid & ~usable):
+        # Opposing incident triangles can cancel at a folded overlap.
+        normals[valid & ~usable] = surface_normals(chart)[valid & ~usable]
+    return chart, normals, owner, conflict, low.tolist()
 
 
 def main():

@@ -384,12 +384,14 @@ Cache integrity errors still propagate.
    synchronization. Reject inconsistent normal polarity around cycles.
    HIP rasterizes the certified triangles at two native voxels per UV
    pixel (4.798 micrometers), returning barycentric XYZ and triangle normals.
-4. Select XYZ and the sign-corrected normal from the chart with the greatest
-   interior distance to its raster boundary. Within-chart layer conflicts
-   cannot contribute samples. In a cross-Z component, blend nearby samples
-   where the distance and sign-corrected normal agree. Record inter-chart
-   conflicts for seam diagnostics and exclude them from pinhole filling.
-   The mesh audit checks XYZ across seams.
+4. Compute each chart's Euclidean distance to its invalid raster boundary,
+   including holes and the padded outer edge. Blend XYZ and polarity-aligned
+   normals across the full overlap with each chart's squared distance divided
+   by the sum of squared distances at that pixel. Normalize the blended
+   normals to unit length. Within-chart layer conflicts have no weight.
+   Record inter-chart conflicts for seam diagnostics and exclude them from
+   pinhole filling. Use the greatest interior distance to attribute retained
+   pixels to source charts. The mesh audit checks XYZ across seams.
 5. Run resident HIP ARAP over the whole composite at strides 8, 4, 2 and 1,
    with tangent projection and local CT ridge snapping. Backtrack new metric
    or ROI defects. Native nine-color pruning removes spacing, shear and
@@ -782,3 +784,33 @@ and discarded its unsupported tail. A cached-CT test ran the updated Stage 3
 on the first Stage 2 sheet in window z6000_8048_y4800_7800_x7500_10500,
 using an isolated offline output directory. It certified 1,636,095 pixels
 and recorded 81,704 predicted gap pixels outside the CT-support mask.
+
+GFX1201 SQUARED-DISTANCE FEATHERING VERIFICATION
+------------------------------------------------
+
+The direct offline run loaded 93 certified charts from all 20 cached patch
+directories. The cache manifest hash matched before and after the run. The
+cross-Z median UV registration residual was 0.37090341280827904 voxels.
+Before ARAP, the cross-Z canvas had 11,730 adjacent UV edges crossing
+source ownership. The median XYZ step along those edges fell from 21.803
+to 5.341 native voxels with squared-distance feathering. The count outside
+the certified 0.90 to 3.70 voxel range fell from 9,141 to 6,760. The largest
+step fell from 365.669 to 331.701 voxels. Source ownership is now used for
+accounting, and the remaining steps reflect geometric disagreement in the
+projected data.
+
+Whole-assembly HIP ARAP and cleanup retained at most 504,262 of 825,092
+projected pixels (61.12%) for the cross-Z component, down from 62.16% with
+the previous compositor. The component failed the geometry audit and did
+not reach the 85% retention requirement.
+
+A separate offline diagnostic used the opposite chart as the cross-Z UV
+reference. Its best cleanup kept 587,511 out of 885,489 projected pixels
+(66.35%) and failed the geometry audit.
+
+The export selected a single-window fallback from Z=[8048,10096). It retained
+426,748 vertices (87.81% of projected support) and had spacing from 0.9004 to
+3.6213 voxels. Verification checked 777,100 OBJ faces, decoded the 2295 x 1131
+three-panel PNG and read all 65 TIFF layers at 765 x 1131. Python compilation
+and a synthetic three-chart check of the weights, normal polarity and
+coverage passed.

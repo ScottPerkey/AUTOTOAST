@@ -33,7 +33,7 @@ class Relaxer:
         self.resident = library("libhip_sheet_geometry.so").sheet_resident
         self.resident.argtypes = [C.c_void_p] * 3 + [C.c_int] * 6 + [
             C.c_void_p, C.c_void_p, self.tile_loader, C.c_void_p, C.c_void_p,
-            C.POINTER(C.c_int),
+            C.c_void_p, C.POINTER(C.c_int),
         ]
 
     def cached_tiles(self, keys):
@@ -94,6 +94,7 @@ class Relaxer:
         # Native outputs are packed at the actual width after both fronts stop.
         points = np.empty((h * width, 3), np.float32)
         mask = np.empty(h * width, bool)
+        bridged = None if welded else np.empty(h * width, bool)
         actual = C.c_int()
         tile_error = None
 
@@ -113,13 +114,17 @@ class Relaxer:
         status = self.resident(
             ptr(xyz), ptr(normals), ptr(valid), h, w, spacing, steps, self.iterations,
             welded, ptr(bounds), ptr(volume), load_tiles, ptr(points), ptr(mask),
-            C.byref(actual),
+            None if bridged is None else ptr(bridged), C.byref(actual),
         )
         if tile_error is not None:
             raise tile_error
         check(status)
-        return (points[:h * actual.value].reshape(h, actual.value, 3),
-                mask[:h * actual.value].reshape(h, actual.value))
+        shape = h, actual.value
+        size = h * actual.value
+        result = points[:size].reshape(*shape, 3), mask[:size].reshape(shape)
+        if welded:
+            return result
+        return (*result, bridged[:size].reshape(shape))
 
 
 def overlap_triangles(tri, low, high):
@@ -252,7 +257,7 @@ def trim_boundary_shear(xyz, valid):
     return valid
 
 
-def fill_interior_holes(xyz, valid, field, cfg, *, max_vertices=12, max_quads=12):
+def fill_interior_holes(xyz, valid, field, cfg, *, max_vertices=12, max_quads=12, excluded=None):
     """Fit small missing interiors with fixed Dirichlet boundary conditions."""
     labels, _ = ndi.label(~valid, structure=np.ones((3, 3), bool))
     sizes = np.bincount(labels.ravel())
@@ -265,6 +270,8 @@ def fill_interior_holes(xyz, valid, field, cfg, *, max_vertices=12, max_quads=12
         region = tuple(slice(s.start - 1, s.stop + 1) for s in bounds)
         local_valid = valid[region]
         hole = labels[region] == label
+        if excluded is not None and (excluded[region] & hole).any():
+            continue
         new_quads = hole[:-1, :-1] | hole[:-1, 1:] | hole[1:, :-1] | hole[1:, 1:]
         if new_quads.sum() > max_quads or not (local_valid | hole).all():
             continue
@@ -336,20 +343,21 @@ def main():
         spacing = record.get("column_spacing", 4)
         print(f"{name}: marching and relaxing on HIP", flush=True)
         before = perf_counter()
-        xyz, valid = relaxer.relax_chart(
+        xyz, valid, bridged = relaxer.relax_chart(
             xyz, normals, valid, cfg, spacing=spacing, steps=cfg["expand_steps"],
         )
         resident_seconds += perf_counter() - before
         valid = trim_boundary_shear(xyz, valid)
         valid &= G.in_bounds(xyz, cfg)
         filled_mask = valid.copy()
-        filled = fill_interior_holes(xyz, filled_mask, relaxer.field, cfg)
+        filled = fill_interior_holes(xyz, filled_mask, relaxer.field, cfg, excluded=bridged)
         metrics = geometry_metrics(xyz, filled_mask, mask_reference=True)
         if not metrics["positive_local_jacobian"] and filled["holes"]:
             metrics = geometry_metrics(xyz, valid, mask_reference=True)
             filled = dict(holes=0, quads=0)
         else:
             valid = filled_mask
+        metrics["bridged_unsupported_pixels"] = int(bridged.sum())
         metrics["interior_fill"] = filled
         metric_pass = (
             metrics["unit_spacing_pass"]

@@ -28,10 +28,12 @@ int sheet_prolong_tangent(float *xyz, const float *normals, const uint8_t *valid
    128-cubed source chunks touching the tile, with bit index z*4+y*2+x. */
 typedef int (*sheet_load_tiles)(const int *xyz_keys, int count, uint8_t *tiles,
                                 uint8_t *availability);
+/* For marching, bridge_mask flags predicted intervals excluded from mask.
+   The welded path accepts a null bridge_mask. */
 int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
                    int h, int w, int spacing, int steps, int iterations, int welded,
                    const int *bounds, const int *volume, sheet_load_tiles load,
-                   float *output, uint8_t *mask, int *output_width);
+                   float *output, uint8_t *mask, uint8_t *bridge_mask, int *output_width);
 
 #ifdef __cplusplus
 }

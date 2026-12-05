@@ -12,7 +12,8 @@ enum { tile_w = 84, tile_h = 84, tile_d = 52,
 
 static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
                                        float search, float3 &snapped,
-                                       float3 &normal, float &strength) {
+                                       float3 &normal, float &strength,
+                                       float min_alignment = 0) {
   snapped = p;
   normal = n;
   strength = 0;
@@ -53,7 +54,7 @@ static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
           }
   }
   find_ridge(tile,tile_d,tile_h,tile_w,add(p,mul(origin,-1)),n,search,
-             snapped,normal,strength);
+             snapped,normal,strength,min_alignment);
   snapped = add(snapped,origin);
 }
 
@@ -201,8 +202,10 @@ struct Front {
   int *gap;
 };
 
+enum { max_front_gap = 16, front_supported = 1, front_bridged = 2 };
+
 struct MarchState {
-  int step, left, right, hits, threshold, stopped, blocked;
+  int step, left, right, hits, live, weak_steps, threshold, stopped, blocked;
 };
 
 static __global__ void align_seed(ChartGrid grid, int *signs) {
@@ -227,6 +230,7 @@ static __global__ void init_front(ChartGrid seed, Front row, int sign,
   if (seed.valid[i]) atomicAdd(counts,1);
   if (!y) {
     state->step = state->stopped = state->hits = state->blocked = 0;
+    state->live = state->weak_steps = 0;
   }
 }
 
@@ -259,6 +263,12 @@ static __global__ void predict_front(Front row, int h, float length,
   tangent = unit(cross(front,n));
   if (dot(tangent,direction) < 0) tangent = mul(tangent,-1);
   tangent = unit(add(mul(tangent,0.55f),mul(unit(project(direction,n)),0.45f)));
+  if (row.gap[i]) {
+    // Hold the last supported normal and damp changes in heading while
+    // extrapolating in its tangent plane.
+    float3 carried = unit(project(subtract(row.point[i],row.previous[i]),n));
+    tangent = unit(add(carried,mul(tangent,0.25f/(1+row.gap[i]))));
+  }
   row.along[i] = front;
   row.predict[i] = add(row.point[i],mul(tangent,length));
 }
@@ -312,7 +322,7 @@ static __global__ void sample_front(Front row, int h, MarchState *state, TileDir
   }
   float3 q = p, measured = n;
   float strength = 0;
-  if (row.live[i]) resident_ridge(ct,p,n,2,q,measured,strength);
+  if (row.live[i]) resident_ridge(ct,p,n,2,q,measured,strength,row.gap[i] ? 0.92f : 0.8f);
   row.predict[i] = p;
   row.hit[i] = strength < 0 ? 2 : strength > 0;
   row.measured[i] = strength > 0 ? limit_turn(n,measured) : n;
@@ -337,26 +347,35 @@ static __global__ void finish_front(Front row, int h, MarchState *state, TileDir
     total += w;
   }
   correction = fminf(0.45f,fmaxf(-0.45f,correction/fmaxf(weight,0.35f*total)));
-  row.next[i] = add(row.predict[i],mul(row.normal[i],correction));
-  row.next_normal[i] = limit_turn(row.normal[i],unit(smooth_line(row.measured,i,h,1,1.4f,6)));
+  row.next[i] = row.predict[i];
+  row.next_normal[i] = row.normal[i];
+  bool hit = row.hit[i] == 1;
+  if (hit) {
+    row.next[i] = add(row.next[i],mul(row.normal[i],correction));
+    row.next_normal[i] = limit_turn(row.normal[i],unit(smooth_line(row.measured,i,h,1,1.4f,6)));
+  }
   bool in_roi = inside(row.next[i],low,high);
-  bool hit = row.hit[i] == 1 && in_roi;
   row.gap[i] = hit ? 0 : row.gap[i]+1;
-  row.next_live[i] = row.live[i] && in_roi && row.gap[i] <= 6 && row.hit[i] != 2;
-  if (hit && row.next_live[i]) atomicAdd(&state->hits,1);
+  row.next_live[i] = row.live[i] && in_roi && row.gap[i] <= max_front_gap && row.hit[i] != 2;
+  if (row.next_live[i]) {
+    atomicAdd(&state->live,1);
+    if (hit) atomicAdd(&state->hits,1);
+  }
 }
 
 static __global__ void commit_front(Front row, ChartGrid expanded, int sign,
                                      int seed_start, int seed_width, MarchState *state,
                                      TileDirectory ct, int budget) {
   int y = blockIdx.x*blockDim.x+threadIdx.x;
-  if (y >= expanded.h || !advancing(state,ct,budget) || state->hits < state->threshold)
+  if (y >= expanded.h || !advancing(state,ct,budget) || state->live < state->threshold ||
+      (state->hits < state->threshold && state->weak_steps >= max_front_gap))
     return;
   int x = sign < 0 ? seed_start-1-state->step : seed_start+seed_width+state->step;
   int i = y*expanded.w+x;
   expanded.xyz[i] = row.next[y];
   expanded.normal[i] = row.next_normal[y];
-  expanded.valid[i] = row.next_live[y];
+  expanded.valid[i] = !row.next_live[y] ? 0 :
+      (row.hit[y] == 1 ? front_supported : front_bridged);
   row.previous[y] = row.point[y];
   row.point[y] = row.next[y];
   row.normal[y] = row.next_normal[y];
@@ -366,11 +385,21 @@ static __global__ void commit_front(Front row, ChartGrid expanded, int sign,
 static __global__ void advance_step(MarchState *state, TileDirectory ct, int budget, int sign) {
   if (*ct.missing) state->blocked = 1;
   if (!advancing(state,ct,budget)) return;
-  if (state->hits < state->threshold) state->stopped = 1;
-  else ++state->step;
-  if (sign < 0) state->left = state->step;
-  else state->right = state->step;
-  state->hits = 0;
+  if (state->live < state->threshold ||
+      (state->hits < state->threshold && state->weak_steps >= max_front_gap)) {
+    state->stopped = 1;
+  } else {
+    ++state->step;
+    // Discard a trailing speculative strip unless a supported front returns.
+    if (state->hits >= state->threshold) {
+      state->weak_steps = 0;
+      if (sign < 0) state->left = state->step;
+      else state->right = state->step;
+    } else {
+      ++state->weak_steps;
+    }
+  }
+  state->hits = state->live = 0;
 }
 
 static __global__ void resume_front(MarchState *state) {
@@ -429,26 +458,27 @@ static hipError_t march_chart(ChartGrid seed, ChartGrid expanded, ResidentCT &ct
 
 static __global__ void subdivide_chart(ChartGrid seed, ChartGrid grown, ChartGrid fine,
                                         int left, int start, int spacing,
-                                        const int *alignment) {
+                                        const int *alignment, uint8_t *bridged) {
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= fine.h*fine.w) return;
   int y = i/fine.w, column = i%fine.w;
   int x = column/spacing, remainder = column%spacing;
   int sign = alignment[1] > alignment[0] ? -1 : 1;
   float3 point[2], normal[2];
-  bool valid[2];
+  uint8_t support[2];
   for (int k = 0; k < 2; ++k) {
     int c = x+(remainder ? k : 0)-left;
     ChartGrid src = c >= 0 && c < seed.w ? seed : grown;
     int j = y*src.w + (src.xyz == seed.xyz ? c : c+start);
     point[k] = src.xyz[j];
     normal[k] = src.normal[j];
-    valid[k] = src.valid[j];
+    support[k] = src.valid[j];
   }
   float t = (float)remainder/spacing;
   fine.xyz[i] = add(point[0],mul(subtract(point[1],point[0]),t));
   fine.normal[i] = mul(unit(add(mul(normal[0],1-t),mul(normal[1],t))),sign);
-  fine.valid[i] = valid[0] && valid[1];
+  fine.valid[i] = support[0] == front_supported && support[1] == front_supported;
+  bridged[i] = support[0] == front_bridged || support[1] == front_bridged;
 }
 
 static __global__ void decimate_chart(ChartGrid fine, ChartGrid coarse, int stride) {
@@ -576,13 +606,13 @@ static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations,
 extern "C" int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
                                int h, int w, int spacing, int steps, int iterations, int welded,
                                const int *bounds, const int *volume, sheet_load_tiles load,
-                               float *output, uint8_t *mask, int *output_width) {
+                               float *output, uint8_t *mask, uint8_t *bridge_mask, int *output_width) {
   if (h < 2 || w < 2 || h > INT32_MAX/w || (spacing != 1 && spacing != (welded ? 2 : 4)) ||
-      steps < 0 || iterations < 1 || !load) return hipErrorInvalidValue;
+      steps < 0 || iterations < 1 || !load || (!welded && !bridge_mask)) return hipErrorInvalidValue;
   ResidentCT ct;
   RES_TRY(ct.init(bounds,volume,load));
   ResidentBuffer<float3> seed_xyz, seed_normal, grown_xyz, grown_normal, points, directions;
-  ResidentBuffer<uint8_t> seed_mask, grown_mask, fine_mask;
+  ResidentBuffer<uint8_t> seed_mask, grown_mask, fine_mask, bridged;
   size_t count = (size_t)h*w;
   RES_TRY(seed_xyz.alloc(count));
   RES_TRY(seed_xyz.upload((const float3 *)xyz,count));
@@ -609,6 +639,7 @@ extern "C" int sheet_resident(const float *xyz, const float *normals, const uint
     RES_TRY(points.alloc(count));
     RES_TRY(directions.alloc(count));
     RES_TRY(fine_mask.alloc(count));
+    RES_TRY(bridged.alloc(count));
     fine.xyz = points.data;
     fine.normal = directions.data;
     fine.valid = fine_mask.data;
@@ -616,13 +647,14 @@ extern "C" int sheet_resident(const float *xyz, const float *normals, const uint
     RES_TRY(alignment.alloc(2));
     RES_TRY(hipMemsetAsync(alignment.data,0,2*sizeof(int)));
     align_seed<<<(h*w-1)/128+1,128>>>(seed,alignment.data);
-    subdivide_chart<<<(count-1)/128+1,128>>>(seed,grown,fine,march.left,left,spacing,alignment.data);
+    subdivide_chart<<<(count-1)/128+1,128>>>(seed,grown,fine,march.left,left,spacing,alignment.data,bridged.data);
     RES_TRY(hipGetLastError());
     RES_TRY(hipStreamSynchronize(0));
   }
   RES_TRY(relax_resident(fine,ct,iterations,welded != 0,welded ? spacing : 1));
   RES_TRY(hipMemcpy(output,fine.xyz,count*sizeof(float3),hipMemcpyDeviceToHost));
   RES_TRY(hipMemcpy(mask,fine.valid,count,hipMemcpyDeviceToHost));
+  if (!welded) RES_TRY(bridged.download(bridge_mask,count));
   *output_width = fine.w;
   return hipSuccess;
 }

@@ -228,7 +228,8 @@ process per stage. Stage 4 further separates custom HIP sampling and Torch.
 The Stage 3 resident HIP entry point holds XYZ, normals, mask, front
 buffers and ARAP workspace on gfx1201 until both fronts and all four
 relaxation levels finish. Python passes the initial chart once and receives
-one final XYZ chart and mask. The native scheduler queues up to 16 march
+one final XYZ chart, its CT-support mask and a predicted-gap mask. The
+native scheduler queues up to 16 march
 steps between progress reads. Tile faults pause the current step before
 it updates the frontier. Python's NativeCT cache reader supplies the
 requested tiles, which remain in VRAM and are reused for the rest of the
@@ -242,11 +243,17 @@ Cache integrity errors still propagate.
    transported U with 80% signed unit(V cross n). Apply the same coupled
    front predictor with U advance equal to the input column spacing,
    one-voxel spacing along the front and ridge search radius 2.
-   Keep a frontier alive for at most six consecutive misses; stop when
-   live hits fall below max(2, initial valid front count / 4). Apply the
-   expansion budget and the patch's 2048-column limit. Subdivide each U
-   segment by linear interpolation and normalize interpolated normals.
-   Interpolated vertices count as valid only inside valid intervals.
+   On a ridge miss, carry the last supported normal and progressively
+   damp heading changes over at most 16 marching steps per row. Predict
+   in the carried tangent plane and require raw tensor-normal alignment
+   of at least 0.92 on reacquisition. Stop rows at unavailable CT, ROI
+   exits or an exhausted gap budget. Permit up to 16 speculative columns
+   below the front support threshold of max(2, initial valid count / 4).
+   Keep this strip only if the front reaches the support threshold again.
+   Apply the expansion budget and the 2048-column limit. Subdivide each U
+   segment linearly and normalize interpolated normals. Mark predicted
+   gaps and intersecting subdivision intervals separately from CT support.
+   The Stage 3 pinhole pass excludes those predicted gaps.
 2. Four-level GPU ARAP uses strides 8,4,2,1. Take decimated rows and
    columns and include the last index. At coarse levels exclude vertices
    at the ends of any sampled axis interval containing an invalid point.
@@ -361,19 +368,28 @@ Cache integrity errors still propagate.
    and across XY and Z windows. Preserve the mean signed dot product to
    determine relative normal polarity on every link.
 3. Calibrate the two native chart axes using their median 3D neighbor
-   spacing. Fit rigid 2D transforms to the paired tangent-plane UV points
-   with robust weights. Synchronize orientations through the overlap graph
-   and solve canvas translations at the overlap centers by weighted least
-   squares. Propagate the sign from signed overlap normals through each
-   component and reject contradictory cycles. The normal sign also sets the
-   handedness of the chart's UV transform. HIP rasterizes the certified
-   triangles at two native voxels per UV pixel (4.798 micrometers), returning
-   barycentric XYZ and oriented triangle normals.
+   spacing. Fit robust rigid 2D transforms as the initial registrations.
+   Detect cross-Z links from the source run bounds. For each direction,
+   select one exact nearest-triangle UV correspondence per 16-voxel cell
+   from pairs that meet the distance and signed-normal thresholds. Fit a
+   SciPy RBFInterpolator with the thin-plate-spline kernel. Fit the spline
+   to residuals from a regularized affine continuation and anchor distant
+   boundary knots to that continuation. Apply a Gaussian weight to the
+   full displacement from the rigid transform, using the Euclidean distance
+   to the nearest accepted overlap correspondence and a standard deviation
+   of 120 assembly UV pixels. Compose the cross-Z maps along the strongest
+   links toward the root chart and lift the four-pixel warp samples to
+   native vertices.
+   Same-window components retain rigid orientation and translation
+   synchronization. Reject inconsistent normal polarity around cycles.
+   HIP rasterizes the certified triangles at two native voxels per UV
+   pixel (4.798 micrometers), returning barycentric XYZ and triangle normals.
 4. Select XYZ and the sign-corrected normal from the chart with the greatest
    interior distance to its raster boundary. Within-chart layer conflicts
-   cannot contribute samples. Record inter-chart projection conflicts for
-   seam diagnostics and exclude conflicts from pinhole filling. The mesh
-   audit checks the selected XYZ across seams.
+   cannot contribute samples. In a cross-Z component, blend nearby samples
+   where the distance and sign-corrected normal agree. Record inter-chart
+   conflicts for seam diagnostics and exclude them from pinhole filling.
+   The mesh audit checks XYZ across seams.
 5. Run resident HIP ARAP over the whole composite at strides 8, 4, 2 and 1,
    with tangent projection and local CT ridge snapping. Backtrack new metric
    or ROI defects. Native nine-color pruning removes spacing, shear and
@@ -384,9 +400,10 @@ Cache integrity errors still propagate.
    Require one edge-connected triangle mesh, positive local Jacobians, spacing
    of 0.90 to 3.70 native voxels and maximum absolute UV cosine at most 0.35.
    Align final mesh normals to the source polarity before recto sampling.
-6. Select the passing component with the most retained UV pixels. A raster
-   whose projected support and possible pinhole fills cannot exceed the
-   leading candidate can skip relaxation. Crop to the retained mask. Measure
+6. Evaluate all linked cross-Z components and prefer a passing cross-Z
+   component for export. Within that priority, select by retained UV pixels.
+   Same-window components can skip relaxation if their projected support
+   and possible pinhole fills cannot exceed the leading candidate. Crop to the retained mask. Measure
    the longest uninterrupted XYZ arc along each UV axis by summing
    consecutive distances and multiplying by the
    native voxel pitch. With --require-full-sheet, both axes must reach 1800
@@ -741,3 +758,27 @@ restored 225 quads. Verification counted 777,122 OBJ faces, decoded all
 level, including zero background and valid-mask-only CLAHE and percentile
 scaling. The clean six-library HIP build, Python compilation and synthetic
 HIP raster, polarity and one-through-four-quad pinhole checks passed.
+
+GFX1201 THIN-PLATE CROSS-Z AND FRONT BRIDGE VERIFICATION
+------------------------------------------------------
+
+The direct Stage 5 command read all 93 CT-only charts in 20 cached windows
+over Z=[6000,12144), in offline mode. It found 21 links in 73 components.
+One link joined distinct Z windows, [9072,11120) and [10096,12144).
+Over its 25,497 3D correspondence samples, the median UV registration
+residual dropped from 47.451034632234524 to 0.37114877305947885 native
+voxels. The TPS 95th percentile was 3.0227754133153595 voxels.
+
+With Gaussian damping, the same offline run preserved a median registration
+residual of 0.371 voxels. The cross-Z component still failed the post-ARAP
+geometry audit, and the best cleanup retained 512,892 of 825,092 projected
+union-mask pixels (62.16%). Adjacent samples across disputed chart coverage
+inflated the pre-audit span. The exported assembly is a single-window fallback.
+
+The separate Stage 3 gfx1201 test used synthetic CT ridges with full-front
+and local missing regions. A 16-step CT support loss recovered on the far
+side with the predicted samples masked. A 17-step loss stopped the front
+and discarded its unsupported tail. A cached-CT test ran the updated Stage 3
+on the first Stage 2 sheet in window z6000_8048_y4800_7800_x7500_10500,
+using an isolated offline output directory. It certified 1,636,095 pixels
+and recorded 81,704 predicted gap pixels outside the CT-support mask.

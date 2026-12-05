@@ -93,7 +93,8 @@ static __device__ float3 tensor_normal(const uint8_t *t, int w, int h, float3 p,
 
 static __device__ void find_ridge(const uint8_t *t, int d, int h, int w,
                                   float3 p, float3 old, float search,
-                                  float3 &snapped, float3 &normal, float &strength) {
+                                  float3 &snapped, float3 &normal, float &strength,
+                                  float min_alignment = 0) {
   snapped = p;
   normal = old;
   strength = 0;
@@ -113,6 +114,8 @@ static __device__ void find_ridge(const uint8_t *t, int d, int h, int w,
     n = mul(n, -1);
     alignment = -alignment;
   }
+  if (alignment < min_alignment)
+    return;
   if (dot(old, old) > 0.5f && alignment < 0.94f) {
     float angle = acosf(fminf(1.0f, alignment));
     float blend = 0.348166f / fmaxf(angle, 1e-6f);

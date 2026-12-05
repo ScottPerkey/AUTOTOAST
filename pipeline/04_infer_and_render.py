@@ -443,6 +443,7 @@ def infer_assembly(folder, model, torch, functional):
         layer_indices=[first, first + depth - 1],
         tiles=len(tiles),
         model_evaluations=len(tiles) * len(TTA_TRANSFORMS),
+        autocast_dtype="bfloat16",
         tta=[dict(rot90=k, horizontal_flip=flip) for k, flip in TTA_TRANSFORMS],
         normalization="valid-only z-score across depth and UV per tile; masked inputs zero",
         probability_fusion="inverse-transform and average TTA logits, Hann blend, then sigmoid",

@@ -190,21 +190,60 @@ def completed_patch(path):
         return False
 
 
-def tiled_patches(out, cfg, stages):
+def tile_windows(cfg):
     x0, y0, x1, y1 = cfg["xy_bounds"]
     z0, z1 = cfg["z_bounds"]
+    if cfg.get("target_slab"):
+        # Retain the lower scout window on both horizontal axes and the
+        # original first depth window so its completed geometry can be reused.
+        return product(
+            patch_windows(z0, z1, 2048, 1365),
+            [(y0, y0 + 3000), (y0 + 1976, y1)],
+            [(x0, x0 + 3000), (x0 + 1976, x1)],
+        )
     base = cfg.get("tile_base_bounds", cfg)
     bx0, by0, bx1, by1 = base["xy_bounds"]
-    windows = product(
+    return product(
         expanded_windows(z0, z1, base["z_bounds"], 2048, 1024),
         expanded_windows(y0, y1, (by0, by1), 3000, 1024),
         expanded_windows(x0, x1, (bx0, bx1), 3000, 1024),
     )
+
+
+def prewarm_tiles(out, cfg):
+    source = module(STAGES[0])
+    reader = source.NativeCT()
+    x0, y0, x1, y1 = cfg["xy_bounds"]
+    z0, z1 = cfg["z_bounds"]
+    # Include the complete halo of the ridge tiles that can intersect the
+    # seed search bounds, and the Stage 5 7.91 µm sampling depth.
+    margin = source.RidgeField.core + source.RidgeField.halo + 16 + 128
+    low = np.maximum((x0, y0, z0) - margin, 0)
+    high = np.minimum((x1, y1, z1) + margin, reader.shape[::-1])
+    try:
+        stats = reader.prewarm([(low, high)])
+    finally:
+        reader.close()
+    stats.update(low_xyz=low.tolist(), high_xyz=high.tolist())
+    atomic_json(out / "ct_prewarm_report.json", stats)
+    print(f"CT pre-warm complete: {stats['payload_bytes'] / 1e6:.1f} MB in "
+          f"{stats['wall_seconds']:.2f} s ({stats['megabytes_per_second']:.2f} MB/s)",
+          flush=True)
+
+
+def tiled_patches(out, cfg, stages):
+    x0, y0, x1, y1 = cfg["xy_bounds"]
+    z0, z1 = cfg["z_bounds"]
+    windows = {
+        out / "patches" / f"z{za}_{zb}_y{ya}_{yb}_x{xa}_{xb}": (xa, ya, xb, yb, za, zb)
+        for (za, zb), (ya, yb), (xa, xb) in tile_windows(cfg)
+    }
+    print(f"Tiled reconstruction: {len(windows)} target windows", flush=True)
     # Reuse any completed windows from earlier expansions, including edge
     # windows that moved when a later expansion extended the lattice farther.
     reused = set()
     for patch in sorted((out / "patches").glob("*")):
-        if not completed_patch(patch):
+        if (cfg.get("target_slab") and patch not in windows) or not completed_patch(patch):
             continue
         saved = configuration(patch)
         xa, ya, xb, yb = saved["xy_bounds"]
@@ -215,8 +254,7 @@ def tiled_patches(out, cfg, stages):
             if 4 in stages and not any(stage < 4 for stage in stages):
                 run_stage(4, patch)
             yield patch
-    for (za, zb), (ya, yb), (xa, xb) in windows:
-        patch = out / "patches" / f"z{za}_{zb}_y{ya}_{yb}_x{xa}_{xb}"
+    for patch, (xa, ya, xb, yb, za, zb) in windows.items():
         if patch in reused:
             continue
         if any(stage < 5 for stage in stages):
@@ -244,6 +282,12 @@ def main():
         "--xy-bounds", nargs=4, type=int, metavar=("X0", "Y0", "X1", "Y1")
     )
     parser.add_argument("--z-bounds", nargs=2, type=int, metavar=("Z0", "Z1"))
+    parser.add_argument("--scout-report", type=Path,
+                        help="Use the selected cube in a PHerc1667 scout report")
+    parser.add_argument("--min-ridge-support", type=float,
+                        help="Require this fraction of final vertices to pass native CT ridge verification")
+    parser.add_argument("--target-slab", action="store_true",
+                        help="Use a 2 × 2 × 4 grid in the lower 9.83 mm of the selected scout cube")
     parser.add_argument("--seed-z", type=int)
     parser.add_argument("--stages", default="1,2,3,4")
     parser.add_argument("--patch-dir", action="append", type=Path, default=[],
@@ -296,6 +340,41 @@ def main():
              else bool(prior and prior.get("tile_patches")))
     require_full_sheet = (args.require_full_sheet if args.require_full_sheet is not None
                           else bool(prior and prior.get("require_full_sheet")))
+    scout = str(args.scout_report.resolve()) if args.scout_report else (prior or {}).get("scout_report")
+    min_ridge_support = args.min_ridge_support
+    if min_ridge_support is None:
+        min_ridge_support = (prior or {}).get("min_ridge_support", 0.70 if scout else 0)
+    if not 0 <= min_ridge_support <= 1:
+        parser.error("--min-ridge-support must be between 0 and 1")
+    if args.scout_report:
+        if args.xy_bounds or args.z_bounds or args.seed_z is not None:
+            parser.error("--scout-report supplies the bounds and seed Z")
+        report = json.loads(Path(scout).read_text())
+        selected = report.get("selected")
+        scout_region = module("scout_clean_region")
+        cube = scout_region.CUBE
+        if (report.get("source") != scout_region.S.SOURCE or not selected
+                or selected["mean_ridge_coherence"] < scout_region.COHERENCE
+                or selected["weakest_plane_continuity"] <= 0):
+            parser.error("--scout-report needs a qualifying PHerc1667 cube")
+        x0, y0, z0 = selected["low_xyz"]
+        x1, y1, z1 = selected["high_xyz"]
+        if (x1 - x0, y1 - y0, z1 - z0) != (cube, cube, cube):
+            parser.error("The scouted bounds must span a 16 mm cube")
+        xy, zb, seed = [x0, y0, x1, y1], [z0, z1], (z0 + z1) // 2
+        if args.tile_patches is None:
+            tiled = True
+        if args.require_full_sheet is None:
+            require_full_sheet = True
+    target_slab = args.target_slab or bool(prior and prior.get("target_slab"))
+    if target_slab:
+        if not scout or args.xy_bounds or args.z_bounds or args.seed_z is not None:
+            parser.error("--target-slab uses the scout bounds and a midpoint seed")
+        selected = json.loads(Path(scout).read_text())["selected"]
+        x0, y0, z0 = selected["low_xyz"]
+        x1, y1, _ = selected["high_xyz"]
+        xy, zb = [x0, y0, x1, y1], [z0, z0 + 4096]
+        tiled, seed = True, sum(zb) // 2
     if seed is None and tiled and zb is not None:
         seed = sum(zb) // 2
     if xy is None or zb is None or seed is None:
@@ -320,15 +399,21 @@ def main():
         ct_only=True,
         source_level=0,
     )
+    if target_slab:
+        config["target_slab"] = True
+    if scout:
+        config["scout_report"] = scout
+    if scout or min_ridge_support:
+        config["min_ridge_support"] = min_ridge_support
     if prior:
         if xy != prior["xy_bounds"] or zb != prior["z_bounds"]:
             px0, py0, px1, py1 = prior["xy_bounds"]
             x0, y0, x1, y1 = xy
             pz0, pz1 = prior["z_bounds"]
-            if not (tiled and prior.get("tile_patches") and x0 <= px0 and y0 <= py0
+            if not target_slab and not (tiled and prior.get("tile_patches") and x0 <= px0 and y0 <= py0
                     and x1 >= px1 and y1 >= py1 and zb[0] <= pz0 and zb[1] >= pz1):
                 parser.error("Saved bounds can only expand in a tiled run")
-        if seed != prior["seed_z"]:
+        if not target_slab and seed != prior["seed_z"]:
             parser.error("seed-z differs from the saved run; use a new output directory")
         if tiled and prior.get("tile_patches"):
             config["tile_base_bounds"] = prior.get("tile_base_bounds", {
@@ -343,8 +428,12 @@ def main():
             if not flags.intersection(explicit):
                 config[key] = prior[key]
     atomic_json(config_path, config)
+    if tiled and not config["offline"] and any(stage < 4 for stage in stages):
+        prewarm_tiles(out, config)
     patches = args.patch_dir + (list(tiled_patches(out, config, stages)) if tiled else [])
     patch_args = [part for path in patches for part in ("--patch-dir", str(path))]
+    if target_slab:
+        patch_args.append("--explicit-patches")
     if require_full_sheet:
         patch_args.append("--require-full-sheet")
     for stage in stages:

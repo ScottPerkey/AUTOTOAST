@@ -534,6 +534,25 @@ def clean_weld(candidate, valid_before, cfg, cache, hip):
     return candidate, metrics
 
 
+def direct_ridge_support(chart, normals, cache):
+    """Recheck final vertex positions in bounded batches against native CT."""
+    points = chart.xyz[chart.valid]
+    references = normals[chart.valid]
+    supported = 0
+    for start in range(0, len(points), 131072):
+        xyz = points[start:start + 131072]
+        reference = references[start:start + 131072]
+        # Measure the CT normal without the tracker's reference-angle clamp.
+        snapped, measured, strength = cache.query(xyz, np.zeros_like(xyz), 0.75)
+        alignment = np.abs(np.einsum("ij,ij->i", measured, reference))
+        hits = ((strength > 0) & (alignment >= 0.9)
+                & (np.linalg.norm(snapped - xyz, axis=1) <= 0.75))
+        supported += int(hits.sum())
+    return dict(vertices=supported, total_vertices=len(points),
+                fraction=supported / len(points), tolerance_voxels=0.75,
+                minimum_normal_alignment=0.9)
+
+
 def physical_spans(chart):
     """Longest uninterrupted native arc along each UV axis, in millimeters."""
     spans = []
@@ -833,6 +852,8 @@ def main():
                         help="Additional pipeline run or certified sheet directory (repeatable)")
     parser.add_argument("--require-full-sheet", action="store_true",
                         help="Export only assemblies spanning at least 15 mm of continuous arc on each axis")
+    parser.add_argument("--explicit-patches", action="store_true",
+                        help="Load only the supplied patch directories")
     args = parser.parse_args()
     ensure_environment()
     out = args.output_dir.resolve()
@@ -841,8 +862,9 @@ def main():
                 or (path / "surfaces").is_dir() or (path / "patches").is_dir()
                 or any(path.glob("*/03_report.json"))):
             parser.error(f"Expected a pipeline run or certified sheet directory: {path}")
-    charts = list(load_charts([out, *args.patch_dir]))
+    charts = list(load_charts(args.patch_dir if args.explicit_patches else [out, *args.patch_dir]))
     cfg = configuration(out)
+    support_threshold = cfg.get("min_ridge_support", 0)
     geometry = module("03_expand_and_certify")
     reader = geometry.G.S.NativeCT(offline=cfg["offline"])
     relaxer = geometry.Relaxer(reader, cfg["fit_iterations"])
@@ -929,7 +951,19 @@ def main():
             normals = hip.vertex_normals(chart)
             flip = chart.valid & (np.sum(normals * reference, axis=-1) < 0)
             normals[flip] *= -1
-            best = chart, normals, placements, metrics, spans, target
+            support = None
+            if support_threshold:
+                with relaxer.ct_cache(cfg) as cache:
+                    support = direct_ridge_support(chart, normals, cache)
+                diagnostic["final_ct_ridge_support"] = support
+                print(f"Final CT ridge support: {support['vertices']}/{pixels} "
+                      f"({support['fraction']:.2%})", flush=True)
+                if support["fraction"] < support_threshold:
+                    raise WeldedGeometryError(
+                        f"Final CT ridge support {support['fraction']:.2%} "
+                        f"is below {support_threshold:.0%}"
+                    )
+            best = chart, normals, placements, metrics, spans, target, support
         except WeldedGeometryError as error:
             rejection = dict(patches=diagnostic["patches"], reason=str(error))
             if error.cleanup is not None:
@@ -939,7 +973,7 @@ def main():
     if not charts:
         rejected.append(dict(reason="No certified CT-only charts"))
     if best is not None:
-        chart, normals, joins, metrics, (width_mm, height_mm), target = best
+        chart, normals, joins, metrics, (width_mm, height_mm), target, support = best
         h, w = chart.valid.shape
         dest = out / "stitched" / f"assembly_{len(reports) + 1:04d}"
         dest.mkdir(parents=True, exist_ok=True)
@@ -956,7 +990,8 @@ def main():
             mesh.result()
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
-            uv_width=w, uv_height=h, uv_pixel_pitch_voxels=float(UV_PITCH), uv_pixel_pitch_um=UV_PITCH * VOXEL_MM * 1000,
+            uv_width=w, uv_height=h, uv_fill_fraction=float(chart.valid.mean()),
+            uv_pixel_pitch_voxels=float(UV_PITCH), uv_pixel_pitch_um=UV_PITCH * VOXEL_MM * 1000,
             uv_extent_width_mm=(w - 1) * UV_PITCH * VOXEL_MM,
             uv_extent_height_mm=(h - 1) * UV_PITCH * VOXEL_MM,
             chart_width_mm=width_mm, chart_height_mm=height_mm,
@@ -965,13 +1000,16 @@ def main():
             sampling_report=str(dest / "sampling_report.json"),
             inference_report=str(dest / "04_report.json"),
         )
+        if support is not None:
+            report["final_ct_ridge_support"] = support
         atomic_json(dest / "stitch_report.json", report)
         reports.append(report)
         print(f"Exported {w} × {h} UV pixels spanning {width_mm:.6f} × {height_mm:.6f} mm", flush=True)
     atomic_json(out / "05_report.json", dict(
         ct_only=True, input_patches=len(charts), assemblies=reports, rejected=rejected,
         input_windows=len({Path(chart.name).parent.parent for chart in charts}),
-        offline=cfg["offline"], local_surface_registration=diagnostics,
+        offline=cfg["offline"], min_ridge_support=support_threshold,
+        local_surface_registration=diagnostics,
     ))
     if not reports:
         raise RuntimeError("No connected component met the export requirements; inspect 05_report.json")

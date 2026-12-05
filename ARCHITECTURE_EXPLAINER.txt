@@ -1141,3 +1141,95 @@ cached window completed Stages 1 through 4 through the pipeline CLI.
 The requested Stage 3 and Stage 5 times remain unmet. The CT cache
 manifest SHA-256 was unchanged. Local phase timings, cProfile data,
 host flamegraphs and parity results are under outputs/.gfx1201-audit-ti1Btf.
+
+PHERC1667 CLEAN WRAP SCOUT
+-------------------------
+
+The clean wrap scout reads the PHerc1667 Zarr multiscale metadata
+and uses the 32x pyramid to estimate a scroll center and directional
+outer radius per sampled Z. Native slabs are sampled between 48% and
+94% of that radius. Each slab measures the largest tensor eigenvalue
+divided by the trace using the Stage 1 binomial gradient stencil. The
+normal profile uses Stage 1 trilinear contrast and non-maximum
+suppression. Competing radial maxima are deduplicated before measuring
+their nearest separation along the local normal. A clean ridge needs
+at least 4.5 native voxels of measured separation. The center ridge is
+matched against eight neighboring profiles using its tangent plane.
+
+Each candidate cube spans 6670 native voxels per axis (16.00133 mm).
+Candidates are ranked by the fraction of sampled profiles that match
+a locally continuous, separated ridge with coherence at least 0.80,
+then by the weakest Z plane, mean coherence and median separation.
+The selected cube needs mean ridge coherence of at least 0.80 with
+evidence on every sampled Z plane. The sparse scout estimates local
+continuity throughout the cube. Stage 5 measures the reconstructed
+sheet's uninterrupted physical arcs and independently rechecks native
+CT ridge support at the final vertex positions.
+
+  PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
+  OUT=outputs/recto_clean_15mm
+  "$PYTHON" pipeline/scout_clean_region.py --output "$OUT/scout_report.json"
+  "$PYTHON" pipeline/run_pipeline.py --output-dir "$OUT" \
+    --scout-report "$OUT/scout_report.json" --target-slab \
+    --max-seeds 6 --stages 1,2,3,5
+
+For a scouted run, Stage 5 defaults to requiring at least 15 mm of
+uninterrupted arc on each UV axis and direct CT ridge support at 70%
+of the final mesh vertices. A supporting snap must be within 0.75
+native voxels of the final vertex and have a normal dot product of
+at least 0.90 in magnitude. The support fraction uses all exported vertices,
+including vertices interpolated across gaps. The prior cached
+assembly with heavy delamination measured 128117 of 615266 final
+vertices (20.82%) using this verification.
+
+Stage 5 samples the qualifying mesh at 7.91 um depth increments.
+Stage 4 rescales its UV sampling to 7.91 um, infers on layers 01..62
+in 256 x 256 tiles using four BF16 TTA views, and renders the recto,
+probability and high-pass residual panels to three_panel.png.
+
+The full-depth scout ranked 339 cubes on a 1536-voxel lattice. The
+selected half-open bounds are X=[6649, 13319), Y=[2041, 8711),
+Z=[3641, 10311). The cube sampled 36 slabs across five Z planes.
+Mean measured ridge coherence was 0.842541, median separation was
+14.0994 native voxels and 0.092593 of the local profiles matched a
+separated coherent ridge. The weakest sampled plane was 0.079365.
+The ranked evidence is in outputs/recto_clean_15mm/scout_report.json.
+
+TARGET SLAB AND BULK CT CACHE
+-----------------------------
+
+The 2 × 2 × 4 slab keeps the scouted XY bounds and uses native Z
+[3641, 7737), giving an input volume of 16.001 × 16.001 × 9.826 mm.
+The first horizontal window on each axis retains its original bounds
+and the second extends to the far edge with 1024 voxels of overlap.
+The first Z window also retains its original bounds. This grid can
+reuse the corresponding certified Stage 3 window. Stage 5 receives
+the certified windows of this grid by explicit path.
+
+For online tiled reconstruction the runner enumerates all intersecting
+128³ native Zarr chunks across the slab and its halo. The writer lock
+allows it to reload the manifest before filtering cached keys. A
+64-worker executor fetches the unique misses through a persistent
+64-connection HTTPS pool. The downloader checks live Zarr metadata
+before fetching the first chunk, writes chunk files atomically with
+SHA-256 records and checkpoints the manifest every 4096 chunks. HTTP
+404 uses the declared fill value. The completed pre-warm report
+records elapsed wall time and actual HTTP chunk payload bytes so fill
+chunks and cache hits do not inflate MB/s.
+
+The target slab pre-warm required 112896 chunks including its halo.
+The cache already held 26940 of those chunks. The pool fetched 40717
+chunk objects, for 85389737984 payload bytes, and materialized 45239
+source fill chunks. The complete pre-warm took 2070.88 seconds
+(34 minutes 31 seconds) at 41.23 MB/s of CT payload. This is below
+gigabit line rate. The recorded bounds and full-precision measurements
+are in outputs/recto_clean_15mm/ct_prewarm_report.json.
+
+All 16 target windows completed Stage 3, including one reused window.
+The 15 newly seeded windows reported zero chunk downloads. The cache
+manifest stayed unchanged after the pre-warm. The largest shorter-axis
+upper bound in Stage 5 was 10.012 mm for the target grid alone and
+14.992 mm after adding the six other completed windows inside the slab.
+Both runs stopped at the 15 mm size gate before ink inference. The
+reports are in outputs/recto_clean_15mm/05_report_target_grid.json
+and outputs/recto_clean_15mm/05_report.json.

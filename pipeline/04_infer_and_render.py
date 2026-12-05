@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import tifffile
 from scipy import ndimage as ndi
+from scipy.special import expit
 
 from run_pipeline import (
     ASSEMBLY_UV_PITCH,
@@ -34,6 +35,11 @@ SLIDES = tuple(range(-3, 4))
 MODEL_OFFSETS = np.arange(-31, 31)
 SLIDING_OFFSETS = np.arange(-34, 34)
 RECTO_DROP_EPSILON = 1e-9
+SURFACE_DEPTH = 65
+TILE_SIZE = 256
+TILE_STRIDE = 128
+TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
+BACKGROUND_SIGMA = 48
 
 
 def cpu_assembly_tile(ct, xyz, normals, mask):
@@ -189,7 +195,19 @@ def sample_worker(out, folder, assembly):
 
 
 def tile_starts(size):
-    return sorted(set([*range(0, size - 255, 128), size - 256]))
+    last = max(0, size - TILE_SIZE)
+    return sorted({*range(0, last + 1, TILE_STRIDE), last})
+
+
+def surface_tiles(valid):
+    h, w = valid.shape
+    tiles = [
+        (y, x) for y in tile_starts(h) for x in tile_starts(w)
+        if valid[y:y + TILE_SIZE, x:x + TILE_SIZE].any()
+    ]
+    hann = np.hanning(TILE_SIZE)
+    window = np.maximum(np.outer(hann, hann), 1e-4).astype(np.float32)
+    return tiles, window
 
 
 def percentile_image(values, valid):
@@ -287,17 +305,152 @@ def local_sharpness(probability, nearest, support):
     return ndi.gaussian_filter(laplacian, 2.0) / support
 
 
+def load_surface_volume(folder):
+    paths = [folder / "surface_volume" / f"{i:02d}.tif" for i in range(SURFACE_DEPTH)]
+    stack = np.stack([tifffile.imread(path) for path in paths])
+    if stack.ndim != 3 or stack.dtype != np.uint8:
+        raise ValueError("Expected 65 matching 2-D uint8 surface TIFFs")
+    valid = np.any(stack != 0, axis=0)
+    for name in ("valid.npy", "inference_valid.npy"):
+        path = folder / name
+        if path.is_file():
+            mask = np.load(path)
+            if mask.shape != valid.shape:
+                raise ValueError(f"{name} does not match the surface TIFF dimensions")
+            valid &= mask.astype(bool)
+    if not valid.any():
+        raise ValueError("The surface volume has no valid pixels")
+    return stack, valid
+
+
+def normalized_tile(depth, valid):
+    """Normalize across the selected depth and valid UV pixels in one tile."""
+    h, w = valid.shape
+    tile = np.zeros((len(depth), TILE_SIZE, TILE_SIZE), np.float32)
+    samples = depth[:, valid].astype(np.float32)
+    mean = samples.mean(dtype=np.float64)
+    deviation = samples.std(dtype=np.float64)
+    interior = tile[:, :h, :w]
+    interior[:, valid] = (samples - mean) / max(deviation, 1e-6)
+    return tile
+
+
+def dihedral_logits(tile, model, torch, functional):
+    total = None
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for rotation, flip in TTA_TRANSFORMS:
+            transformed = tile.rot90(rotation, (-2, -1))
+            if flip:
+                transformed = transformed.flip((-1,))
+            logits = model(transformed.contiguous()).logits.float()
+            if logits.ndim != 4 or logits.shape[:2] != (1, 1):
+                raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
+            if flip:
+                logits = logits.flip((-1,))
+            logits = logits.rot90(-rotation, (-2, -1))
+            total = logits if total is None else total + logits
+        return functional.interpolate(
+            total / len(TTA_TRANSFORMS), size=(TILE_SIZE, TILE_SIZE),
+            mode="bilinear", align_corners=False,
+        )[0, 0].cpu().numpy()
+
+
+def infer_assembly(folder, model, torch, functional):
+    start = perf_counter()
+    stack, valid = load_surface_volume(folder)
+    stem = next(
+        layer for layer in model.modules()
+        if isinstance(layer, (torch.nn.Conv2d, torch.nn.Conv3d))
+    )
+    volumetric = isinstance(stem, torch.nn.Conv3d)
+    depth = model.config.input_depth if volumetric else stem.in_channels
+    if not 1 <= depth <= SURFACE_DEPTH or (volumetric and stem.in_channels != 1):
+        raise ValueError(f"Unsupported checkpoint input: {stem.in_channels} channels, depth {depth}")
+    if getattr(model.config, "input_size", TILE_SIZE) != TILE_SIZE:
+        raise ValueError(f"Expected a checkpoint with {TILE_SIZE}-pixel input tiles")
+    # For even depths, retain the extra sample on the negative-offset side.
+    first = SURFACE_DEPTH // 2 - depth // 2
+    layers = stack[first:first + depth]
+    tiles, window = surface_tiles(valid)
+    accumulated = np.zeros(valid.shape, np.float32)
+    weights = np.zeros_like(accumulated)
+    print(f"{folder.name}: TIFF layers {first:02d}..{first + depth - 1:02d}, "
+          f"{len(tiles)} tiles, {len(TTA_TRANSFORMS)} TTA views", flush=True)
+    inference_start = perf_counter()
+    for i, (y, x) in enumerate(tiles, start=1):
+        region = np.s_[y:y + TILE_SIZE, x:x + TILE_SIZE]
+        mask = valid[region]
+        h, w = mask.shape
+        tile = torch.from_numpy(normalized_tile(layers[(slice(None), *region)], mask))[None]
+        if volumetric:
+            tile = tile.unsqueeze(1)
+        logits = dihedral_logits(tile.to("cuda"), model, torch, functional)
+        blend = window[:h, :w]
+        accumulated[region] += logits[:h, :w] * blend
+        weights[region] += blend
+        if i % 16 == 0 or i == len(tiles):
+            print(f"{folder.name}: inferred {i}/{len(tiles)} tiles", flush=True)
+    inference_seconds = perf_counter() - inference_start
+    if (weights[valid] <= 0).any() or not np.isfinite(accumulated[valid]).all():
+        raise RuntimeError("Uncovered valid pixels or nonfinite ink logits")
+    probability = np.zeros_like(accumulated)
+    probability[valid] = expit(accumulated[valid] / weights[valid])
+    support = ndi.gaussian_filter(valid.astype(np.float32), BACKGROUND_SIGMA)
+    background = ndi.gaussian_filter(probability, BACKGROUND_SIGMA)
+    residual = np.zeros_like(probability)
+    residual[valid] = probability[valid] - background[valid] / support[valid]
+
+    center = SURFACE_DEPTH // 2
+    texture = masked_clahe(stack[center - 3:center + 4].max(axis=0), valid)
+    raw_panel, probability_range = percentile_image(probability, valid)
+    high_pass, residual_range = percentile_image(residual, valid)
+    sharpened = masked_clahe(high_pass, valid)
+    tifffile.imwrite(folder / "tta_probability.tif", probability)
+    tifffile.imwrite(folder / "high_pass_residual.tif", residual)
+    image = folder / "three_panel.png"
+    if not cv2.imwrite(str(image), np.concatenate([texture, raw_panel, sharpened], axis=1)):
+        raise OSError("PNG export failed")
+    device = torch.cuda.get_device_properties(0)
+    return dict(
+        id=folder.name,
+        input="surface_volume/00.tif..64.tif",
+        uv_shape=list(valid.shape),
+        checkpoint_input_channels=stem.in_channels,
+        checkpoint_input_depth=depth,
+        layer_indices=[first, first + depth - 1],
+        tiles=len(tiles),
+        model_evaluations=len(tiles) * len(TTA_TRANSFORMS),
+        tta=[dict(rot90=k, horizontal_flip=flip) for k, flip in TTA_TRANSFORMS],
+        normalization="valid-only z-score across depth and UV per tile; masked inputs zero",
+        probability_fusion="inverse-transform and average TTA logits, Hann blend, then sigmoid",
+        valid_pixels=int(valid.sum()),
+        probability_mean=float(probability[valid].mean(dtype=np.float64)),
+        probability_percentiles_p2_p98=probability_range,
+        high_pass_sigma_uv_pixels=BACKGROUND_SIGMA,
+        high_pass_percentiles_p2_p98=residual_range,
+        high_pass_clahe=dict(clip_limit=2.0, tiles=[8, 8], valid_only=True),
+        panel_order=["Recto texture (center seven-layer MIP, CLAHE)",
+                     "TTA probability (p2–p98)", "High-pass ink residual (p2–p98, CLAHE)"],
+        pixels_per_native_voxel=1 / ASSEMBLY_UV_PITCH,
+        invalid_probability_zero=True,
+        device=device.name,
+        gpu_architecture=device.gcnArchName,
+        rocm_version=torch.version.hip,
+        inference_seconds=inference_seconds,
+        elapsed_seconds=perf_counter() - start,
+        probability=str((folder / "tta_probability.tif").resolve()),
+        high_pass_residual=str((folder / "high_pass_residual.tif").resolve()),
+        image=str(image.resolve()),
+    )
+
+
 def infer_surface(folder, model, torch, functional, *, uv_pitch=1):
     valid = np.load(folder / "inference_valid.npy")
     h, w = valid.shape
     nearest = ndi.distance_transform_edt(
         ~valid, return_distances=False, return_indices=True,
     )
-    tiles = [
-        (y, x) for y in tile_starts(max(256, h)) for x in tile_starts(max(256, w))
-        if valid[y:y + 256, x:x + 256].any()
-    ]
-    window = np.maximum(np.outer(np.hanning(256), np.hanning(256)), 1e-4).astype(np.float32)
+    tiles, window = surface_tiles(valid)
     support = np.maximum(ndi.gaussian_filter(valid.astype(np.float32), 2.0), 0.25)
     panels, ranges = [], []
     for reverse, name in ((True, "reverse"), (False, "forward")):
@@ -351,12 +504,14 @@ def infer_surface(folder, model, torch, functional, *, uv_pitch=1):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--sample-only", metavar="SHEET_ID", help=argparse.SUPPRESS)
-    parser.add_argument("--assembly", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--assembly", type=Path, help="Infer directly from an existing stitched surface volume")
     args = parser.parse_args()
+    if args.output_dir is None and (args.sample_only or not args.assembly):
+        parser.error("--output-dir is required for sampling or patch inference")
     ensure_environment()
-    out = args.output_dir.resolve()
+    out = args.output_dir.resolve() if args.output_dir else None
     if args.sample_only:
         folder = args.assembly or out / "surfaces" / args.sample_only
         sample_worker(out, folder, args.assembly is not None)
@@ -369,12 +524,11 @@ def main():
     if not folders:
         raise RuntimeError("No certified surfaces available")
     # Sampler subprocesses exit before the model loads.
-    for folder in folders:
-        argv = [PYTHON, str(Path(__file__).resolve()), "--output-dir", str(out),
-                "--sample-only", folder.name]
-        if args.assembly:
-            argv.extend(["--assembly", str(folder)])
-        subprocess.run(argv, env=environment(), check=True)
+    if not args.assembly:
+        for folder in folders:
+            argv = [PYTHON, str(Path(__file__).resolve()), "--output-dir", str(out),
+                    "--sample-only", folder.name]
+            subprocess.run(argv, env=environment(), check=True)
     import torch
     import torch.nn.functional as functional
     from transformers import AutoModel
@@ -390,17 +544,15 @@ def main():
         .eval()
         .to("cuda")
     )
-    results = [
-        infer_surface(folder, model, torch, functional, uv_pitch=ASSEMBLY_UV_PITCH if args.assembly else 1)
-        for folder in folders
-    ]
+    infer = infer_assembly if args.assembly else infer_surface
+    results = [infer(folder, model, torch, functional) for folder in folders]
     atomic_json(
         (args.assembly or out) / "04_report.json",
         dict(
             ct_only=True,
             checkpoint="checkpoints/1667_iter5",
-            tile_size=256,
-            stride=128,
+            tile_size=TILE_SIZE,
+            stride=TILE_STRIDE,
             blending="Hann",
             sheets=results,
         ),

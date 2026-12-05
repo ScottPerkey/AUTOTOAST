@@ -888,11 +888,10 @@ def main():
         np.save(dest / "normals.npy", normals)
         np.save(dest / "valid.npy", chart.valid)
         export_obj(dest / "surface.obj", chart, normals)
-        subprocess.run(
-            [PYTHON, str(ROOT / "pipeline/04_infer_and_render.py"), "--output-dir", str(out),
-             "--assembly", str(dest)],
-            check=True, env=environment(),
-        )
+        stage4 = [PYTHON, str(ROOT / "pipeline/04_infer_and_render.py"), "--assembly", str(dest)]
+        subprocess.run([*stage4, "--output-dir", str(out), "--sample-only", dest.name],
+                       check=True, env=environment())
+        subprocess.run(stage4, check=True, env=environment())
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
             uv_width=w, uv_height=h, uv_pixel_pitch_voxels=float(UV_PITCH), uv_pixel_pitch_um=UV_PITCH * VOXEL_MM * 1000,
@@ -902,6 +901,7 @@ def main():
             target_size_reached=target,
             ct_only=True, artifacts=str(dest),
             sampling_benchmark=json.loads((dest / "sampling_report.json").read_text()).get("benchmark"),
+            inference_report=str(dest / "04_report.json"),
         )
         atomic_json(dest / "stitch_report.json", report)
         reports.append(report)

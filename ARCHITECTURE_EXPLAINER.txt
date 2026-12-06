@@ -424,8 +424,11 @@ Cache integrity errors still propagate.
    Each pair must be within 12 native voxels in XYZ, with a signed normal
    dot product of at least 0.90 and at most 2.5 voxels of displacement along
    either endpoint normal. Wraps separated by 16 voxels cannot pass the
-   distance limit. Follow XY and Z links transitively and propagate the
-   relative normal signs. Reject inconsistent polarity around cycles.
+   distance limit. Build a maximum-confidence spanning tree in each
+   connected component. Rank direct overlaps ahead of gap bridges, then
+   use match count, absolute normal alignment and median distance. Traverse
+   the tree breadth-first to assign signs. Keep consistent cycle edges and
+   report conflicting edges removed before the merge.
    Collect certified XYZ samples and aligned unit normals in CT voxel space.
    Compute each sample's Euclidean distance to its source mask boundary,
    including holes and the outer rim. Where samples from different charts
@@ -439,14 +442,13 @@ Cache integrity errors still propagate.
    align better with observed normals and an angular gap permits the unwrap.
    Otherwise use the planar PCA coordinates. Sample the coordinates on a
    uniform grid at two voxels per pixel (4.798 micrometers) and use proximity
-   to the merged samples to define the union mask. HIP bins the planar or
-   cylindrical samples by Morton key and builds a hierarchy of occupied
-   bounds. It uses the nearest 512 available samples to fit weighted local
-   affine XYZ and normal fields at eight-pixel intervals. Separable cubic
-   B-spline filtering and evaluation produce the export grid. Each
-   component has one smooth interpolant across all source charts. The
-   nearest merged sample attributes
-   each covered pixel for reporting.
+   to the merged samples to define the union mask. HIP splats full-resolution
+   coverage and uses the nearest sample to attribute each covered pixel.
+   It bins points by UV cell and fits Gaussian-weighted local affine XYZ
+   and mean normal fields at eight-pixel intervals. Each fit gathers from
+   bins within 16 pixels and tapers the Gaussian to zero at that radius.
+   Cubic weights blend the evaluated fits and the kernel normalizes the
+   blended normals. Each component uses one field across its source charts.
 5. Normalize the interpolated normals and search along them for supported
    CT ridges. Interpolate the native CT tiles, score local contrast peaks
    with a displacement penalty and refine the winning offset along the same
@@ -1487,3 +1489,74 @@ Verified all three PNGs at 4932 × 2188 pixels and checked the
   +n total                                 53.496054211
   -n tile loop                             43.648800226
   -n total                                 45.252054434
+
+== Maximum-confidence normal polarity and HIP Gaussian UV grid ==
+
+The polarity solver uses Kruskal's algorithm with direct overlaps ranked
+ahead of rim bridges. Within each edge type, it prefers more matches,
+stronger absolute normal alignment and a smaller median distance, in
+that order. A breadth-first walk from the first chart assigns the signs.
+Consistent redundant links remain eligible to contribute rim samples.
+Stage 5 records each dropped conflict with the observed and assigned signs.
+Registration runs in a spawned process and passes the graph back before
+dense geometry initializes its HIP context. This cleared the transfer
+stall seen in the shared-context runs on the RX 9070.
+
+The regular-grid benchmark used a fractional-UV, oblique affine surface
+on the RX 9070 (gfx1201). The call includes host-to-device upload,
+binning, Gaussian fits, grid evaluation and device-to-host download.
+The 3,200 × 3,300 grid used 10,560,000 points and completed in
+0.221663013 s. The maximum absolute XYZ error was 0.0078125 native
+voxel. The validity mask and nearest-source owners matched the analytic
+grid at every pixel. A separate sparse test checked missing support,
+source ties and a nearest sample with synthetic owner −1.
+
+The isolated 143-chart grid replay used the same cached input and
+polarity assignment as the strict run. It evaluated the raw grid before
+geometry certification. Five conflicting cycle edges were dropped.
+The PCA canvas had 1,530 columns, 1,642 rows and 1,344,124 supported
+vertices.
+
+  Cached 143-chart grid replay                Wall seconds
+  Registration                               105.169966165
+  Polarity assignment                          0.000511055
+  Cloud merge                                 14.937219426
+  PCA projection                              12.104089600
+  HIP grid with transfers                      0.644220347
+
+The merged cloud contained 43,412,018 samples. Under the allowed maximum
+spacing of 3.7 native voxels per edge, the 1,530-column canvas can
+supply at most 13.572 mm of uninterrupted U arc. The 20 mm gate requires
+an uninterrupted arc on each axis. Both the PCA and cylindrical
+projections share a linear axial coordinate. The strict path can also
+use the XYZ bounding-box diagonal to cap that axial span before dense
+geometry, with padding for UV rounding.
+
+The strict Stage 5 run used the eleven completed cached windows and 900
+certified charts. The process and its children ran in an isolated Linux
+network namespace, with offline CT enabled and an open-file limit of
+65,535. The final retry used HSA_SVM_FOR_PAGED_MEM=0,
+HSA_ENABLE_INTERRUPT=0 and OPENBLAS_NUM_THREADS=4. Downloads were zero.
+Registration found 278 overlaps, 369 gap bridges and 412 graph components.
+The export loop evaluated 722 candidates including overlap-only subsets.
+
+  Strict offline run                         Wall seconds
+  make clean and make                         14.258043516
+  Python compilation                           0.048059448
+  Stage 5 registration                         91.666545248
+  Stage 5 geometry and size checks             209.286572255
+  Stage 5 in-process wall                     209.290799386
+  Stage 5 subprocess wall                     210.546926800
+
+  Charts  Dropped edges     Polarity s         Merge s    Candidate s
+     143              5     0.000502836    14.691093045   25.961460424
+     133              4     0.000387596    21.504745121   48.232148300
+      79              1     0.000704934    15.773655682   41.227896072
+
+The three largest components reached projection and failed the size
+gate at shorter-axis upper bounds of 13.572, 11.291 and 12.675 mm,
+respectively. The XYZ bounds ruled out the other 719 candidates.
+Stage 5 wrote 05_report.json and exited with status 1 because no
+component met the 20 mm requirement. CT sampling, ARAP, the ridge
+audit, mesh export and both inference orders were skipped. This run
+produced no new three-panel PNGs.

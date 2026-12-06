@@ -1,7 +1,6 @@
 // Spatial indexes and kernels for the XYZ merge and the regular UV grid.
 #include <memory>
 #include <new>
-#include <rocprim/block/block_radix_sort.hpp>
 #include <rocprim/block/block_reduce.hpp>
 #include <rocprim/device/device_radix_sort.hpp>
 
@@ -244,311 +243,237 @@ extern "C" int stitch_deduplicate(const float *xyz, const int *owner, const int 
   return hipMemcpy(keep, current, count, hipMemcpyDeviceToHost);
 }
 
-enum { leaf_size = 32, fit_threads = 128, fit_size = 512, fit_step = 8 };
+enum { fit_step = 8, fit_threads = 128 };
 
-static __device__ uint64_t interleave(uint32_t x) {
-  uint64_t v = x;
-  v = (v | v << 16) & 0x0000ffff0000ffffull;
-  v = (v | v << 8) & 0x00ff00ff00ff00ffull;
-  v = (v | v << 4) & 0x0f0f0f0f0f0f0f0full;
-  v = (v | v << 2) & 0x3333333333333333ull;
-  return (v | v << 1) & 0x5555555555555555ull;
-}
+using CoverageKey = unsigned long long;
+constexpr CoverageKey no_sample = ~CoverageKey{0};
 
-static __global__ void index_uv(const float2 *uv, int n, uint64_t *keys, int *ids) {
+// Bin samples for the coarse Gaussian fits and splat exact nearest-source
+// coverage at full resolution. The sample ID breaks distance ties.
+static __global__ void bin_uv(const float2 *uv, int n, int h, int w, int bins_w,
+                              float support, uint32_t *keys, int *ids, CoverageKey *coverage) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  uint32_t x = (uint32_t)max(0, (int)(uv[i].x*16));
-  uint32_t y = (uint32_t)max(0, (int)(uv[i].y*16));
-  keys[i] = interleave(x) | (interleave(y) << 1);
+  float2 p = uv[i];
+  keys[i] = min(h-1,max(0,(int)p.y))/fit_step*bins_w + min(w-1,max(0,(int)p.x))/fit_step;
   ids[i] = i;
+  for (int y = max(0,(int)ceilf(p.y-support)); y <= min(h-1,(int)floorf(p.y+support)); ++y)
+    for (int x = max(0,(int)ceilf(p.x-support)); x <= min(w-1,(int)floorf(p.x+support)); ++x) {
+      float dx = p.x-x, dy = p.y-y;
+      float d = dx*dx+dy*dy;
+      if (d <= support*support)
+        atomicMin(coverage+y*w+x, (CoverageKey{__float_as_uint(d)} << 32) | (uint32_t)i);
+    }
 }
 
-static __global__ void uv_leaves(const float2 *uv, const int *ids, int n,
-                                 float4 *bounds, int leaves) {
+static __global__ void uv_bin_ranges(const uint32_t *keys, int n, int2 *ranges) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= leaves) return;
-  float4 box = make_float4(INFINITY, INFINITY, -INFINITY, -INFINITY);
-  for (int j = i*leaf_size; j < min(n,(i+1)*leaf_size); ++j) {
-    float2 p = uv[ids[j]];
-    box = make_float4(fminf(box.x,p.x), fminf(box.y,p.y), fmaxf(box.z,p.x), fmaxf(box.w,p.y));
-  }
-  bounds[leaves+i] = box;
-}
-
-static __global__ void uv_level(float4 *bounds, int first) {
-  int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= first) return;
-  int i = j+first;
-  float4 a = bounds[2*i], b = bounds[2*i+1];
-  bounds[i] = make_float4(fminf(a.x,b.x), fminf(a.y,b.y), fmaxf(a.z,b.z), fmaxf(a.w,b.w));
-}
-
-static __device__ float box_distance(float2 p, float4 b) {
-  float x = fmaxf(0.f,fmaxf(b.x-p.x,p.x-b.z)), y = fmaxf(0.f,fmaxf(b.y-p.y,p.y-b.w));
-  return x*x+y*y;
-}
-
-static __device__ float uv_distance(float2 p, float2 q) {
-  float x = p.x-q.x, y = p.y-q.y;
-  return x*x+y*y;
-}
-
-struct UVIndex {
-  const float2 *uv;
-  const int *ids;
-  const float4 *bounds;
-  int n, leaves;
-
-  __device__ void descend(float2 p, int node, int *stack, int &size) const {
-    int a = 2*node, b = a+1;
-    if (box_distance(p,bounds[a]) > box_distance(p,bounds[b])) {
-      int swap = a;
-      a = b;
-      b = swap;
-    }
-    stack[size++] = b;
-    stack[size++] = a;
-  }
-};
-
-static __global__ void grid_support(UVIndex index, const int *owners, int h, int w,
-                                   float radius, uint8_t *valid, int *owner) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= h*w) return;
-  float2 p = make_float2(i%w,i/w);
-  int nearest = -1, size = 1, stack[32] = {1};
-  float best = radius*radius;
-  while (size) {
-    int node = stack[--size];
-    if (box_distance(p,index.bounds[node]) > best) continue;
-    if (node < index.leaves) {
-      index.descend(p,node,stack,size);
-      continue;
-    }
-    int first = (node-index.leaves)*leaf_size;
-    for (int j = first; j < min(index.n,first+leaf_size); ++j) {
-      int id = index.ids[j];
-      float d = uv_distance(p,index.uv[id]);
-      if (d < best || (d == best && (nearest < 0 || id < nearest))) {
-        nearest = id;
-        best = d;
-      }
-    }
-  }
-  valid[i] = nearest >= 0;
-  owner[i] = nearest < 0 ? -1 : owners[nearest];
+  if (i >= n) return;
+  uint32_t bin = keys[i];
+  if (!i || keys[i-1] != bin) ranges[bin].x = i;
+  if (i == n-1 || keys[i+1] != bin) ranges[bin].y = i+1;
 }
 
 struct FitSums {
-  float v[24] = {};
+  float v[18] = {};
   __device__ FitSums operator+(const FitSums &other) const {
     FitSums result;
-    for (int j = 0; j < 24; ++j) result.v[j] = v[j]+other.v[j];
+    for (int j = 0; j < 18; ++j) result.v[j] = v[j]+other.v[j];
     return result;
   }
 };
 
-static __global__ void fit_uv(UVIndex index, const float3 *xyz, const float3 *normals,
-                             int width, int nodes, float *fits) {
-  int i = blockIdx.x, lane = threadIdx.x;
-  if (i >= nodes) return;
-  float2 p = make_float2((i%width-1)*fit_step, (i/width-1)*fit_step);
-  using Sort = rocprim::block_radix_sort<uint64_t, fit_threads, 8>;
+struct UVFit {
+  float3 xyz, du, dv, normal;
+  bool supported;
+};
+
+// Each point contributes a Gaussian to the nearby control nodes. Accumulate
+// by bin to avoid contention on the weighted affine fit's moments.
+static __global__ void fit_uv(const float2 *uv, const int *ids, const int2 *ranges,
+                             const float3 *xyz, const float3 *normals,
+                             int bins_h, int bins_w, int control_w, UVFit *fits) {
+  int node = blockIdx.x, lane = threadIdx.x;
+  int col = node%control_w-1, row = node/control_w-1;
+  float2 p = make_float2(col*fit_step,row*fit_step);
   using Reduce = rocprim::block_reduce<FitSums, fit_threads>;
-  __shared__ typename Sort::storage_type sort_storage;
-  __shared__ typename Reduce::storage_type reduce_storage;
-  __shared__ int candidates[fit_size], count, size, stack[32];
-  __shared__ uint64_t best[fit_size];
-  __shared__ float limit;
-  int k = min(fit_size,index.n);
-  for (int j = lane; j < fit_size; j += fit_threads) best[j] = UINT64_MAX;
+  __shared__ typename Reduce::storage_type storage;
+  // A shared local origin avoids cancellation in the position moments.
+  __shared__ float3 origin;
+  __shared__ bool supported;
   if (!lane) {
-    size = 1;
-    stack[0] = 1;
-    limit = INFINITY;
+    supported = false;
+    int best = INT32_MAX;
+    for (int y = max(0,row-2); y <= min(bins_h-1,row+1); ++y)
+      for (int x = max(0,col-2); x <= min(bins_w-1,col+1); ++x) {
+        int2 r = ranges[y*bins_w+x];
+        int distance = (x-col)*(x-col)+(y-row)*(y-row);
+        if (r.x < r.y && distance < best) {
+          best = distance;
+          origin = xyz[ids[r.x]];
+          supported = true;
+        }
+      }
   }
   __syncthreads();
+  if (!supported) {
+    if (!lane) fits[node] = {};
+    return;
+  }
 
-  // Retain only the nearest k after each batch of Morton leaves. Bounding
-  // boxes prune all branches farther than the current kth point.
-  while (true) {
-    if (!lane) {
-      count = 0;
-      while (size && count <= fit_size-leaf_size) {
-        int node = stack[--size];
-        if (box_distance(p,index.bounds[node]) > limit) continue;
-        if (node < index.leaves) {
-          index.descend(p,node,stack,size);
-          continue;
+  FitSums sums;
+  for (int y = max(0,row-2); y <= min(bins_h-1,row+1); ++y)
+    for (int x = max(0,col-2); x <= min(bins_w-1,col+1); ++x) {
+      int2 r = ranges[y*bins_w+x];
+      for (int j = r.x+lane; j < r.y; j += fit_threads) {
+        int id = ids[j];
+        float u = (uv[id].x-p.x)/fit_step, v = (uv[id].y-p.y)/fit_step;
+        float d = u*u+v*v;
+        if (d >= 4) continue;
+        // Taper to zero at the cutoff to keep changes in bin membership smooth.
+        float taper = 1-d*0.25f;
+        float weight = expf(-0.5f*d)*taper*taper;
+        float3 delta = difference(xyz[id],origin), n = normals[id];
+        float values[] = {delta.x,delta.y,delta.z};
+        sums.v[0] += weight;
+        sums.v[1] += weight*u;
+        sums.v[2] += weight*v;
+        sums.v[3] += weight*u*u;
+        sums.v[4] += weight*u*v;
+        sums.v[5] += weight*v*v;
+        for (int c = 0; c < 3; ++c) {
+          sums.v[6+3*c] += weight*values[c];
+          sums.v[7+3*c] += weight*u*values[c];
+          sums.v[8+3*c] += weight*v*values[c];
         }
-        int first = (node-index.leaves)*leaf_size;
-        for (int j = first; j < min(index.n,first+leaf_size); ++j)
-          candidates[count++] = index.ids[j];
+        sums.v[15] += weight*n.x;
+        sums.v[16] += weight*n.y;
+        sums.v[17] += weight*n.z;
       }
     }
-    __syncthreads();
-    if (!count) break;
-    uint64_t keys[8];
-    for (int j = 0; j < 8; ++j) {
-      int pos = lane*8+j;
-      if (pos < fit_size) keys[j] = best[pos];
-      else if (pos-fit_size < count) {
-        int id = candidates[pos-fit_size];
-        uint32_t distance = __float_as_uint(uv_distance(p,index.uv[id]));
-        keys[j] = ((uint64_t)distance << 32) | (uint32_t)id;
-      } else keys[j] = UINT64_MAX;
-    }
-    __syncthreads();
-    Sort().sort(keys,sort_storage);
-    for (int j = 0; j < 8 && lane*8+j < fit_size; ++j) best[lane*8+j] = keys[j];
-    __syncthreads();
-    if (!lane && best[k-1] != UINT64_MAX)
-      limit = __uint_as_float((uint32_t)(best[k-1] >> 32));
-    __syncthreads();
-  }
-
-  int nearest = (uint32_t)best[0];
-  float3 origin = xyz[nearest];
-  if (__uint_as_float((uint32_t)(best[0] >> 32)) > 16*fit_step*fit_step)
-    p = index.uv[nearest];
-  FitSums sums;
-  for (int j = lane; j < k; j += fit_threads) {
-    int id = (uint32_t)best[j];
-    float2 q = index.uv[id];
-    float x = q.x-p.x, y = q.y-p.y;
-    float weight = expf(-(x*x+y*y)/(2*fit_step*fit_step));
-    float3 delta = difference(xyz[id],origin), n = normals[id];
-    float values[] = {delta.x,delta.y,delta.z,n.x,n.y,n.z};
-    sums.v[0] += weight;
-    sums.v[1] += weight*x;
-    sums.v[2] += weight*y;
-    sums.v[3] += weight*x*x;
-    sums.v[4] += weight*x*y;
-    sums.v[5] += weight*y*y;
-    for (int c = 0; c < 6; ++c) {
-      sums.v[6+3*c] += weight*values[c];
-      sums.v[7+3*c] += weight*x*values[c];
-      sums.v[8+3*c] += weight*y*values[c];
-    }
-  }
-  Reduce().reduce(sums,sums,reduce_storage,rocprim::plus<FitSums>());
+  Reduce().reduce(sums,sums,storage,rocprim::plus<FitSums>());
   if (lane) return;
-  float a = sums.v[3]+0.1f, b = sums.v[4], c = sums.v[5]+0.1f;
-  float wx = sums.v[1], wy = sums.v[2];
-  float det = a*c-b*b;
-  float x = (c*wx-b*wy)/det, y = (a*wy-b*wx)/det;
-  float denominator = sums.v[0]-x*wx-y*wy;
-  float offset[] = {origin.x,origin.y,origin.z,0,0,0};
-  for (int channel = 0; channel < 6; ++channel) {
-    float *s = sums.v+6+3*channel;
-    fits[i*6+channel] = offset[channel]+(s[0]-x*s[1]-y*s[2])/denominator;
+  float weight = sums.v[0];
+  if (weight <= 1e-8f) {
+    fits[node] = {};
+    return;
   }
+  float u = sums.v[1]/weight, v = sums.v[2]/weight;
+  float a = fmaxf(0.f,sums.v[3]/weight-u*u)+1e-4f;
+  float b = sums.v[4]/weight-u*v;
+  float c = fmaxf(0.f,sums.v[5]/weight-v*v)+1e-4f;
+  float det = fmaxf(1e-8f,a*c-b*b);
+  float pos[] = {origin.x,origin.y,origin.z};
+  float du[3], dv[3];
+  for (int k = 0; k < 3; ++k) {
+    const float *s = sums.v+6+3*k;
+    float mean = s[0]/weight;
+    float ux = s[1]/weight-u*mean, vx = s[2]/weight-v*mean;
+    du[k] = (c*ux-b*vx)/det;
+    dv[k] = (a*vx-b*ux)/det;
+    pos[k] += mean-u*du[k]-v*dv[k];
+  }
+  fits[node] = {make_float3(pos[0],pos[1],pos[2]), make_float3(du[0],du[1],du[2]),
+                make_float3(dv[0],dv[1],dv[2]), make_float3(sums.v[15]/weight,
+                sums.v[16]/weight,sums.v[17]/weight), true};
 }
 
-// Separable cubic B-spline prefilter with mirror boundary conditions.
-static __global__ void spline_factors(float *factors, int length) {
-  float factor = 0.5f;
-  for (int j = 0; j < length-1; ++j) {
-    factors[j] = factor;
-    factor = 1/(4-factor);
-  }
-}
-
-static __global__ void spline_filter(float *data, int lines, int length, int line_stride,
-                                    int sample_stride, const float *factors) {
-  int i = blockIdx.x*blockDim.x+threadIdx.x;
-  if (i >= 6*lines) return;
-  float *p = data+(i/6)*line_stride+i%6;
-  p[0] *= 1.5f;
-  for (int j = 1; j < length; ++j) {
-    float lower = j == length-1 ? 2.f : 1.f;
-    p[j*sample_stride] = (6*p[j*sample_stride]-lower*p[(j-1)*sample_stride]) /
-                         (4-lower*factors[j-1]);
-  }
-  for (int j = length-2; j >= 0; --j)
-    p[j*sample_stride] -= factors[j]*p[(j+1)*sample_stride];
-}
-
-static __device__ float spline_weight(float d) {
+static __device__ float blend_weight(float d) {
   d = fabsf(d);
   if (d < 1) return (4-6*d*d+3*d*d*d)/6;
   d = fmaxf(0.f,2-d);
   return d*d*d/6;
 }
 
-static __global__ void interpolate_uv(const float *fits, int cw, int h, int w,
-                                      float3 *xyz, float3 *normals) {
-  int i = blockIdx.x*blockDim.x+threadIdx.x;
+static __global__ void interpolate_uv(const UVFit *fits, int cw, int h, int w,
+                                     const CoverageKey *coverage, const int *owners,
+                                     float3 *xyz, float3 *normals, uint8_t *valid, int *owner) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= h*w) return;
-  float u = 1.f+(i%w)/(float)fit_step, v = 1.f+(i/w)/(float)fit_step;
-  int x = (int)u-1, y = (int)v-1;
-  float out[6] = {};
-  for (int dy = 0; dy < 4; ++dy)
-    for (int dx = 0; dx < 4; ++dx) {
-      float weight = spline_weight(u-x-dx)*spline_weight(v-y-dy);
-      // The last padding node can have zero weight at an exact grid site.
-      if (weight == 0) continue;
-      const float *p = fits+6*((y+dy)*cw+x+dx);
-      for (int c = 0; c < 6; ++c) out[c] += weight*p[c];
+  CoverageKey key = coverage[i];
+  valid[i] = key != no_sample;
+  owner[i] = valid[i] ? owners[(uint32_t)key] : -1;
+  float3 p = {}, n = {};
+  if (valid[i]) {
+    float u = 1.f+(i%w)/(float)fit_step, v = 1.f+(i/w)/(float)fit_step;
+    int x = (int)u-1, y = (int)v-1;
+    float total = 0;
+    for (int dy = 0; dy < 4; ++dy)
+      for (int dx = 0; dx < 4; ++dx) {
+        float s = u-x-dx, t = v-y-dy;
+        float weight = blend_weight(s)*blend_weight(t);
+        if (weight == 0) continue;
+        UVFit fit = fits[(y+dy)*cw+x+dx];
+        if (!fit.supported) continue;
+        p.x += weight*(fit.xyz.x+s*fit.du.x+t*fit.dv.x);
+        p.y += weight*(fit.xyz.y+s*fit.du.y+t*fit.dv.y);
+        p.z += weight*(fit.xyz.z+s*fit.du.z+t*fit.dv.z);
+        n.x += weight*fit.normal.x;
+        n.y += weight*fit.normal.y;
+        n.z += weight*fit.normal.z;
+        total += weight;
+      }
+    if (total > 0) {
+      p = make_float3(p.x/total,p.y/total,p.z/total);
+      float inv = rsqrtf(fmaxf(1e-16f,inner(n,n)));
+      n = make_float3(n.x*inv,n.y*inv,n.z*inv);
+    } else {
+      valid[i] = 0;
+      owner[i] = -1;
     }
-  xyz[i] = make_float3(out[0],out[1],out[2]);
-  float3 n = make_float3(out[3],out[4],out[5]);
-  float norm = rsqrtf(fmaxf(1e-16f,inner(n,n)));
-  normals[i] = make_float3(n.x*norm,n.y*norm,n.z*norm);
+  }
+  xyz[i] = p;
+  normals[i] = n;
 }
 
 extern "C" int stitch_grid(const float *uv, const float *xyz, const float *normals,
                             const int *owners, int n, int h, int w, float support,
                             float *grid, float *normal_grid, uint8_t *valid, int *owner) {
-  if (n < 1 || h < 1 || w < 1 || (int64_t)h*w > INT32_MAX || support <= 0)
+  if (n < 1 || h < 1 || w < 1 || (int64_t)h*w > INT32_MAX || !isfinite(support) || support <= 0)
     return hipErrorInvalidValue;
-  int pixels = h*w, leaves = 1;
-  while (leaves < (n-1)/leaf_size+1) leaves *= 2;
-  int ch = (h-1)/fit_step+4, cw = (w-1)/fit_step+4;
-  Buffer<float2> uv_gpu;
-  Buffer<float3> xyz_gpu, normals_gpu, grid_gpu, directions;
-  Buffer<int> sources, ownership;
-  Buffer<float4> bounds;
-  Buffer<uint8_t> mask;
-  Buffer<float> fits, factors;
-  SortedCells<uint64_t> cells;
-  HIP_CHECK(uv_gpu.upload((const float2 *)uv,n));
+  int pixels = h*w, point_blocks = (n-1)/256+1, pixel_blocks = (pixels-1)/256+1;
+  int bh = (h-1)/fit_step+1, bw = (w-1)/fit_step+1, ch = bh+3, cw = bw+3;
+  int bits = 1;
+  for (int bin = bh*bw-1; bin > 1; bin >>= 1) ++bits;
+  Buffer<CoverageKey> coverage;
+  Buffer<UVFit> fits;
+  HIP_CHECK(coverage.allocate(pixels));
+  HIP_CHECK(hipMemsetAsync(coverage.ptr, 0xff, pixels*sizeof(CoverageKey)));
+  HIP_CHECK(fits.allocate(ch*cw));
   {
-    Buffer<uint64_t> keys;
+    Buffer<float2> uv_gpu;
+    Buffer<float3> xyz_gpu, normals_gpu;
+    Buffer<uint32_t> keys;
     Buffer<int> ids;
+    Buffer<int2> ranges;
+    SortedCells<uint32_t> cells;
+    HIP_CHECK(uv_gpu.upload((const float2 *)uv,n));
+    HIP_CHECK(xyz_gpu.upload((const float3 *)xyz,n));
+    HIP_CHECK(normals_gpu.upload((const float3 *)normals,n));
     HIP_CHECK(keys.allocate(n));
     HIP_CHECK(ids.allocate(n));
-    index_uv<<<(n-1)/256+1,256>>>(uv_gpu.ptr,n,keys.ptr,ids.ptr);
+    HIP_CHECK(ranges.allocate(bh*bw));
+    HIP_CHECK(hipMemsetAsync(ranges.ptr, 0, bh*bw*sizeof(int2)));
+    bin_uv<<<point_blocks,256>>>(uv_gpu.ptr,n,h,w,bw,support,keys.ptr,ids.ptr,coverage.ptr);
     HIP_CHECK(hipGetLastError());
-    HIP_CHECK(cells.sort(keys.ptr,ids.ptr,n,64));
+    HIP_CHECK(cells.sort(keys.ptr,ids.ptr,n,bits));
+    uv_bin_ranges<<<point_blocks,256>>>(cells.keys.ptr,n,ranges.ptr);
+    HIP_CHECK(hipGetLastError());
+    fit_uv<<<ch*cw,fit_threads>>>(uv_gpu.ptr,cells.ids.ptr,ranges.ptr,xyz_gpu.ptr,
+                                 normals_gpu.ptr,bh,bw,cw,fits.ptr);
+    HIP_CHECK(hipGetLastError());
     HIP_CHECK(hipDeviceSynchronize());
   }
-  HIP_CHECK(bounds.allocate(2ull*leaves));
-  uv_leaves<<<(leaves-1)/256+1,256>>>(uv_gpu.ptr,cells.ids.ptr,n,bounds.ptr,leaves);
-  for (int first = leaves/2; first; first /= 2)
-    uv_level<<<(first-1)/256+1,256>>>(bounds.ptr,first);
-  HIP_CHECK(hipGetLastError());
-  UVIndex index{uv_gpu.ptr,cells.ids.ptr,bounds.ptr,n,leaves};
+  Buffer<int> sources, ownership;
+  Buffer<float3> grid_gpu, directions;
+  Buffer<uint8_t> mask;
   HIP_CHECK(sources.upload(owners,n));
-  HIP_CHECK(mask.allocate(pixels));
   HIP_CHECK(ownership.allocate(pixels));
-  grid_support<<<(pixels-1)/256+1,256>>>(index,sources.ptr,h,w,support,mask.ptr,ownership.ptr);
-  HIP_CHECK(hipGetLastError());
-  HIP_CHECK(xyz_gpu.upload((const float3 *)xyz,n));
-  HIP_CHECK(normals_gpu.upload((const float3 *)normals,n));
-  HIP_CHECK(fits.allocate(6ull*ch*cw));
-  fit_uv<<<ch*cw,fit_threads>>>(index,xyz_gpu.ptr,normals_gpu.ptr,cw,ch*cw,fits.ptr);
-  HIP_CHECK(hipGetLastError());
-  HIP_CHECK(factors.allocate(max(ch,cw)));
-  spline_factors<<<1,1>>>(factors.ptr,cw);
-  spline_filter<<<(6*ch-1)/128+1,128>>>(fits.ptr,ch,cw,6*cw,6,factors.ptr);
-  spline_factors<<<1,1>>>(factors.ptr,ch);
-  spline_filter<<<(6*cw-1)/128+1,128>>>(fits.ptr,cw,ch,6,6*cw,factors.ptr);
-  HIP_CHECK(hipGetLastError());
   HIP_CHECK(grid_gpu.allocate(pixels));
   HIP_CHECK(directions.allocate(pixels));
-  interpolate_uv<<<(pixels-1)/256+1,256>>>(fits.ptr,cw,h,w,grid_gpu.ptr,directions.ptr);
+  HIP_CHECK(mask.allocate(pixels));
+  interpolate_uv<<<pixel_blocks,256>>>(fits.ptr,cw,h,w,coverage.ptr,sources.ptr,
+                                       grid_gpu.ptr,directions.ptr,mask.ptr,ownership.ptr);
   HIP_CHECK(hipGetLastError());
   HIP_CHECK(grid_gpu.download((float3 *)grid,pixels));
   HIP_CHECK(directions.download((float3 *)normal_grid,pixels));

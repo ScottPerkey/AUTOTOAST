@@ -31,7 +31,7 @@ int stitch_vertex_normals(const float *xyz, const uint8_t *valid, int h, int w,
    index order. Each output is 1 for retained or 2 for suppressed. */
 int stitch_deduplicate(const float *xyz, const int *owner, const int *clearance,
                        int count, float radius, uint8_t *keep);
-/* Regular-grid coverage, weighted affine fits and cubic spline evaluation. */
+/* Regular-grid coverage and blended Gaussian-weighted affine fits. */
 int stitch_grid(const float *uv, const float *xyz, const float *normals,
                 const int *owners, int n, int h, int w, float support,
                 float *grid, float *normal_grid, uint8_t *valid, int *owner);

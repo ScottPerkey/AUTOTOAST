@@ -7,6 +7,7 @@ import ctypes as C
 from dataclasses import dataclass
 from functools import cached_property
 import json
+from multiprocessing import get_context
 from pathlib import Path
 import subprocess
 from time import perf_counter
@@ -693,24 +694,70 @@ def connected_groups(charts, hip):
     return groups, edges, overlap_groups
 
 
+def register_charts(paths, result):
+    with result:
+        charts = list(load_charts(paths))
+        groups, edges, overlap_groups = connected_groups(charts, StitchHIP())
+        bounds = np.array([chart.world_bounds for chart in charts])
+        result.send((groups, edges, overlap_groups, bounds))
+
+
+def registration_graph(charts):
+    """Run registration in its own HIP context and return the registration evidence."""
+    context = get_context("spawn")
+    receive, send = context.Pipe(duplex=False)
+    worker = context.Process(target=register_charts, args=([Path(chart.name) for chart in charts], send))
+    with receive, send:
+        worker.start()
+        send.close()
+        try:
+            return receive.recv()
+        except EOFError as error:
+            raise RuntimeError("Chart registration worker exited without a graph") from error
+        finally:
+            worker.join()
+
+
 def component_polarities(group, edges):
+    """Build a maximum-confidence tree, then propagate its signs by BFS."""
     neighbors = {i: [] for i in group}
-    for i, j, evidence in edges:
-        if i in neighbors and j in neighbors:
+    parents = {i: i for i in group}
+
+    def root(i):
+        while i != parents[i]:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    def confidence(edge):
+        i, j, evidence = edge
+        return ("joins" in evidence, -evidence["matches"],
+                -abs(evidence["mean_signed_normal_alignment"]),
+                evidence["median_distance_voxels"], i, j)
+
+    candidates = [(i, j, evidence) for i, j, evidence in edges
+                  if i in parents and j in parents]
+    for i, j, evidence in sorted(candidates, key=confidence):
+        a, b = root(i), root(j)
+        if a != b:
+            parents[b] = a
             sign = evidence["normal_polarity"]
             neighbors[i].append((j, sign))
             neighbors[j].append((i, sign))
+
     order = [group[0]]
     signs = {order[0]: 1}
     for i in order:
         for j, sign in neighbors[i]:
-            expected = signs[i] * sign
             if j not in signs:
-                signs[j] = expected
+                signs[j] = signs[i] * sign
                 order.append(j)
-            elif signs[j] != expected:
-                raise WeldedGeometryError("Inconsistent normal polarity around a chart cycle")
-    return signs
+
+    accepted, conflicts = [], []
+    for i, j, evidence in candidates:
+        target = accepted if signs[i] * signs[j] == evidence["normal_polarity"] else conflicts
+        target.append((i, j, evidence))
+    return signs, accepted, conflicts
 
 
 def merge_component(group, charts, signs, edges, hip):
@@ -814,6 +861,7 @@ def surface_coordinates(xyz, normals):
 
 def grid_surface(xyz, normals, owners, hip, *, min_span_mm=0):
     """Fit one smooth XYZ field and sample it over the merged cloud's support."""
+    start = perf_counter()
     uv, parameterization = surface_coordinates(xyz, normals)
     low = np.floor(uv.min(axis=0) / UV_PITCH).astype(int)
     high = np.ceil(uv.max(axis=0) / UV_PITCH).astype(int)
@@ -825,10 +873,17 @@ def grid_surface(xyz, normals, owners, hip, *, min_span_mm=0):
             f"Reparameterized canvas {shape[1]} × {shape[0]} has a shorter-axis "
             f"upper bound of {max_short_span:.3f} mm"
         )
+    projection_seconds = perf_counter() - start
+    start = perf_counter()
     xyz_grid, normal_grid, valid, owner = hip.grid(uv, xyz, normals, owners, shape)
+    grid_seconds = perf_counter() - start
+    print(f"Projected {len(xyz)} samples onto {shape} in {projection_seconds:.9f} s, "
+          f"HIP grid {grid_seconds:.9f} s", flush=True)
     if not shared_quads(valid).any():
         raise WeldedGeometryError("Merged component has no supported UV quads")
-    return Chart(xyz_grid, valid, "connected_sheet"), normal_grid, owner, low.tolist(), parameterization
+    return Chart(xyz_grid, valid, "connected_sheet"), normal_grid, owner, low.tolist(), parameterization, dict(
+        projection=projection_seconds, hip_grid=grid_seconds,
+    )
 
 
 def ownership_steps(chart, owner):
@@ -873,15 +928,15 @@ def main():
     relaxer = geometry.Relaxer(reader, cfg["fit_iterations"])
     reports = []
     rejected = []
-    hip = StitchHIP()
     diagnostics = dict(min_overlap_matches=MIN_OVERLAP_MATCHES,
                        max_median_distance_voxels=MAX_SURFACE_DISTANCE,
                        min_abs_normal_alignment=MIN_NORMAL_ALIGNMENT,
                        max_gap_voxels=MAX_GAP, min_gap_normal_dot=MIN_NORMAL_ALIGNMENT)
 
     phase_start = perf_counter()
-    groups, edges, overlap_groups = connected_groups(charts, hip)
+    groups, edges, overlap_groups, bounds = registration_graph(charts)
     registration_seconds = perf_counter() - phase_start
+    hip = StitchHIP()
     cross_z = {i for i, _, data in edges if data["cross_z"]}
     groups.sort(key=lambda group: (-len(group), cross_z.isdisjoint(group)))
     diagnostics["overlaps"] = [
@@ -916,13 +971,36 @@ def main():
             continue
         candidate_start = perf_counter()
         try:
+            if args.require_full_sheet:
+                # Both projections use a linear axial coordinate, including
+                # for rim samples interpolated inside these XYZ bounds.
+                box = bounds[group]
+                diameter = np.linalg.norm(box[:, 1].max(axis=0) - box[:, 0].min(axis=0))
+                max_span = (diameter / UV_PITCH + 2) * MAX_SPACING * VOXEL_MM
+                if max_span < target_span:
+                    diagnostic["axial_span_upper_bound_mm"] = max_span
+                    raise WeldedGeometryError(
+                        f"Chart bounds limit the axial span to {max_span:.3f} mm"
+                    )
             print(f"Merging component of {len(group)} charts", flush=True)
-            signs = component_polarities(group, component_edges)
-            xyz, cloud_normals, sources, placements = merge_component(group, charts, signs, component_edges, hip)
-            chart, normals, owner, origin, parameterization = grid_surface(
+            phase_start = perf_counter()
+            signs, accepted, conflicts = component_polarities(group, component_edges)
+            diagnostic["dropped_polarity_edges"] = [
+                dict(base=charts[i].name, patch=charts[j].name, gap_bridge="joins" in evidence,
+                     observed=evidence["normal_polarity"], assigned=signs[i] * signs[j])
+                for i, j, evidence in conflicts
+            ]
+            timings = diagnostic["wall_seconds_by_phase"] = dict(polarity=perf_counter() - phase_start)
+            print(f"Dropped {len(conflicts)} conflicting cycle edges", flush=True)
+            phase_start = perf_counter()
+            xyz, cloud_normals, sources, placements = merge_component(group, charts, signs, accepted, hip)
+            timings["merge"] = perf_counter() - phase_start
+            print(f"Merged {len(xyz)} samples in {timings['merge']:.9f} s", flush=True)
+            chart, normals, owner, origin, parameterization, grid_timings = grid_surface(
                 xyz, cloud_normals, sources, hip,
                 min_span_mm=target_span if args.require_full_sheet else 0,
             )
+            timings.update(grid_timings)
             merged_samples = len(xyz)
             del xyz, cloud_normals, sources
             projected_pixels = int(chart.valid.sum())
@@ -934,15 +1012,19 @@ def main():
             print(f"Component of {len(group)} charts on {chart.valid.shape}, "
                   f"{merged_samples} merged samples and {projected_pixels} grid vertices", flush=True)
             with relaxer.ct_cache(cfg) as cache:
+                phase_start = perf_counter()
                 ridge_vertices = snap_composite(chart, normals, cfg, cache)
+                timings["ct_snap"] = perf_counter() - phase_start
                 diagnostic["ridge_vertices"] = ridge_vertices
                 if len(group) > 1:
                     diagnostic["pre_arap_source_boundary_steps"] = ownership_steps(chart, owner)
                 print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
                 min_retention = MULTI_CHART_MIN_RETENTION if len(group) > 1 else MIN_RETENTION
+                phase_start = perf_counter()
                 chart, metrics = relax_welded(
                     chart, normals, cfg, relaxer, hip, cache, min_retention=min_retention,
                 )
+                timings["arap_and_cleanup"] = perf_counter() - phase_start
             region = crop_region(chart.valid)
             chart = Chart(chart.xyz[region], chart.valid[region], chart.name)
             if len(group) > 1:
@@ -964,7 +1046,9 @@ def main():
             support = None
             if support_threshold:
                 with relaxer.ct_cache(cfg) as cache:
+                    phase_start = perf_counter()
                     support = direct_ridge_support(chart, normals, cache)
+                    timings["ridge_audit"] = perf_counter() - phase_start
                 diagnostic["final_ct_ridge_support"] = support
                 print(f"Final CT ridge support: {support['vertices']}/{pixels} "
                       f"({support['fraction']:.2%})", flush=True)

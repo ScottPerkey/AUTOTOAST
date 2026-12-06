@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from time import perf_counter
 
 import cv2
@@ -22,11 +23,14 @@ from run_pipeline import (
     MODEL_PITCH_VOXELS,
     PYTHON,
     ROOT,
+    assembly_pitch_voxels,
     atomic_json,
     configuration,
     ensure_environment,
     environment,
+    is_pherc0306b,
     module,
+    native_pitch_um,
 )
 
 
@@ -42,7 +46,7 @@ TILE_BATCH_SIZE = 8
 INTACT_PERCENTILE = 35
 
 
-def sample_assembly(folder, reader, xyz, normal, valid, geometry):
+def sample_assembly(folder, reader, xyz, normal, valid, geometry, normal_pitch_voxels):
     """Export a full UV grid with direct CT samples at each physical depth."""
     volume = folder / "surface_volume"
     volume.mkdir(exist_ok=True)
@@ -50,7 +54,7 @@ def sample_assembly(folder, reader, xyz, normal, valid, geometry):
     stack = tifffile.memmap(scratch, shape=(SURFACE_DEPTH, *valid.shape),
                             dtype=np.uint8, bigtiff=True, photometric="minisblack")
     try:
-        offsets = (np.arange(SURFACE_DEPTH) - SURFACE_DEPTH // 2) * MODEL_PITCH_VOXELS
+        offsets = (np.arange(SURFACE_DEPTH) - SURFACE_DEPTH // 2) * normal_pitch_voxels
         _, coverage = geometry.sample_points(
             reader, xyz, normal, valid, offsets, stack=stack, partial=reader.offline,
         )
@@ -78,13 +82,15 @@ def sample_worker(out, folder, assembly):
         if not certificate["certified"]:
             raise RuntimeError(f"Refusing uncertified surface {folder.name}")
     geometry = module("02_grow_vertical")
-    reader = module("01_stream_and_seed").NativeCT(offline=cfg["offline"])
+    reader = module("01_stream_and_seed").open_native_ct(cfg)
     xyz = np.load(folder / "xyz.npy", mmap_mode="r")
     normal = np.load(folder / "normals.npy", mmap_mode="r")
     valid = np.load(folder / "valid.npy")
     if assembly:
+        normal_pitch_um = native_pitch_um(cfg) if is_pherc0306b(cfg) else MODEL_PITCH_UM
+        normal_pitch_voxels = normal_pitch_um / native_pitch_um(cfg)
         (folder / "sampling_report.json").unlink(missing_ok=True)
-        valid = sample_assembly(folder, reader, xyz, normal, valid, geometry)
+        valid = sample_assembly(folder, reader, xyz, normal, valid, geometry, normal_pitch_voxels)
     else:
         stack, coverage = geometry.sample_points(reader, xyz, normal, valid, MODEL_OFFSETS)
         valid &= coverage
@@ -110,8 +116,8 @@ def sample_worker(out, folder, assembly):
         folder / "sampling_report.json",
         dict(
             device="HIP GPU trilinear",
-            **(dict(normal_pitch_um=MODEL_PITCH_UM, normal_pitch_voxels=MODEL_PITCH_VOXELS,
-                    surface_depth=SURFACE_DEPTH, uv_pitch_voxels=ASSEMBLY_UV_PITCH)
+            **(dict(normal_pitch_um=normal_pitch_um, normal_pitch_voxels=normal_pitch_voxels,
+                    surface_depth=SURFACE_DEPTH, uv_pitch_voxels=assembly_pitch_voxels(cfg))
                if assembly else dict(
                    recto_faces={"reverse": -1, "forward": 1},
                    recto_search="outward CT density drop with quarter-voxel sampling and quadratic peak refinement",
@@ -594,6 +600,128 @@ def infer_surface(folder, model, torch, functional, *, uv_pitch=1):
     )
 
 
+def ahn_tiles(coverage, valid, size, stride):
+    """Use the published CT coverage rule, with edge tiles for full mask support."""
+    h, w = valid.shape
+    ys = sorted(set([*range(0, max(h - size + 1, 1), stride), max(0, h - size)]))
+    xs = sorted(set([*range(0, max(w - size + 1, 1), stride), max(0, w - size)]))
+    tiles, deferred = [], []
+    covered = np.zeros_like(valid)
+    for y in ys:
+        for x in xs:
+            region = np.s_[y:y + size, x:x + size]
+            if np.count_nonzero(coverage[region]) >= size**2 / 4:
+                tiles.append((y, x))
+                covered[region] = True
+            elif valid[region].any():
+                deferred.append((y, x))
+    supplemental = 0
+    for y, x in deferred:
+        region = np.s_[y:y + size, x:x + size]
+        if np.any(valid[region] & ~covered[region]):
+            tiles.append((y, x))
+            covered[region] = True
+            supplemental += 1
+    return tiles, supplemental
+
+
+def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
+    start = perf_counter()
+    pitch = native_pitch_um(cfg)
+    sampling = json.loads((folder / "sampling_report.json").read_text())
+    if sampling["normal_pitch_um"] != pitch or sampling["uv_pitch_voxels"] != 1:
+        raise ValueError("A-hn requires a surface stack at the native 8.64 µm pitch in XYZ")
+    layers, valid = load_surface_volume(folder)
+    if not np.array_equal(valid, np.load(folder / "valid.npy")):
+        raise ValueError("The full assembly lacks CT sampling coverage")
+
+    checkpoint = ROOT / "models/pherc0306b-ink-ahn"
+    sys.path.insert(0, str(checkpoint / "code/v8in_loader"))
+    from ink8um import InkDetector
+    from ink8um.inference import gkern
+    from safetensors.torch import load_file
+
+    members = [checkpoint / "checkpoints" / f"hn4_s{seed}_final" for seed in range(3)]
+    params = [json.loads((member / "config.json").read_text()) for member in members]
+    if not all(param == params[0] for param in params):
+        raise ValueError("A-hn ensemble members disagree on the model configuration")
+    model = InkDetector(**params[0]).eval().to("cuda")
+    size, stride, depth = model.tile_size, model.stride, model.in_depth
+    center = len(layers) // 2
+    # The claim uses 24 layers in stored order, centered as [-12, +11].
+    # Reverse the full stack before slicing for the opposite normal.
+    relative_offsets = np.arange(depth) - depth // 2
+    orders = ((1, "_plus"), (-1, "_minus")) if dual_polarity else (
+        (-1 if reverse_depth else 1, ""),)
+    texture = masked_clahe(layers[center], valid)
+    tiles, supplemental = ahn_tiles(valid & (layers[center] > 0), valid, size, stride)
+    blend = gkern(size, 3).astype(np.float32)
+    blend /= blend.max()
+    weight = np.zeros(valid.shape, np.float32)
+    accumulated = [np.zeros_like(weight) for _ in orders]
+    for y, x in tiles:
+        region = np.s_[y:y + size, x:x + size]
+        h, w = weight[region].shape
+        weight[region] += blend[:h, :w]
+
+    def predict(inputs):
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+            logits = model(inputs.float().mul_(1 / 255.0))
+            return logits.float().sigmoid()[:, 0].cpu().numpy()
+
+    passes = []
+    for member in members:
+        model.load_state_dict(load_file(member / "model.safetensors"), strict=True)
+        for (sign, suffix), total in zip(orders, accumulated):
+            inference_start = perf_counter()
+            indices = center + sign * relative_offsets
+            print(f"{folder.name} {member.name} {suffix}: {len(tiles)} tiles, "
+                  f"layers {indices[0]}..{indices[-1]}", flush=True)
+            for first in range(0, len(tiles), 4):
+                positions = tiles[first:first + 4]
+                inputs = np.zeros((len(positions), depth, size, size), np.uint8)
+                for j, (y, x) in enumerate(positions):
+                    for k, layer in enumerate(indices):
+                        pixels = layers[layer][y:y + size, x:x + size]
+                        h, w = pixels.shape
+                        inputs[j, k, :h, :w] = np.minimum(pixels, model.clip_max)
+                offset = 0
+                for batch_size, probabilities in fit_tile_batch(inputs, predict, torch):
+                    for (y, x), probability in zip(positions[offset:offset + batch_size], probabilities):
+                        region = np.s_[y:y + size, x:x + size]
+                        h, w = total[region].shape
+                        total[region] += probability[:h, :w] * blend[:h, :w]
+                    offset += batch_size
+                if (first + len(positions)) % 256 == 0:
+                    print(f"  {first + len(positions)}/{len(tiles)} tiles", flush=True)
+            passes.append(dict(member=member.name, polarity=sign, wall_seconds=perf_counter() - inference_start))
+
+    results = []
+    for (sign, suffix), total in zip(orders, accumulated):
+        if np.any(weight[valid] <= 0) or not np.isfinite(total[valid]).all():
+            raise RuntimeError("A-hn prediction contains unsupported or nonfinite valid pixels")
+        probability = np.divide(total, len(members) * weight, out=np.zeros_like(total), where=valid)
+        raw, limits = percentile_image(probability, valid)
+        background_weight = ndi.gaussian_filter(valid.astype(np.float32), BACKGROUND_SIGMA)
+        background = ndi.gaussian_filter(probability, BACKGROUND_SIGMA)
+        residual = np.zeros_like(probability)
+        residual[valid] = probability[valid] - background[valid] / background_weight[valid]
+        high_pass, _ = percentile_image(residual, valid)
+        image = folder / f"three_panel{suffix}.png"
+        if not cv2.imwrite(str(image), np.concatenate([texture, raw, masked_clahe(high_pass, valid)], axis=1)):
+            raise OSError(f"PNG export failed: {image}")
+        tifffile.imwrite(folder / f"ahn_probability{suffix}.tif", probability)
+        results.append(dict(image=str(image), polarity=sign, probability_range=limits,
+                            layer_indices=(center + sign * relative_offsets).tolist()))
+    atomic_json(folder / "04_report.json", dict(
+        ct_only=True, checkpoint=str(checkpoint), ensemble=[member.name for member in members],
+        inference_pitch_um=pitch, tile_size=size, stride=stride, gaussian_sigma_extent=3,
+        input_normalization="clip uint8 at 200, divide by 255, then model InstanceNorm3d",
+        tiles_per_member_and_polarity=len(tiles), supplemental_tiles=supplemental,
+        valid_pixels=int(valid.sum()), results=results, passes=passes, wall_seconds=perf_counter() - start,
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path)
@@ -631,11 +759,19 @@ def main():
     model_start = perf_counter()
     import torch
     import torch.nn.functional as functional
-    from transformers import AutoModel
-
     if not torch.cuda.is_available():
         raise RuntimeError("ROCm Torch GPU is unavailable; CPU inference is disabled")
     torch.set_num_threads(2)
+    if args.assembly:
+        run_dir = args.assembly.resolve().parents[1]
+        cfg = configuration(run_dir) if (run_dir / "run_config.json").exists() else {}
+        if is_pherc0306b(cfg):
+            infer_ahn(args.assembly, cfg, torch, dual_polarity=args.dual_polarity,
+                      reverse_depth=args.reverse_depth)
+            return
+
+    from transformers import AutoModel
+
     checkpoint = ROOT / "checkpoints/1667_iter5"
     model = (
         AutoModel.from_pretrained(

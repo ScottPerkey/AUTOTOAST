@@ -43,6 +43,20 @@ METADATA = dict(
 )
 
 
+PHERC0306B_SOURCE = (
+    "s3://vesuvius-challenge-open-data/PHerc0306B/volumes/"
+    "20250521133212-8.640um-1.2m-116keV-masked.zarr/0"
+)
+PHERC0306B_METADATA = dict(METADATA, shape=[15898, 8849, 8849])
+
+
+def open_native_ct(cfg):
+    if cfg.get("scan", "PHerc1667") == "PHerc0306B":
+        return NativeCT(offline=cfg["offline"], cache=ROOT / "ct_cache/PHerc0306B",
+                        source=PHERC0306B_SOURCE, metadata=PHERC0306B_METADATA)
+    return NativeCT(offline=cfg["offline"])
+
+
 class NativeCT:
     """Bounded ROI reads, on-demand disk caching, and a 64 MiB chunk LRU.
 
@@ -637,7 +651,7 @@ def detect_seeds(field, xy, zb, z, max_seeds):
 def main():
     out = stage_output()
     cfg = configuration(out)
-    reader = NativeCT(offline=cfg["offline"])
+    reader = open_native_ct(cfg)
     with SeedField(reader, cfg["xy_bounds"], cfg["z_bounds"]) as field:
         seeds, hits = detect_seeds(
             field, cfg["xy_bounds"], cfg["z_bounds"], cfg["seed_z"], cfg["max_seeds"],
@@ -647,7 +661,7 @@ def main():
     atomic_json(out / "01_report.json", dict(
         tensor_sigma=1, normal_direction_nms=True, nms_queries=hits,
         seed_count=len(seeds), absolute_brightness_threshold=False,
-        ct_only=True, source=SOURCE, level=0, downloaded_chunks=reader.downloaded,
+        ct_only=True, source=reader.manifest["identity"]["source"], level=0, downloaded_chunks=reader.downloaded,
         roi_bytes_read=reader.roi_bytes_read,
     ))
     if not seeds:

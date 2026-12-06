@@ -389,7 +389,7 @@ def main():
     out = stage_output()
     cfg = configuration(out)
     seeds = json.loads((out / "seeds.json").read_text())
-    reader = S.NativeCT(offline=cfg["offline"])
+    reader = S.open_native_ct(cfg)
     folder = out / "vertical"
     folder.mkdir(exist_ok=True)
     sheets = grow(reader, seeds, cfg, folder)

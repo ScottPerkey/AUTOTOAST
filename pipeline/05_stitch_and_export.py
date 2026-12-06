@@ -17,17 +17,16 @@ from scipy import ndimage as ndi
 from scipy.optimize import least_squares
 
 from run_pipeline import (
-    ASSEMBLY_UV_PITCH as UV_PITCH, FULL_SHEET_SPAN_MM, NATIVE_VOXEL_UM, PYTHON, ROOT, atomic_json, check,
-    configuration, ensure_environment, environment, library, module, ptr,
+    ASSEMBLY_UV_PITCH as UV_PITCH, FULL_SHEET_SPAN_MM, PYTHON, ROOT, atomic_json, check,
+    assembly_pitch_voxels, configuration, ensure_environment, environment, is_pherc0306b,
+    library, module, native_pitch_um, ptr,
 )
 
 MIN_OVERLAP_MATCHES = 2500
 MAX_SURFACE_DISTANCE = 2.5
 MIN_NORMAL_ALIGNMENT = 0.90
 SEARCH_RADIUS = 2 * MAX_SURFACE_DISTANCE
-MIN_SPACING, MAX_SPACING = 0.45 * UV_PITCH, 1.85 * UV_PITCH
 MATCH_CELL = SEARCH_RADIUS + 2 * 1.85
-VOXEL_MM = NATIVE_VOXEL_UM / 1000
 MAX_GAP = 0.0
 MIN_GAP_MATCHES = 6
 MAX_UV_COSINE = 0.35
@@ -142,7 +141,8 @@ def load_charts(paths):
 
 
 class StitchHIP:
-    def __init__(self):
+    def __init__(self, uv_pitch=UV_PITCH):
+        self.uv_pitch = uv_pitch
         self.lib = library("libhip_stitch.so")
         p, i, f = C.c_void_p, C.c_int, C.c_float
         self.lib.stitch_surface_index.argtypes = [p, p, i, i, f, C.POINTER(p)]
@@ -248,7 +248,7 @@ class StitchHIP:
         owner = np.empty(shape, np.int32)
         check(self.lib.stitch_grid(
             ptr(uv), ptr(xyz), ptr(normals), ptr(owners), len(uv), *shape,
-            SUPPORT_RADIUS / UV_PITCH, ptr(grid), ptr(directions), ptr(valid), ptr(owner),
+            SUPPORT_RADIUS / self.uv_pitch, ptr(grid), ptr(directions), ptr(valid), ptr(owner),
         ))
         return grid, directions, valid, owner
 
@@ -300,9 +300,9 @@ def overlap_for_pair(a, b, hip, lo, hi):
                 and a.z_bounds != b.z_bounds)
 
 
-def audit(chart):
+def audit(chart, uv_pitch):
     geometry = module("03_expand_and_certify")
-    result = geometry.chart_metrics(chart.xyz, chart.valid, (MIN_SPACING, MAX_SPACING))
+    result = geometry.chart_metrics(chart.xyz, chart.valid, (0.45 * uv_pitch, 1.85 * uv_pitch))
     if (not result["unit_spacing_pass"] or not result["positive_local_jacobian"]
             or ndi.label(chart.valid)[1] != 1):
         return None
@@ -310,14 +310,15 @@ def audit(chart):
                                            "positive_local_jacobian", "maximum_abs_uv_cosine")}
 
 
-def metric_violations(chart, max_cosine, *, orientation_only=False):
+def metric_violations(chart, max_cosine, uv_pitch, *, orientation_only=False):
+    min_spacing, max_spacing = 0.45 * uv_pitch, 1.85 * uv_pitch
     if min(chart.valid.shape) >= 2 and chart.xyz.dtype == np.float32:
         xyz, valid = np.ascontiguousarray(chart.xyz), np.ascontiguousarray(chart.valid)
         result = np.zeros_like(valid)
         violations = library("libhip_sheet_geometry.so").sheet_chart_violations
         p, i, f = C.c_void_p, C.c_int, C.c_float
         violations.argtypes = [p, p, i, i, f, f, f, i, p]
-        check(violations(ptr(xyz), ptr(valid), *valid.shape, MIN_SPACING, MAX_SPACING,
+        check(violations(ptr(xyz), ptr(valid), *valid.shape, min_spacing, max_spacing,
                          max_cosine, orientation_only, ptr(result)))
         return result
     unit = module("02_grow_vertical").unit
@@ -344,8 +345,8 @@ def metric_violations(chart, max_cosine, *, orientation_only=False):
         cosine = np.abs(np.sum(u[:-1] * w[:, :-1], axis=-1)
                         / np.maximum(lu[:-1] * lv[:, :-1], 1e-8))
         bad_cells |= cells & (cosine > max_cosine)
-        bad_u = v[:, :-1] & v[:, 1:] & ((lu < MIN_SPACING) | (lu > MAX_SPACING))
-        bad_v = v[:-1] & v[1:] & ((lv < MIN_SPACING) | (lv > MAX_SPACING))
+        bad_u = v[:, :-1] & v[:, 1:] & ((lu < min_spacing) | (lu > max_spacing))
+        bad_v = v[:-1] & v[1:] & ((lv < min_spacing) | (lv > max_spacing))
         count = len(bad_cells[core])
         local = remove[row:row + count + 1]
         local[:-1, :-1] |= bad_cells[core] | bad_u[core] | bad_v[core, :-1]
@@ -364,13 +365,13 @@ def crop_region(valid):
     return np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
 
 
-def snap_composite(chart, normals, cfg, cache):
+def snap_composite(chart, normals, cfg, cache, hip):
     """Search the cached CT profile along each composite vertex's unit normal."""
     geometry = module("03_expand_and_certify")
     usable = (chart.valid & geometry.G.in_bounds(chart.xyz, cfg)
               & (np.linalg.norm(normals, axis=-1) > 0.99))
     original = chart.xyz.copy()
-    original_bad = metric_violations(chart, MAX_UV_COSINE)
+    original_bad = metric_violations(chart, MAX_UV_COSINE, hip.uv_pitch)
     xyz = np.ascontiguousarray(chart.xyz[usable], np.float32)
     reference = np.ascontiguousarray(normals[usable], np.float32)
     flags = np.ascontiguousarray(1 + original_bad[usable], np.uint8)
@@ -392,7 +393,7 @@ def snap_composite(chart, normals, cfg, cache):
     # Reject ridge switches that would add spacing, shear or fold defects.
     # Re-evaluate after each rollback because incident cells share vertices.
     while True:
-        defects = metric_violations(chart, MAX_UV_COSINE) & ~original_bad
+        defects = metric_violations(chart, MAX_UV_COSINE, hip.uv_pitch) & ~original_bad
         if not defects.any():
             return int(accepted.sum())
         retry = ndi.binary_dilation(defects) & accepted
@@ -408,17 +409,17 @@ def snap_composite(chart, normals, cfg, cache):
 def relax_welded(chart, normals, cfg, relaxer, hip, cache, *, min_retention=MIN_RETENTION):
     geometry = module("03_expand_and_certify")
     proposed, _ = relaxer.relax_chart(
-        chart.xyz, normals, chart.valid, cfg, spacing=UV_PITCH, welded=True, cache=cache,
+        chart.xyz, normals, chart.valid, cfg, spacing=hip.uv_pitch, welded=True, cache=cache,
     )
     delta = proposed - chart.xyz
     valid = chart.valid
     # Keep the full update unless it introduces defects where the input was
     # sound. Existing defects still receive the full ARAP correction.
     limit = np.ones(valid.shape, np.float32)
-    original_bad = metric_violations(chart, MAX_UV_COSINE)
+    original_bad = metric_violations(chart, MAX_UV_COSINE, hip.uv_pitch)
     candidate = Chart(proposed.copy(order="C"), valid, chart.name)
     for _ in range(12):
-        retry = metric_violations(candidate, MAX_UV_COSINE) & ~original_bad
+        retry = metric_violations(candidate, MAX_UV_COSINE, hip.uv_pitch) & ~original_bad
         retry |= valid & ~geometry.G.in_bounds(candidate.xyz, cfg)
         if not retry.any():
             break
@@ -468,25 +469,25 @@ def clean_weld(candidate, valid_before, cfg, cache, hip, *, min_retention=MIN_RE
     mask = np.ascontiguousarray(valid_before & geometry.G.in_bounds(candidate.xyz, cfg))
     fill = np.empty(mask.shape, np.uint8)
     for _ in range(3):
-        folds = metric_violations(Chart(candidate.xyz, mask, candidate.name), MAX_UV_COSINE,
+        folds = metric_violations(Chart(candidate.xyz, mask, candidate.name), MAX_UV_COSINE, hip.uv_pitch,
                                   orientation_only=True)
         check(hip.lib.stitch_clean(ptr(candidate.xyz), ptr(mask), ptr(folds), ptr(fill),
-                                   *mask.shape, MAX_UV_COSINE, MIN_SPACING, MAX_SPACING))
+                                   *mask.shape, MAX_UV_COSINE, 0.45 * hip.uv_pitch, 1.85 * hip.uv_pitch))
         mask = largest_surface(mask)
         candidate.valid = mask
-        metrics = audit(candidate)
+        metrics = audit(candidate, hip.uv_pitch)
         if metrics is not None and metrics["maximum_abs_uv_cosine"] <= MAX_UV_COSINE:
             break
 
     # A defective articulation can survive HIP's connectivity-preserving
     # pruning. Drop unresolved cells and certify the largest remaining mesh.
     while metrics is None or metrics["maximum_abs_uv_cosine"] > MAX_UV_COSINE:
-        unresolved = metric_violations(candidate, MAX_UV_COSINE)
+        unresolved = metric_violations(candidate, MAX_UV_COSINE, hip.uv_pitch)
         if not unresolved.any():
             break
         mask = largest_surface(mask & ~unresolved)
         candidate.valid = mask
-        metrics = audit(candidate)
+        metrics = audit(candidate, hip.uv_pitch)
 
     # Recheck the four-connected rim after removing any source fragments.
     rows, cols = np.nonzero(
@@ -503,12 +504,12 @@ def clean_weld(candidate, valid_before, cfg, cache, hip, *, min_retention=MIN_RE
                  & geometry.G.in_bounds(points, cfg))
     pruned = before_pixels - int(mask.sum())
     mask[rows[supported], cols[supported]] = True
-    metrics = audit(candidate)
+    metrics = audit(candidate, hip.uv_pitch)
     if (metrics is None or metrics["maximum_abs_uv_cosine"] > MAX_UV_COSINE
             or ndi.label(shared_quads(mask))[1] != 1) and supported.any():
         mask[rows[supported], cols[supported]] = False
         supported[:] = False
-        metrics = audit(candidate)
+        metrics = audit(candidate, hip.uv_pitch)
     after_pixels = int(mask.sum())
     retention = after_pixels / max(1, before_pixels)
     cleanup = dict(retained_pixels=after_pixels, union_pixels=before_pixels, retention=retention)
@@ -554,7 +555,7 @@ def direct_ridge_support(chart, normals, cache):
                 minimum_normal_alignment=0.9)
 
 
-def physical_spans(chart):
+def physical_spans(chart, voxel_mm):
     """Longest uninterrupted native arc along each UV axis, in millimeters."""
     spans = []
     for xyz, mask in ((chart.xyz, chart.valid), (chart.xyz.swapaxes(0, 1), chart.valid.T)):
@@ -566,7 +567,7 @@ def physical_spans(chart):
                                        dtype=np.float64)]
             longest = max(longest, np.max(prefix[boundaries[1::2] - 1] -
                                           prefix[boundaries[::2]], initial=0.0))
-        spans.append(longest * VOXEL_MM)
+        spans.append(longest * voxel_mm)
     return spans
 
 
@@ -807,7 +808,7 @@ def merge_component(group, charts, signs, edges, hip):
     return xyz, unit_normals, owners, placements
 
 
-def surface_coordinates(xyz, normals):
+def surface_coordinates(xyz, normals, uv_pitch):
     """Choose a planar or cylindrical projection from the cloud's PCA frame."""
     centered = xyz - xyz.mean(axis=0, dtype=np.float64)
     _, basis = np.linalg.eigh(centered.T @ centered)
@@ -848,7 +849,7 @@ def surface_coordinates(xyz, normals):
             ordered = np.sort(angle)
             gaps = np.diff(np.r_[ordered, ordered[0] + 2 * np.pi])
             gap = gaps.argmax()
-            if gaps[gap] * circle[2] > 2 * UV_PITCH:
+            if gaps[gap] * circle[2] > 2 * uv_pitch:
                 cut = ordered[gap] + gaps[gap] / 2
                 arc = ((angle - cut) % (2 * np.pi) - np.pi) * circle[2]
                 if radial_dot.mean() < 0:
@@ -857,19 +858,19 @@ def surface_coordinates(xyz, normals):
     return centered @ np.column_stack((planar_u, axial)), "pca"
 
 
-def grid_surface(xyz, normals, owners, hip, *, min_span_mm=0):
+def grid_surface(xyz, normals, owners, hip, voxel_mm, *, target_size=(0, 0)):
     """Fit one smooth XYZ field and sample it over the merged cloud's support."""
     start = perf_counter()
-    uv, parameterization = surface_coordinates(xyz, normals)
-    low = np.floor(uv.min(axis=0) / UV_PITCH).astype(int)
-    high = np.ceil(uv.max(axis=0) / UV_PITCH).astype(int)
-    uv = uv / UV_PITCH - low
+    uv, parameterization = surface_coordinates(xyz, normals, hip.uv_pitch)
+    low = np.floor(uv.min(axis=0) / hip.uv_pitch).astype(int)
+    high = np.ceil(uv.max(axis=0) / hip.uv_pitch).astype(int)
+    uv = uv / hip.uv_pitch - low
     shape = tuple((high - low + 1)[::-1])
-    max_short_span = (min(shape) - 1) * MAX_SPACING * VOXEL_MM
-    if max_short_span < min_span_mm:
+    upper_spans = (np.array(shape[::-1]) - 1) * 1.85 * hip.uv_pitch * voxel_mm
+    if np.any(upper_spans < target_size):
         raise WeldedGeometryError(
-            f"Reparameterized canvas {shape[1]} × {shape[0]} has a shorter-axis "
-            f"upper bound of {max_short_span:.3f} mm"
+            f"Reparameterized canvas span upper bounds are "
+            f"{upper_spans[0]:.3f} × {upper_spans[1]:.3f} mm"
         )
     projection_seconds = perf_counter() - start
     start = perf_counter()
@@ -919,10 +920,20 @@ def main():
             parser.error(f"Expected a pipeline run or certified sheet directory: {path}")
     charts = list(load_charts(args.patch_dir if args.explicit_patches else [out, *args.patch_dir]))
     cfg = configuration(out)
+    scan = cfg.get("scan", "PHerc1667")
+    for chart in charts:
+        chart_run = Path(chart.name).parent.parent
+        chart_scan = (configuration(chart_run).get("scan", "PHerc1667")
+                      if (chart_run / "run_config.json").is_file() else "PHerc1667")
+        if chart_scan != scan:
+            raise ValueError(f"Cannot weld {chart_scan} geometry into {scan}: {chart.name}")
     support_threshold = max(MIN_RIDGE_SUPPORT, cfg.get("min_ridge_support", MIN_RIDGE_SUPPORT))
     target_span = cfg.get("min_sheet_span_mm", FULL_SHEET_SPAN_MM)
+    target_size = cfg.get("min_sheet_size_mm", (target_span, target_span))
+    voxel_mm = native_pitch_um(cfg) / 1000
+    uv_pitch = assembly_pitch_voxels(cfg)
     geometry = module("03_expand_and_certify")
-    reader = geometry.G.S.NativeCT(offline=cfg["offline"])
+    reader = geometry.G.S.open_native_ct(cfg)
     relaxer = geometry.Relaxer(reader, cfg["fit_iterations"])
     reports = []
     rejected = []
@@ -934,7 +945,7 @@ def main():
     phase_start = perf_counter()
     groups, edges, overlap_groups, bounds = registration_graph(charts)
     registration_seconds = perf_counter() - phase_start
-    hip = StitchHIP()
+    hip = StitchHIP(uv_pitch)
     diagnostics["overlaps"] = [
         dict(base=charts[i].name, patch=charts[j].name, **evidence)
         for i, j, evidence in edges if "joins" not in evidence
@@ -964,9 +975,10 @@ def main():
     candidates.sort(key=lambda item: -item[1]["source_pixels"])
     diagnostics["components"] = [diagnostic for _, diagnostic, _ in candidates]
     accepted_assemblies = []
+    max_assemblies = 1 if is_pherc0306b(cfg) else MAX_ASSEMBLIES
     for group, diagnostic, component_edges in candidates:
-        if len(accepted_assemblies) == MAX_ASSEMBLIES:
-            diagnostic["skipped"] = "Five larger components passed the export requirements"
+        if len(accepted_assemblies) == max_assemblies:
+            diagnostic["skipped"] = "The export limit was reached by earlier components"
             continue
         candidate_start = perf_counter()
         try:
@@ -975,8 +987,8 @@ def main():
                 # for rim samples interpolated inside these XYZ bounds.
                 box = bounds[group]
                 diameter = np.linalg.norm(box[:, 1].max(axis=0) - box[:, 0].min(axis=0))
-                max_span = (diameter / UV_PITCH + 2) * MAX_SPACING * VOXEL_MM
-                if max_span < target_span:
+                max_span = (diameter + 2 * uv_pitch) * 1.85 * voxel_mm
+                if max_span < max(target_size):
                     diagnostic["axial_span_upper_bound_mm"] = max_span
                     raise WeldedGeometryError(
                         f"Chart bounds limit the axial span to {max_span:.3f} mm"
@@ -996,8 +1008,8 @@ def main():
             timings["merge"] = perf_counter() - phase_start
             print(f"Merged {len(xyz)} samples in {timings['merge']:.9f} s", flush=True)
             chart, normals, owner, origin, parameterization, grid_timings = grid_surface(
-                xyz, cloud_normals, sources, hip,
-                min_span_mm=target_span if args.require_full_sheet else 0,
+                xyz, cloud_normals, sources, hip, voxel_mm,
+                target_size=target_size if args.require_full_sheet else (0, 0),
             )
             timings.update(grid_timings)
             merged_samples = len(xyz)
@@ -1006,13 +1018,13 @@ def main():
             diagnostic.update(canvas_origin_uv=origin, projected_uv_shape=list(chart.valid.shape),
                               projected_valid_pixels=projected_pixels,
                               parameterization=parameterization, merged_samples=merged_samples)
-            spans = physical_spans(chart)
+            spans = physical_spans(chart, voxel_mm)
             diagnostic.update(projected_width_mm=spans[0], projected_height_mm=spans[1])
             print(f"Component of {len(group)} charts on {chart.valid.shape}, "
                   f"{merged_samples} merged samples and {projected_pixels} grid vertices", flush=True)
             with relaxer.ct_cache(cfg) as cache:
                 phase_start = perf_counter()
-                ridge_vertices = snap_composite(chart, normals, cfg, cache)
+                ridge_vertices = snap_composite(chart, normals, cfg, cache, hip)
                 timings["ct_snap"] = perf_counter() - phase_start
                 diagnostic["ridge_vertices"] = ridge_vertices
                 if len(group) > 1:
@@ -1030,8 +1042,8 @@ def main():
             retained = np.bincount(owner[region][chart.valid] + 1, minlength=len(charts) + 1)
             for i, placement in zip(group, placements):
                 placement["retained_source_pixels"] = int(retained[i + 1])
-            spans = physical_spans(chart)
-            target = bool(min(spans) >= target_span)
+            spans = physical_spans(chart, voxel_mm)
+            target = all(actual >= required for actual, required in zip(spans, target_size))
             pixels = int(chart.valid.sum())
             diagnostic.update(retained_pixels=pixels, final_uv_shape=list(chart.valid.shape),
                               chart_width_mm=spans[0], chart_height_mm=spans[1])
@@ -1055,6 +1067,8 @@ def main():
                         f"Final CT ridge support {support['fraction']:.2%} "
                         f"is below {support_threshold:.0%}"
                     )
+            print(f"Accepted geometry: {spans[0]:.6f} × {spans[1]:.6f} mm, "
+                  f"{metrics['mask_retention']:.2%} post-ARAP retention", flush=True)
             accepted_assemblies.append((chart, normals, placements, metrics, spans, target, support))
             diagnostic["assembly"] = f"assembly_{len(accepted_assemblies):04d}"
         except WeldedGeometryError as error:
@@ -1099,12 +1113,13 @@ def main():
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
             uv_width=w, uv_height=h, uv_fill_fraction=float(chart.valid.mean()),
-            uv_pixel_pitch_voxels=float(UV_PITCH), uv_pixel_pitch_um=UV_PITCH * VOXEL_MM * 1000,
-            uv_extent_width_mm=(w - 1) * UV_PITCH * VOXEL_MM,
-            uv_extent_height_mm=(h - 1) * UV_PITCH * VOXEL_MM,
+            uv_pixel_pitch_voxels=float(uv_pitch), uv_pixel_pitch_um=uv_pitch * voxel_mm * 1000,
+            uv_extent_width_mm=(w - 1) * uv_pitch * voxel_mm,
+            uv_extent_height_mm=(h - 1) * uv_pitch * voxel_mm,
             chart_width_mm=width_mm, chart_height_mm=height_mm,
             target_size_reached=target,
-            target_span_mm=target_span,
+            target_size_mm=target_size,
+            **({"target_span_mm": target_span} if "min_sheet_size_mm" not in cfg else {}),
             wall_seconds=perf_counter() - export_start,
             wall_seconds_by_phase=dict(array_export=array_seconds, mesh_export=mesh_seconds, ct_sampling=sampling_seconds,
                                        ink_inference=inference_seconds),
@@ -1121,7 +1136,8 @@ def main():
         ct_only=True, input_patches=len(charts), assemblies=reports, rejected=rejected,
         input_windows=len({Path(chart.name).parent.parent for chart in charts}),
         offline=cfg["offline"], min_ridge_support=support_threshold,
-        target_span_mm=target_span, registration_seconds=registration_seconds,
+        target_size_mm=target_size, registration_seconds=registration_seconds,
+        **({"target_span_mm": target_span} if "min_sheet_size_mm" not in cfg else {}),
         geometry_seconds=geometry_seconds, roi_bytes_read=reader.roi_bytes_read,
         wall_seconds=perf_counter() - stage_start,
         local_surface_registration=diagnostics,

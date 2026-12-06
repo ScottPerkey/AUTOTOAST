@@ -24,6 +24,7 @@ PRELOAD = "/opt/rocm/lib/libhsa-runtime64.so"
 NO_PATCH_GEOMETRY = 2
 ASSEMBLY_UV_PITCH = 2
 NATIVE_VOXEL_UM = 2.399
+PHERC0306B_VOXEL_UM = 8.64
 MODEL_PITCH_UM = 7.91
 MODEL_PITCH_VOXELS = MODEL_PITCH_UM / NATIVE_VOXEL_UM
 AIR_GAP_RIDGE_MAX = 60
@@ -35,6 +36,18 @@ STAGES = (
     "04_infer_and_render",
     "05_stitch_and_export",
 )
+
+
+def is_pherc0306b(cfg):
+    return cfg.get("scan") == "PHerc0306B"
+
+
+def native_pitch_um(cfg):
+    return PHERC0306B_VOXEL_UM if is_pherc0306b(cfg) else NATIVE_VOXEL_UM
+
+
+def assembly_pitch_voxels(cfg):
+    return 1 if is_pherc0306b(cfg) else ASSEMBLY_UV_PITCH
 
 
 def environment():
@@ -201,6 +214,12 @@ def completed_patch(path):
 def tile_windows(cfg):
     x0, y0, x1, y1 = cfg["xy_bounds"]
     z0, z1 = cfg["z_bounds"]
+    if is_pherc0306b(cfg):
+        return product(
+            patch_windows(z0, z1, 1024, 512),
+            patch_windows(y0, y1, 1600, 640),
+            patch_windows(x0, x1, 2000, 720),
+        )
     if cfg.get("target_slab"):
         # Retain the lower scout window on both horizontal axes and the
         # original first depth window so its completed geometry can be reused.
@@ -220,11 +239,11 @@ def tile_windows(cfg):
 
 def prewarm_tiles(out, cfg):
     source = module(STAGES[0])
-    reader = source.NativeCT()
+    reader = source.open_native_ct(dict(cfg, offline=False))
     x0, y0, x1, y1 = cfg["xy_bounds"]
     z0, z1 = cfg["z_bounds"]
     # Include the complete halo of the ridge tiles that can intersect the
-    # seed search bounds, and the Stage 5 7.91 µm sampling depth.
+    # seed search bounds, and the Stage 5 normal sampling depth.
     margin = source.RidgeField.core + source.RidgeField.halo + 16 + 128
     low = np.maximum((x0, y0, z0) - margin, 0)
     high = np.minimum((x1, y1, z1) + margin, reader.shape[::-1])
@@ -243,6 +262,8 @@ def patch_resume_stage(patch, cfg):
     """Reuse completed upstream inputs when retrying an unfinished patch."""
     try:
         saved = configuration(patch)
+        if saved.get("scan", "PHerc1667") != cfg.get("scan", "PHerc1667"):
+            return 1
         if any(saved.get(key) != cfg[key] for key in
                ("xy_bounds", "z_bounds", "seed_z", "max_seeds", "source_level")):
             return 1
@@ -276,16 +297,17 @@ def tiled_patches(out, cfg, stages):
         for (za, zb), (ya, yb), (xa, xb) in tile_windows(cfg)
     }
     print(f"Tiled reconstruction: {len(windows)} target windows", flush=True)
-    # Reuse any completed windows from earlier expansions, including edge
+    # Reuse completed windows from earlier expansions, including edge
     # windows that moved when a later expansion extended the lattice farther.
     reused = set()
     for patch in sorted((out / "patches").glob("*")):
-        if (cfg.get("target_slab") and patch not in windows) or not completed_patch(patch):
+        if ((cfg.get("target_slab") or is_pherc0306b(cfg)) and patch not in windows) or not completed_patch(patch):
             continue
         saved = configuration(patch)
         xa, ya, xb, yb = saved["xy_bounds"]
         za, zb = saved["z_bounds"]
-        if x0 <= xa < xb <= x1 and y0 <= ya < yb <= y1 and z0 <= za < zb <= z1:
+        if (saved.get("scan", "PHerc1667") == cfg.get("scan", "PHerc1667")
+                and x0 <= xa < xb <= x1 and y0 <= ya < yb <= y1 and z0 <= za < zb <= z1):
             reused.add(patch)
             print(f"Reusing Stage 3 results: {patch}", flush=True)
             if 4 in stages and not any(stage < 4 for stage in stages):
@@ -329,6 +351,7 @@ def main():
     parser.add_argument("--target-slab", action="store_true",
                         help="Use a 2 × 2 × 4 grid in the lower 9.83 mm of the selected scout cube")
     parser.add_argument("--seed-z", type=int)
+    parser.add_argument("--scan", choices=("PHerc1667", "PHerc0306B"))
     parser.add_argument("--stages", default="1,2,3,4")
     parser.add_argument("--patch-dir", action="append", type=Path, default=[],
                         help="Additional certified sheet or run directory for stage 5 (repeatable)")
@@ -338,6 +361,8 @@ def main():
                         help="Require continuous arcs on both Stage 5 UV axes")
     parser.add_argument("--min-sheet-span-mm", type=float,
                         help="Require this continuous Stage 5 arc length on each UV axis")
+    parser.add_argument("--min-sheet-size-mm", nargs=2, type=float, metavar=("WIDTH", "HEIGHT"),
+                        help="Require these continuous U and V arc lengths at Stage 5")
     parser.add_argument("--dual-polarity", action=argparse.BooleanOptionalAction, default=None,
                         help="Infer both depth orders on the Stage 5 assembly")
     parser.add_argument(
@@ -365,7 +390,7 @@ def main():
     # Output cleanup must never be able to overwrite the retained inputs.
     protected = [
         ROOT / d
-        for d in ("ct_cache", "checkpoints", "pipeline", "src", "include", "build")
+        for d in ("ct_cache", "checkpoints", "models", "pipeline", "src", "include", "build")
     ]
     if out == ROOT or any(
         out == p or p in out.parents or out in p.parents for p in protected
@@ -377,6 +402,11 @@ def main():
         parser.error("Invalid seed/expansion/iteration limit")
     config_path = out / "run_config.json"
     prior = configuration(out) if config_path.exists() else None
+    scan = args.scan or (prior or {}).get("scan", "PHerc1667")
+    if prior and scan != prior.get("scan", "PHerc1667"):
+        parser.error("Scan differs from the saved run; use a new output directory")
+    if scan == "PHerc0306B" and args.scout_report:
+        parser.error("Scout reports currently apply to PHerc1667")
     xy = args.xy_bounds or (prior and prior["xy_bounds"])
     zb = args.z_bounds or (prior and prior["z_bounds"])
     seed = args.seed_z if args.seed_z is not None else (prior and prior["seed_z"])
@@ -393,6 +423,12 @@ def main():
         require_full_sheet = True
     if not np.isfinite(min_sheet_span_mm) or min_sheet_span_mm <= 0:
         parser.error("--min-sheet-span-mm must be positive and finite")
+    min_sheet_size = args.min_sheet_size_mm or (prior or {}).get("min_sheet_size_mm")
+    if min_sheet_size is not None:
+        if (args.min_sheet_span_mm is not None or args.require_full_sheet is False
+                or not all(np.isfinite(v) and v > 0 for v in min_sheet_size)):
+            parser.error("--min-sheet-size-mm requires two positive dimensions and the size gate")
+        require_full_sheet = True
     dual_polarity = (args.dual_polarity if args.dual_polarity is not None
                      else bool(prior and prior.get("dual_polarity")))
     scout = str(args.scout_report.resolve()) if args.scout_report else (prior or {}).get("scout_report")
@@ -458,7 +494,10 @@ def main():
         dual_polarity=dual_polarity,
         ct_only=True,
         source_level=0,
+        scan=scan,
     )
+    if min_sheet_size is not None:
+        config["min_sheet_size_mm"] = min_sheet_size
     if target_slab:
         config["target_slab"] = True
     if scout:
@@ -487,12 +526,14 @@ def main():
                 flags.add("--no-offline")
             if not flags.intersection(explicit):
                 config[key] = prior[key]
+    if is_pherc0306b(config) and 4 in stages:
+        parser.error("PHerc0306B ink inference runs on the Stage 5 assembly")
     atomic_json(config_path, config)
     if tiled and not config["offline"] and any(stage < 4 for stage in stages):
         prewarm_tiles(out, config)
     patches = args.patch_dir + (list(tiled_patches(out, config, stages)) if tiled else [])
     patch_args = [part for path in patches for part in ("--patch-dir", str(path))]
-    if target_slab:
+    if target_slab or (tiled and is_pherc0306b(config)):
         patch_args.append("--explicit-patches")
     if require_full_sheet:
         patch_args.append("--require-full-sheet")

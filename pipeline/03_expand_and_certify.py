@@ -375,7 +375,7 @@ def main():
     out = stage_output()
     cfg = configuration(out)
     report = json.loads((out / "02_report.json").read_text())
-    reader = G.S.NativeCT(offline=cfg["offline"])
+    reader = G.S.open_native_ct(cfg)
     relaxer = Relaxer(reader, cfg["fit_iterations"])
     sheets = []
     skipped_fragments = []

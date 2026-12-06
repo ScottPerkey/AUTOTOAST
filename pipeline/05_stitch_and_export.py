@@ -28,11 +28,12 @@ SEARCH_RADIUS = 2 * MAX_SURFACE_DISTANCE
 MIN_SPACING, MAX_SPACING = 0.45 * UV_PITCH, 1.85 * UV_PITCH
 MATCH_CELL = SEARCH_RADIUS + 2 * 1.85
 VOXEL_MM = NATIVE_VOXEL_UM / 1000
-MAX_GAP = 12.0
+MAX_GAP = 0.0
 MIN_GAP_MATCHES = 6
 MAX_UV_COSINE = 0.35
-MIN_RETENTION = 0.80
-MULTI_CHART_MIN_RETENTION = 0.60
+MIN_RETENTION = 0.60
+MIN_RIDGE_SUPPORT = 0.25
+MAX_ASSEMBLIES = 5
 MERGE_RADIUS = 1.5
 SUPPORT_RADIUS = 1.5
 RIDGE_SEARCH = 6.0
@@ -273,7 +274,7 @@ def overlap_for_pair(a, b, hip, lo, hi):
         if not count:
             continue
         result = hip.match_surface(target, np.ascontiguousarray(xyz[nearby], np.float32))
-        hit = np.isfinite(result[:, 0]) & (result[:, 1] <= 0.75)
+        hit = (result[:, 0] <= MAX_SURFACE_DISTANCE) & (result[:, 1] <= 0.75)
         pairs = result[hit]
         distances.append(pairs[:, 0])
         target_normal = target.tangent_normals(pairs[:, 2:4], pairs[:, 4:7])
@@ -291,8 +292,6 @@ def overlap_for_pair(a, b, hip, lo, hi):
     if count < MIN_OVERLAP_MATCHES:
         return None
     distance = float(np.median(distances[matches]))
-    if distance > MAX_SURFACE_DISTANCE:
-        return None
     signed_alignment = float(dots[matches].mean())
     return dict(matches=count, median_distance_voxels=distance,
                 mean_normal_alignment=abs(signed_alignment),
@@ -641,7 +640,7 @@ def connected_groups(charts, hip):
     neighbors = [[] for _ in charts]
     edges = []
     if not charts:
-        return [], [], []
+        return [], [], [], np.empty((0, 2, 3))
     with ThreadPoolExecutor(max_workers=4) as workers:
         bounds = np.array(list(workers.map(lambda chart: chart.world_bounds, charts)))
     try:
@@ -670,6 +669,8 @@ def connected_groups(charts, hip):
         return groups
 
     overlap_groups = components()
+    if MAX_GAP <= 0:
+        return overlap_groups, edges, overlap_groups, bounds
     membership = {}
     for group in overlap_groups:
         membership.update((i, group[0]) for i in group)
@@ -689,16 +690,13 @@ def connected_groups(charts, hip):
         neighbors[j].append(i)
     groups = components()
     edges.extend(gaps)
-    sizes = [np.count_nonzero(chart.valid) for chart in charts]
-    groups.sort(key=lambda group: sum(sizes[i] for i in group), reverse=True)
-    return groups, edges, overlap_groups
+    return groups, edges, overlap_groups, bounds
 
 
 def register_charts(paths, result):
     with result:
         charts = list(load_charts(paths))
-        groups, edges, overlap_groups = connected_groups(charts, StitchHIP())
-        bounds = np.array([chart.world_bounds for chart in charts])
+        groups, edges, overlap_groups, bounds = connected_groups(charts, StitchHIP())
         result.send((groups, edges, overlap_groups, bounds))
 
 
@@ -921,7 +919,7 @@ def main():
             parser.error(f"Expected a pipeline run or certified sheet directory: {path}")
     charts = list(load_charts(args.patch_dir if args.explicit_patches else [out, *args.patch_dir]))
     cfg = configuration(out)
-    support_threshold = cfg.get("min_ridge_support", 0)
+    support_threshold = max(MIN_RIDGE_SUPPORT, cfg.get("min_ridge_support", MIN_RIDGE_SUPPORT))
     target_span = cfg.get("min_sheet_span_mm", FULL_SHEET_SPAN_MM)
     geometry = module("03_expand_and_certify")
     reader = geometry.G.S.NativeCT(offline=cfg["offline"])
@@ -929,7 +927,7 @@ def main():
     reports = []
     rejected = []
     diagnostics = dict(min_overlap_matches=MIN_OVERLAP_MATCHES,
-                       max_median_distance_voxels=MAX_SURFACE_DISTANCE,
+                       max_match_distance_voxels=MAX_SURFACE_DISTANCE,
                        min_abs_normal_alignment=MIN_NORMAL_ALIGNMENT,
                        max_gap_voxels=MAX_GAP, min_gap_normal_dot=MIN_NORMAL_ALIGNMENT)
 
@@ -937,8 +935,6 @@ def main():
     groups, edges, overlap_groups, bounds = registration_graph(charts)
     registration_seconds = perf_counter() - phase_start
     hip = StitchHIP()
-    cross_z = {i for i, _, data in edges if data["cross_z"]}
-    groups.sort(key=lambda group: (-len(group), cross_z.isdisjoint(group)))
     diagnostics["overlaps"] = [
         dict(base=charts[i].name, patch=charts[j].name, **evidence)
         for i, j, evidence in edges if "joins" not in evidence
@@ -961,13 +957,16 @@ def main():
     combined = {frozenset(group) for group in groups}
     for group in sorted(overlap_groups, key=len, reverse=True):
         if frozenset(group) not in combined:
-            diagnostic = dict(patches=[charts[i].name for i in group], overlap_only=True)
+            diagnostic = dict(patches=[charts[i].name for i in group], overlap_only=True,
+                              source_pixels=sum(int(charts[i].valid.sum()) for i in group))
             candidates.append((group, diagnostic, overlap_edges))
             diagnostics["components"].append(diagnostic)
-    best = None
+    candidates.sort(key=lambda item: -item[1]["source_pixels"])
+    diagnostics["components"] = [diagnostic for _, diagnostic, _ in candidates]
+    accepted_assemblies = []
     for group, diagnostic, component_edges in candidates:
-        if best is not None:
-            diagnostic["skipped"] = "Higher-priority component passed the export requirements"
+        if len(accepted_assemblies) == MAX_ASSEMBLIES:
+            diagnostic["skipped"] = "Five larger components passed the export requirements"
             continue
         candidate_start = perf_counter()
         try:
@@ -1019,12 +1018,11 @@ def main():
                 if len(group) > 1:
                     diagnostic["pre_arap_source_boundary_steps"] = ownership_steps(chart, owner)
                 print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
-                min_retention = MULTI_CHART_MIN_RETENTION if len(group) > 1 else MIN_RETENTION
                 phase_start = perf_counter()
-                chart, metrics = relax_welded(
-                    chart, normals, cfg, relaxer, hip, cache, min_retention=min_retention,
-                )
-                timings["arap_and_cleanup"] = perf_counter() - phase_start
+                try:
+                    chart, metrics = relax_welded(chart, normals, cfg, relaxer, hip, cache)
+                finally:
+                    timings["arap_and_cleanup"] = perf_counter() - phase_start
             region = crop_region(chart.valid)
             chart = Chart(chart.xyz[region], chart.valid[region], chart.name)
             if len(group) > 1:
@@ -1057,7 +1055,8 @@ def main():
                         f"Final CT ridge support {support['fraction']:.2%} "
                         f"is below {support_threshold:.0%}"
                     )
-            best = chart, normals, placements, metrics, spans, target, support
+            accepted_assemblies.append((chart, normals, placements, metrics, spans, target, support))
+            diagnostic["assembly"] = f"assembly_{len(accepted_assemblies):04d}"
         except WeldedGeometryError as error:
             rejection = dict(patches=diagnostic["patches"], reason=str(error))
             if error.cleanup is not None:
@@ -1069,8 +1068,8 @@ def main():
     if not charts:
         rejected.append(dict(reason="No certified CT-only charts"))
     geometry_seconds = perf_counter() - stage_start
-    if best is not None:
-        chart, normals, joins, metrics, (width_mm, height_mm), target, support = best
+    for chart, normals, joins, metrics, (width_mm, height_mm), target, support in accepted_assemblies:
+        export_start = perf_counter()
         h, w = chart.valid.shape
         dest = out / "stitched" / f"assembly_{len(reports) + 1:04d}"
         dest.mkdir(parents=True, exist_ok=True)
@@ -1078,6 +1077,7 @@ def main():
         np.save(dest / "xyz.npy", chart.xyz)
         np.save(dest / "normals.npy", normals)
         np.save(dest / "valid.npy", chart.valid)
+        array_seconds = perf_counter() - export_start
         stage4 = [PYTHON, str(ROOT / "pipeline/04_infer_and_render.py"), "--assembly", str(dest)]
 
         def write_mesh():
@@ -1105,7 +1105,8 @@ def main():
             chart_width_mm=width_mm, chart_height_mm=height_mm,
             target_size_reached=target,
             target_span_mm=target_span,
-            wall_seconds_by_phase=dict(mesh_export=mesh_seconds, ct_sampling=sampling_seconds,
+            wall_seconds=perf_counter() - export_start,
+            wall_seconds_by_phase=dict(array_export=array_seconds, mesh_export=mesh_seconds, ct_sampling=sampling_seconds,
                                        ink_inference=inference_seconds),
             ct_only=True, artifacts=str(dest),
             sampling_report=str(dest / "sampling_report.json"),

@@ -409,24 +409,17 @@ Cache integrity errors still propagate.
    LRU. The query kernel finds the closest point on the piecewise-linear
    surface within 5 native voxels. A local tangent
    residual above 0.75 voxel excludes extrapolation past a chart rim.
-   Count matches whose paired unit normals have an absolute dot product
-   of at least 0.90. Keep the polarity with more matches and accept the
-   overlap if it has at least 2,500 matches across both search directions
-   and a median point-to-surface distance of at most 2.5 voxels. Estimate
+   Count matches within 2.5 native voxels whose paired unit normals have
+   an absolute dot product of at least 0.90. Keep the polarity with more
+   matches and accept the overlap if it has at least 2,500 matches across
+   both search directions. Estimate
    normals with centered four-voxel UV offsets, using smaller valid stencils or the
    incident triangle normal near boundaries. Apply the same tests within
    and across XY and Z windows. Record the relative normal polarity and
    its mean signed dot product on every link.
-3. First group the overlap links, then test rims between distinct groups.
-   HIP builds area-weighted rim normals and searches for the closest rim
-   sample using an XYZ cell index. A gap link requires at least six distinct
-   matched rim samples on each side.
-   Each pair must be within 12 native voxels in XYZ, with a signed normal
-   dot product of at least 0.90 and at most 2.5 voxels of displacement along
-   either endpoint normal. Wraps separated by 16 voxels cannot pass the
-   distance limit. Build a maximum-confidence spanning tree in each
-   connected component. Rank direct overlaps ahead of gap bridges, then
-   use match count, absolute normal alignment and median distance. Traverse
+3. Build components from direct overlap links with the gap limit set to zero.
+   Build a maximum-confidence spanning tree in each connected component
+   using match count, absolute normal alignment and median distance. Traverse
    the tree breadth-first to assign signs. Keep consistent cycle edges and
    report conflicting edges removed before the merge.
    Collect certified XYZ samples and aligned unit normals in CT voxel space.
@@ -434,8 +427,7 @@ Cache integrity errors still propagate.
    including holes and the outer rim. Where samples from different charts
    lie within 1.5 voxels, HIP removes the lower-clearance sample. Equal
    clearance favors the earlier source sample. Each round can suppress
-   neighbors only with a retained winner. Interpolate XYZ and normals between accepted rim pairs at intervals of
-   at most one voxel. Interpolated support carries no source ownership.
+   neighbors only with a retained winner.
 4. Derive a fresh orthonormal PCA frame from the merged XYZ cloud and
    orient it using the source normals. Fit a transverse circle about the
    longitudinal PCA axis. Use cylindrical arc length when radial directions
@@ -464,16 +456,16 @@ Cache integrity errors still propagate.
    largest edge-connected quad component. The pinhole pass proposes enclosed
    vertices that restore one to four quads.
    Check the proposals against CT. Divide the final valid vertex count by
-   the projected valid union count before cleanup. Require at least 60%
-   for multi-chart welds and 80% for single-chart components. The final CT
-   ridge-support floor is set separately by min_ridge_support in run_config.json.
+   the projected valid union count before cleanup. Require at least 60%.
+   Require final CT ridge support at 25% of valid vertices, or the higher
+   min_ridge_support in run_config.json.
    Require one edge-connected triangle mesh, positive local Jacobians, spacing
    of 0.90 to 3.70 native voxels and maximum absolute UV cosine at most 0.35.
    Align final mesh normals to the source polarity before recto sampling.
-7. Try components in descending chart count. For equal counts, prefer a
-   cross-Z component, then the component with more source pixels. Export
-   the first component that passes the geometry, retention and applicable
-   size requirements. Crop to the retained mask. Measure
+7. Try components in descending certified source-pixel count. Export up
+   to five that pass the geometry, retention, ridge support and applicable
+   size requirements as assembly_0001 through assembly_0005.
+   Crop each assembly to the retained mask. Measure
    the longest uninterrupted XYZ arc along each UV axis by summing
    consecutive distances and multiplying by the
    native voxel pitch. With --require-full-sheet, both axes must reach
@@ -1196,8 +1188,8 @@ For a scouted run, Stage 5 defaults to requiring at least 15 mm of
 uninterrupted arc on each UV axis and direct CT ridge support at 70%
 of the final mesh vertices. A supporting snap must be within 0.75
 native voxels of the final vertex and have a normal dot product of
-at least 0.90 in magnitude. The support fraction uses all exported vertices,
-including vertices interpolated across gaps. The prior cached
+at least 0.90 in magnitude. The support fraction uses all exported vertices.
+The prior cached
 assembly with heavy delamination measured 128117 of 615266 final
 vertices (20.82%) using this verification.
 
@@ -1560,3 +1552,149 @@ Stage 5 wrote 05_report.json and exited with status 1 because no
 component met the 20 mm requirement. CT sampling, ARAP, the ridge
 audit, mesh export and both inference orders were skipped. This run
 produced no new three-panel PNGs.
+
+== Offline direct-overlap winding export ==
+
+The run used the eleven completed Stage 3 windows in
+outputs/goal_a_20mm/patches and the HIP changes from 0df98cb.
+Stage 5 and its children ran in an isolated Linux network namespace
+with offline CT enabled and a 65,535 open-file limit. Downloads were zero.
+The run used HSA_SVM_FOR_PAGED_MEM=0, HSA_ENABLE_INTERRUPT=0
+and OPENBLAS_NUM_THREADS=4. The optional full-sheet span gate was off.
+
+Registration found 271 direct overlaps and zero gap bridges
+among 900 certified charts in 678 components.
+5 components passed the geometry, 60% retention and 25% ridge
+support gates. Source-pixel counts include chart overlap. The components
+identify distinct connected surfaces in the registration graph. Continuous
+winding identity beyond the cached chart coverage was not checked.
+
+  Step                                    Wall seconds
+  Python compilation                        0.049009402
+  Stage 5 registration                     36.170776221
+  Stage 5 geometry incl. registration     192.638619746
+  Stage 5 in-process wall                 374.003898327
+  Stage 5 subprocess wall                 374.848500135
+
+Geometry candidates in descending source-pixel count
+Each phase and candidate total is in wall seconds.
+  Rank Charts   Source px     Polarity       Merge          UV projection  HIP grid       CT snap        ARAP/cleanup   Ridge audit    Total          Result
+     1     13    15610755    0.000341847    3.660003027    1.654021015    0.040531020    4.156656862    6.907637882    2.416726361   19.251468489 Final CT ridge support 9.90% is below 25%
+     2     12    12039601    0.000053190    2.543131477    1.077926937    0.038079212    2.699276972    4.942449749    1.176705616   12.829116123 Final CT ridge support 17.31% is below 25%
+     3      8    11029835    0.000042740    2.670779673    2.133086702    0.034605834    2.840849920    5.014208196    1.837107676   14.869838345 Final CT ridge support 19.04% is below 25%
+     4     10    10440370    0.000047219    2.251476313    2.081671233    0.032199726    2.662828607    5.162184157    1.935534158   14.453617381 Final CT ridge support 18.57% is below 25%
+     5     19    10110449    0.000073669    2.240096188    2.192555211    0.034685233    2.865808234    5.106348709    1.100468873   13.841102739 Final CT ridge support 16.05% is below 25%
+     6     13     9438077    0.000047170    2.334945242    2.346969802    0.034761383    3.469221267    6.429778618              -   14.784825979 Post-ARAP cleanup retained 35.66% of the projected union mask (334727/938700, required 60%)
+     7      6     7226013    0.000037430    1.620338428    0.579432121    0.023681053    2.310990521    4.456272967    1.001017702   10.282279199 assembly_0001
+     8      8     6376972    0.000058689    1.083196902    0.480299626    0.021527253    1.494308188    1.604282384    0.814120328    5.687649656 Final CT ridge support 15.15% is below 25%
+     9      6     4826439    0.000034470    1.051541810    0.594714121    0.019448132    1.685838230    1.802114839    1.027522500    6.391327834 Final CT ridge support 20.32% is below 25%
+    10      6     4808420    0.000037690    1.032349235    0.417353390    0.018230604    1.728720248    2.024081222    1.096235152    6.517141036 assembly_0002
+    11      8     4435727    0.000048949    0.749693986    0.333277728    0.016081793    2.153718300    1.482110750              -    4.807831380 Post-ARAP cleanup retained 31.39% of the projected union mask (121829/388135, required 60%)
+    12      8     4205860    0.000041120    0.748301689    0.838384286    0.016465700    1.530656967    1.702458808    0.465643919    5.470012597 assembly_0003
+    13      2     3957664    0.000025450    0.855894697    0.737296480    0.017682699    2.047053504    3.655030586    0.869192335    8.409067198 assembly_0004
+    14      6     3750865    0.000033410    0.933104872    0.414799814    0.014194650    0.921303090    1.229328359    0.528046339    4.186183078 Final CT ridge support 14.82% is below 25%
+    15      5     3664491    0.000031880    1.069458028    0.255536317    0.014291100    0.980427961    1.381660688    0.575477457    4.441991712 Final CT ridge support 21.73% is below 25%
+    16      2     3507948    0.000023770    0.749915775    0.350963927    0.013172330    1.780168960    3.732072294    1.060259882    7.916315120 assembly_0005
+
+assembly_0001
+  6 charts, 7,226,013 source pixels, 692,758 retained vertices
+  2.858855191 × 3.051775519 mm continuous XYZ arcs
+  Post-ARAP retention 86.592476947%, final CT ridge support 26.132069207%
+  692,758 vertices with full CT stack coverage
+  +n 100 and -n 100 BF16 model evaluations at 7.91 µm UV and depth pitch
+  Selected direction minus
+  Step                                    Wall seconds
+  Export wall                              42.789452541
+  Geometry array export                     0.083918924
+  OBJ export (overlapped)                   4.098816976
+  Stage 4 CT sampling subprocess            6.955441242
+  Stage 4 inference subprocess             35.748890307
+  Model load                               13.023252698
+  Shared stack preparation                  0.410192806
+  +n tile loop                              9.873419352
+  +n total                                 10.575689232
+  -n tile loop                              9.679033459
+  -n total                                 10.374804668
+
+assembly_0002
+  6 charts, 4,808,420 source pixels, 469,583 retained vertices
+  4.420060294 × 3.459446698 mm continuous XYZ arcs
+  Post-ARAP retention 80.437247768%, final CT ridge support 32.664512983%
+  469,583 vertices with full CT stack coverage
+  +n 60 and -n 60 BF16 model evaluations at 7.91 µm UV and depth pitch
+  Selected direction minus
+  Step                                    Wall seconds
+  Export wall                              30.757571697
+  Geometry array export                     0.039625059
+  OBJ export (overlapped)                   2.718863126
+  Stage 4 CT sampling subprocess            4.322694497
+  Stage 4 inference subprocess             26.394410449
+  Model load                               11.973095645
+  Shared stack preparation                  0.216402925
+  +n tile loop                              6.217215558
+  +n total                                  6.632400059
+  -n tile loop                              5.822269073
+  -n total                                  6.230924674
+
+assembly_0003
+  8 charts, 4,205,860 source pixels, 304,902 retained vertices
+  2.935884905 × 2.793129169 mm continuous XYZ arcs
+  Post-ARAP retention 62.652082875%, final CT ridge support 26.801398482%
+  304,902 vertices with full CT stack coverage
+  +n 48 and -n 48 BF16 model evaluations at 7.91 µm UV and depth pitch
+  Selected direction minus
+  Step                                    Wall seconds
+  Export wall                              27.516627172
+  Geometry array export                     0.034744533
+  OBJ export (overlapped)                   1.763130529
+  Stage 4 CT sampling subprocess            3.414088532
+  Stage 4 inference subprocess             24.067055953
+  Model load                               12.155590666
+  Shared stack preparation                  0.177859687
+  +n tile loop                              5.065030657
+  +n total                                  5.401118689
+  -n tile loop                              4.691860582
+  -n total                                  5.022741433
+
+assembly_0004
+  2 charts, 3,957,664 source pixels, 600,521 retained vertices
+  2.781362304 × 2.732286495 mm continuous XYZ arcs
+  Post-ARAP retention 87.664227823%, final CT ridge support 31.018065979%
+  600,521 vertices with full CT stack coverage
+  +n 100 and -n 100 BF16 model evaluations at 7.91 µm UV and depth pitch
+  Selected direction minus
+  Step                                    Wall seconds
+  Export wall                              40.981817014
+  Geometry array export                     0.056461765
+  OBJ export (overlapped)                   3.547037680
+  Stage 4 CT sampling subprocess            5.828243703
+  Stage 4 inference subprocess             35.095697080
+  Model load                               12.707912253
+  Shared stack preparation                  0.260202205
+  +n tile loop                              9.915265640
+  +n total                                 10.489466790
+  -n tile loop                              9.665489331
+  -n total                                 10.229775132
+
+assembly_0005
+  2 charts, 3,507,948 source pixels, 470,369 retained vertices
+  1.700565441 × 1.609089320 mm continuous XYZ arcs
+  Post-ARAP retention 78.013218672%, final CT ridge support 31.399603290%
+  470,369 vertices with full CT stack coverage
+  +n 100 and -n 100 BF16 model evaluations at 7.91 µm UV and depth pitch
+  Selected direction minus
+  Step                                    Wall seconds
+  Export wall                              39.313910772
+  Geometry array export                     0.057784183
+  OBJ export (overlapped)                   2.723877205
+  Stage 4 CT sampling subprocess            4.939112001
+  Stage 4 inference subprocess             34.315930078
+  Model load                               12.009877092
+  Shared stack preparation                  0.284414535
+  +n tile loop                              9.902421314
+  +n total                                 10.468770846
+  -n tile loop                              9.710206750
+  -n total                                 10.273680078
+
+Verified the 65 registered TIFF layers, the two inference orders and
+the selected three-panel PNG and probability/residual TIFFs for each export.

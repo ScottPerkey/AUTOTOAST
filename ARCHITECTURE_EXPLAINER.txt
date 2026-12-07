@@ -1880,3 +1880,90 @@ Wall timings (mesh export and CT sampling can overlap)
   hn4_s0_final +n — 1925.472153884 s
   hn4_s0_final -n — 1862.305456169 s
   OBJ re-export with corrected scan header — 16.851333555 wall seconds
+
+PHerc0306B overlap depth alignment and post-ARAP ridge polish
+
+Stage 5 reconstructs the closest XYZ point on the matched triangle from
+each overlap hit. It accumulates the three-coordinate least-squares
+system for one signed normal displacement per chart. Each accepted
+overlap match contributes equally. The minimum-norm solve leaves
+unconstrained charts at their original depth. The fitted offsets are
+applied to the source vertices before deduplication and gridding.
+
+After the 8/4/2/1 ARAP solve and weld cleanup, Stage 5 uses the relaxed
+surface normals to search the local CT profile. It samples every half
+voxel and uses parabolic peak interpolation for sub-voxel precision.
+It averages nearby ridge offsets over a two-pixel Gaussian scale, so
+adjacent vertices can share evidence from the same ridge. It applies
+one quarter of the averaged shift. A half-strength four-neighbor
+Laplacian step adjusts the normal displacement in a two-pixel band
+around ownership boundaries. The combined correction
+is limited to 1.5 voxels. Geometry rollback and the final audit enforce
+the positive local Jacobian, spacing and shear requirements on the
+exported mask. The overlap fit reports residual RMS and the weld reports
+the normal-depth step at the 95th percentile of ownership edges.
+
+Stage 4 uses a 32-pixel stride for 64-pixel A-hn source tiles and
+normalizes the 2D Hann-weighted probabilities by accumulated per-pixel
+weight. A small weight floor supports exposed tile borders and coverage
+tiles. The model retains its trained 24-layer input and 256-pixel
+internal upsampling.
+
+Final offline verification on 2026-12-06
+
+The run used the command above with an open-file limit of 65,535,
+offline model settings and a network namespace without external
+connectivity. It consumed 99 certified charts from all 12 cached
+windows. The download count was zero and CT cache manifest checksums
+matched before and after the run.
+
+The 15-chart assembly exported 2,318 × 2,155 UV pixels at 8.64 µm/px.
+The UV extent is 20.018880 × 18.610560 mm between endpoint centers.
+Uninterrupted XYZ arcs measured 11.208224 × 13.397642 mm and cleanup
+retained 46.844711% of the projected mask. The final Jacobian was
+positive, spacing ranged from 0.451922 to 1.849977 voxels and the
+maximum absolute UV cosine was 0.349997. Direct CT ridge support was
+813,592/3,019,485 (26.944727%), up from 23.931485% in the prior export.
+
+The least-squares fit used 129,567 overlap matches. XYZ residual RMS
+changed from 0.568782 to 0.568257 voxels. Across the 1,730,368 ownership
+edges, the 95th-percentile normal step fell from 0.200802 to 0.098189
+voxels during polish, using the same post-ARAP normals for both
+measurements. Dark lines and marbled texture remain visible in the
+center CT plane.
+
+All 65 TIFF planes shared the certified UV dimensions and had full
+CT coverage on the valid mask. The two 6,954 × 2,155 panels and both
+finite probability maps verified. The +n pass used layers 20 through
+43 and the -n pass used layers 44 through 21 in descending order.
+The Hann-blended run used 3,445 tiles per polarity, including eight
+supplemental tiles. Mean absolute probability gradients at regular
+32-pixel grid boundaries were 0.937–0.986 times the interior gradients
+across both axes and polarities. The combined inference time was
+26 minutes and 54.913 seconds including subprocess startup and PNG
+export. The 3–4 minute target was unmet. The mask requires at least
+738 tiles even at zero overlap.
+
+Wall timings in seconds (mesh export and CT sampling can overlap)
+  Python compilation                           0.046286994
+  Stage 5 subprocess total                  1665.834292312
+  Stage 5 in-process total                   1665.335459254
+  Registration                                 7.554786037
+  Geometry through candidate selection        46.117897035
+  Polarity                                     0.000043429
+  Normal-depth solve                           0.000503376
+  Merge                                        1.806009553
+  Projection                                   2.066187623
+  HIP grid                                     0.064105597
+  Pre-ARAP CT snap                             6.849603475
+  ARAP and cleanup                            23.545994481
+  Post-ARAP ridge polish                       1.509283619
+  Ridge audit                                  1.306091839
+  Array export                                 0.084468024
+  Mesh export                                 16.484978867
+  CT sampling                                  4.216066304
+  Ink inference subprocess                   1614.912729899
+  Assembly export total                      1619.216671877
+  A-hn in-process total                      1608.496630394
+  hn4_s0_final +n                             801.593608752
+  hn4_s0_final -n                             801.563106426

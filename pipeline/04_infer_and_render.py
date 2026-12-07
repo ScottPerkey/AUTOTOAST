@@ -40,6 +40,7 @@ SLIDING_OFFSETS = np.arange(-34, 34)
 SURFACE_DEPTH = 65
 TILE_SIZE = 256
 TILE_STRIDE = 128
+AHN_TILE_STRIDE = 32
 TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
 BACKGROUND_SIGMA = 48
 TILE_BATCH_SIZE = 8
@@ -139,9 +140,13 @@ def surface_tiles(valid):
         (y, x) for y in tile_starts(h) for x in tile_starts(w)
         if valid[y:y + TILE_SIZE, x:x + TILE_SIZE].any()
     ]
-    hann = np.hanning(TILE_SIZE)
-    window = np.maximum(np.outer(hann, hann), 1e-4).astype(np.float32)
-    return tiles, window
+    return tiles, hann_window(TILE_SIZE)
+
+
+def hann_window(size):
+    hann = np.hanning(size)
+    # Keep positive weight along exposed borders and supplemental tiles.
+    return np.maximum(np.outer(hann, hann), 1e-4).astype(np.float32)
 
 
 def percentile_image(values, valid):
@@ -641,7 +646,6 @@ def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
     checkpoint = ROOT / "models/pherc0306b-ink-ahn"
     sys.path.insert(0, str(checkpoint / "code/v8in_loader"))
     from ink8um import InkDetector
-    from ink8um.inference import gkern
     from safetensors.torch import load_file
 
     seeds = (cfg["ahn_seed"],) if "ahn_seed" in cfg else range(3)
@@ -650,7 +654,7 @@ def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
     if not all(param == params[0] for param in params):
         raise ValueError("A-hn ensemble members disagree on the model configuration")
     model = InkDetector(**params[0]).eval().to("cuda")
-    size, stride, depth = model.tile_size, model.stride, model.in_depth
+    size, stride, depth = model.tile_size, AHN_TILE_STRIDE, model.in_depth
     center = len(layers) // 2
     # The claim uses 24 layers in stored order, centered as [-12, +11].
     # Reverse the full stack before slicing for the opposite normal.
@@ -659,8 +663,7 @@ def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
         (-1 if reverse_depth else 1, ""),)
     texture = masked_clahe(layers[center], valid)
     tiles, supplemental = ahn_tiles(valid & (layers[center] > 0), valid, size, stride)
-    blend = gkern(size, 3).astype(np.float32)
-    blend /= blend.max()
+    blend = hann_window(size)
     weight = np.zeros(valid.shape, np.float32)
     accumulated = [np.zeros_like(weight) for _ in orders]
     for y, x in tiles:
@@ -719,7 +722,7 @@ def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
                             layer_indices=(center + sign * relative_offsets).tolist()))
     atomic_json(folder / "04_report.json", dict(
         ct_only=True, checkpoint=str(checkpoint), ensemble=[member.name for member in members],
-        inference_pitch_um=pitch, tile_size=size, stride=stride, gaussian_sigma_extent=3,
+        inference_pitch_um=pitch, tile_size=size, stride=stride, blending="2D Hann",
         input_normalization="clip uint8 at 200, divide by 255, then model InstanceNorm3d",
         tiles_per_member_and_polarity=len(tiles), supplemental_tiles=supplemental,
         valid_pixels=int(valid.sum()), results=results, passes=passes, wall_seconds=perf_counter() - start,

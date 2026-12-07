@@ -36,6 +36,7 @@ MAX_ASSEMBLIES = 5
 MERGE_RADIUS = 1.5
 SUPPORT_RADIUS = 1.5
 RIDGE_SEARCH = 6.0
+POLISH_RADIUS = 1.5
 RIM = ndi.generate_binary_structure(2, 1)
 RIM[1, 1] = False
 
@@ -103,6 +104,18 @@ class Chart:
             normals[ids[usable]] = normal[usable] / length[usable, None]
             x[ids[usable]] = -1
         return normals
+
+    def surface_points(self, uv):
+        """Recover XYZ using the same diagonal as the HIP triangle matcher."""
+        x, y = uv.T
+        col = np.minimum(x.astype(np.intp), self.valid.shape[1] - 2)
+        row = np.minimum(y.astype(np.intp), self.valid.shape[0] - 2)
+        u, v = (x - col).astype(np.float32), (y - row).astype(np.float32)
+        # Zero-weight vertices can be outside the valid chart at a triangle rim.
+        points = np.stack((self.xyz[row, col], self.xyz[row + 1, col + 1],
+                           self.xyz[row + (v > u), col + (u > v)]), axis=1)
+        weights = np.column_stack((1 - np.maximum(u, v), np.minimum(u, v), np.abs(u - v)))
+        return np.einsum("ij,ijk->ik", weights, np.where(weights[..., None] > 0, points, 0))
 
 def load_charts(paths):
     folders = set()
@@ -267,18 +280,23 @@ def overlap_for_pair(a, b, hip, lo, hi):
         queries.append((xyz, normal, nearby, target, np.count_nonzero(nearby)))
     if sum(query[-1] for query in queries) < MIN_OVERLAP_MATCHES:
         return None
-    distances, alignments = [], []
+    distances, alignments, differences, normal_pairs = [], [], [], []
     # Both directions use the closest point on the actual triangles. A bound
     # on the tangent component excludes tangential extrapolation past a rim.
-    for xyz, normal, nearby, target, count in queries:
+    for direction, (xyz, normal, nearby, target, count) in enumerate(queries):
         if not count:
             continue
         result = hip.match_surface(target, np.ascontiguousarray(xyz[nearby], np.float32))
         hit = (result[:, 0] <= MAX_SURFACE_DISTANCE) & (result[:, 1] <= 0.75)
         pairs = result[hit]
         distances.append(pairs[:, 0])
+        query_normal = normal[nearby][hit]
         target_normal = target.tangent_normals(pairs[:, 2:4], pairs[:, 4:7])
-        alignments.append(np.clip(np.sum(normal[nearby][hit] * target_normal, axis=1), -1, 1))
+        alignments.append(np.clip(np.sum(query_normal * target_normal, axis=1), -1, 1))
+        delta = target.surface_points(pairs[:, 2:4]) - xyz[nearby][hit]
+        differences.append(-delta if direction else delta)
+        normal_pairs.append((target_normal, query_normal) if direction else
+                            (query_normal, target_normal))
 
     if sum(map(len, distances)) < MIN_OVERLAP_MATCHES:
         return None
@@ -293,7 +311,15 @@ def overlap_for_pair(a, b, hip, lo, hi):
         return None
     distance = float(np.median(distances[matches]))
     signed_alignment = float(dots[matches].mean())
+    na, nb = (np.concatenate(normals)[matches] for normals in zip(*normal_pairs))
+    delta = np.concatenate(differences)[matches].ravel().astype(np.float64)
+    # Each correspondence contributes three rows to the two-column system.
+    # Store its normal equations so registration need not return point clouds.
+    design = np.column_stack((-na.ravel(), nb.ravel())).astype(np.float64)
+    gram = design.T @ design
+    rhs = -(design.T @ delta)
     return dict(matches=count, median_distance_voxels=distance,
+                depth_fit=dict(gram=gram.tolist(), rhs=rhs.tolist(), squared_error=float(delta @ delta)),
                 mean_normal_alignment=abs(signed_alignment),
                 mean_signed_normal_alignment=signed_alignment, normal_polarity=polarity,
                 cross_z=a.z_bounds is not None and b.z_bounds is not None
@@ -365,7 +391,7 @@ def crop_region(valid):
     return np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
 
 
-def snap_composite(chart, normals, cfg, cache, hip):
+def snap_composite(chart, normals, cfg, cache, hip, *, radius=RIDGE_SEARCH, seam_band=None):
     """Search the cached CT profile along each composite vertex's unit normal."""
     geometry = module("03_expand_and_certify")
     usable = (chart.valid & geometry.G.in_bounds(chart.xyz, cfg)
@@ -375,15 +401,40 @@ def snap_composite(chart, normals, cfg, cache, hip):
     xyz = np.ascontiguousarray(chart.xyz[usable], np.float32)
     reference = np.ascontiguousarray(normals[usable], np.float32)
     flags = np.ascontiguousarray(1 + original_bad[usable], np.uint8)
+    if seam_band is not None:
+        flags.fill(2)
     shifts = np.empty(len(xyz), np.float32)
     if len(shifts):
         p, i = C.c_void_p, C.c_int
         project = cache.lib.sheet_composite_shifts
         project.argtypes = [p, p, p, p, i, i, p]
         cache.loader.check(project(cache.handle, ptr(xyz), ptr(reference), ptr(flags),
-                                   len(shifts), int(2 * RIDGE_SEARCH), ptr(shifts)))
+                                   len(shifts), int(2 * radius), ptr(shifts)))
+    if seam_band is not None:
+        # Average nearby ridge offsets before applying them. Independent ridge
+        # choices on adjacent vertices can reintroduce a normal-depth step.
+        field = np.zeros_like(chart.valid, dtype=np.float32)
+        found = np.zeros_like(chart.valid, dtype=np.float32)
+        field[usable] = np.nan_to_num(shifts, nan=0)
+        found[usable] = np.isfinite(shifts)
+        weight = ndi.gaussian_filter(found, 2, mode="constant")[usable]
+        shifts = ndi.gaussian_filter(field, 2, mode="constant")[usable] / np.maximum(weight, 0.35)
+        shifts *= 0.25
+        # One damped four-neighbor Laplacian step on the proposed surface.
+        proposed = original.copy()
+        proposed[usable] = xyz + shifts[:, None] * reference
+        band = seam_band & usable & (ndi.convolve(chart.valid.astype(np.uint8), RIM, mode="constant") == 4)
+        y, x = np.nonzero(band)
+        center = proposed[y, x]
+        laplacian = ((proposed[y - 1, x] - center) + (proposed[y + 1, x] - center)
+                     + (proposed[y, x - 1] - center) + (proposed[y, x + 1] - center)) * 0.25
+        correction = np.zeros_like(chart.valid, dtype=np.float32)
+        correction[y, x] = 0.5 * np.einsum("ij,ij->i", laplacian, normals[y, x])
+        smooth = band[usable]
+        shifts[smooth] += correction[usable][smooth]
+        np.clip(shifts, -radius, radius, out=shifts)
     rows, cols = np.nonzero(usable)
-    hit = np.flatnonzero(np.isfinite(shifts))
+    hit = np.flatnonzero(np.isfinite(shifts) & (shifts != 0))
     snapped = xyz[hit] + shifts[hit, None] * reference[hit]
     inside = geometry.G.in_bounds(snapped, cfg)
     chart.xyz[rows[hit[inside]], cols[hit[inside]]] = snapped[inside]
@@ -759,14 +810,43 @@ def component_polarities(group, edges):
     return signs, accepted, conflicts
 
 
-def merge_component(group, charts, signs, edges, hip):
+def align_normal_depths(group, edges, signs):
+    """Solve the joint XYZ least squares in a common normal polarity."""
+    indices = {chart: index for index, chart in enumerate(group)}
+    gram = np.zeros((len(group), len(group)))
+    rhs = np.zeros(len(group))
+    squared_error, matches = 0.0, 0
+    for i, j, evidence in edges:
+        if "depth_fit" not in evidence:
+            continue
+        ids = [indices[i], indices[j]]
+        polarity = np.array([signs[i], signs[j]])
+        fit = evidence["depth_fit"]
+        gram[np.ix_(ids, ids)] += np.asarray(fit["gram"]) * np.outer(polarity, polarity)
+        rhs[ids] += np.asarray(fit["rhs"]) * polarity
+        squared_error += fit["squared_error"]
+        matches += evidence["matches"]
+    # The pseudoinverse takes the minimum-norm solution for parallel normals
+    # and leaves charts without overlap constraints at their original depth.
+    offsets = np.linalg.lstsq(gram, rhs, rcond=1e-10)[0]
+    stats = dict(matches=matches)
+    if matches:
+        remaining = squared_error + offsets @ gram @ offsets - 2 * offsets @ rhs
+        stats.update(rms_before_voxels=float(np.sqrt(squared_error / matches)),
+                     rms_after_voxels=float(np.sqrt(max(0, remaining) / matches)))
+    return dict(zip(group, offsets)), stats
+
+
+def merge_component(group, charts, signs, edges, offsets, hip):
     """Keep the most interior sample in each cross-chart XYZ neighborhood."""
     clouds, normals, clearance = [], [], []
     for i in group:
         chart = charts[i]
-        clouds.append(chart.xyz[chart.valid])
+        points = chart.xyz[chart.valid]
         ids = np.flatnonzero(chart.valid).astype(np.int32)
-        normals.append(hip.vertex_normals(chart, ids) * signs[i])
+        normal = hip.vertex_normals(chart, ids) * signs[i]
+        clouds.append(points + np.float32(offsets[i]) * normal)
+        normals.append(normal)
         if len(group) > 1:
             distance = ndi.distance_transform_edt(np.pad(chart.valid, 1))[1:-1, 1:-1]
             # Squared EDT distances are integers. Preserve exact clearance ties.
@@ -783,7 +863,8 @@ def merge_component(group, charts, signs, edges, hip):
         retained = np.ones(len(xyz), bool)
     keep = np.split(retained, starts)
     placements = [
-        dict(patch=charts[i].name, normal_polarity=signs[i], source_samples=len(mask),
+        dict(patch=charts[i].name, normal_polarity=signs[i],
+             normal_depth_offset_voxels=float(offsets[i]), source_samples=len(mask),
              merged_samples=int(mask.sum()))
         for i, mask in zip(group, keep)
     ]
@@ -792,14 +873,16 @@ def merge_component(group, charts, signs, edges, hip):
         if i not in signs or j not in signs or "joins" not in evidence:
             continue
         a, b, na, nb = evidence["joins"]
+        first, last = na * signs[i], nb * signs[j]
+        a = a + np.float32(offsets[i]) * first
+        b = b + np.float32(offsets[j]) * last
         # Add interior support at no more than one native voxel per step.
         # Synthetic support carries no source ownership.
         intervals = np.ceil(np.linalg.norm(b - a, axis=1)).astype(np.intp)
         step, pair = np.nonzero(np.arange(1, int(MAX_GAP))[:, None] < intervals)
         weights = ((step + 1) / intervals[pair]).astype(np.float32)[:, None]
         points = a[pair] + weights * (b[pair] - a[pair])
-        first, last = na[pair] * signs[i], nb[pair] * signs[j]
-        normals = first + weights * (last - first)
+        normals = first[pair] + weights * (last[pair] - first[pair])
         bridges.append((points, normals))
     if bridges:
         xyz = np.concatenate([xyz, *(points for points, _ in bridges)])
@@ -885,19 +968,49 @@ def grid_surface(xyz, normals, owners, hip, voxel_mm, *, target_size=(0, 0)):
     )
 
 
-def ownership_steps(chart, owner):
+def ownership_steps(chart, owner, normals=None, seam=None):
     """Measure spacing across source labels on the shared XYZ field."""
     steps = []
-    for xyz, valid, labels in ((chart.xyz, chart.valid, owner),
-                               (chart.xyz.swapaxes(0, 1), chart.valid.T, owner.T)):
-        edges = (valid[:, :-1] & valid[:, 1:] & (labels[:, :-1] >= 0)
-                 & (labels[:, 1:] >= 0) & (labels[:, :-1] != labels[:, 1:]))
-        steps.append(np.linalg.norm(xyz[:, 1:][edges] - xyz[:, :-1][edges], axis=1))
+    depth = []
+    for axis in (0, 1):
+        xyz, valid, labels = (np.swapaxes(array, 0, axis) for array in (chart.xyz, chart.valid, owner))
+        edges = valid[:, :-1] & valid[:, 1:] & (labels[:, :-1] != labels[:, 1:])
+        edges &= (labels[:, :-1] >= 0) & (labels[:, 1:] >= 0)
+        delta = xyz[:, 1:][edges] - xyz[:, :-1][edges]
+        steps.append(np.linalg.norm(delta, axis=1))
+        if seam is not None:
+            boundary = np.swapaxes(seam, 0, axis)
+            boundary[:, :-1] |= edges
+            boundary[:, 1:] |= edges
+        if normals is not None:
+            normal = np.swapaxes(normals, 0, axis)
+            normal = normal[:, :-1][edges] + normal[:, 1:][edges]
+            unit = normal / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-8)
+            depth.append(np.abs(np.einsum("ij,ij->i", delta, unit)))
     steps = np.concatenate(steps)
     if not len(steps):
         return dict(edges=0)
-    return dict(edges=len(steps), median_voxels=float(np.median(steps)),
-                p95_voxels=float(np.percentile(steps, 95)), maximum_voxels=float(steps.max()))
+    stats = dict(edges=len(steps), median_voxels=float(np.median(steps)),
+                 p95_voxels=float(np.percentile(steps, 95)), maximum_voxels=float(steps.max()))
+    if depth:
+        stats["normal_step_p95_voxels"] = float(np.percentile(np.concatenate(depth), 95))
+    return stats
+
+
+def polish_welded(chart, normals, owner, cfg, cache, hip):
+    seam = np.zeros_like(chart.valid)
+    before = ownership_steps(chart, owner, normals, seam)
+    band = ndi.binary_dilation(seam, iterations=2)
+    candidate = Chart(chart.xyz.copy(), chart.valid, chart.name)
+    moved = snap_composite(candidate, normals, cfg, cache, hip, radius=POLISH_RADIUS, seam_band=band)
+    metrics = audit(candidate, hip.uv_pitch)
+    if metrics is None or metrics["maximum_abs_uv_cosine"] > MAX_UV_COSINE:
+        candidate, metrics, moved = chart, {}, 0
+    return candidate, metrics, dict(
+        accepted_vertices=moved, search_radius_voxels=POLISH_RADIUS,
+        seam_band_vertices=int((band & chart.valid).sum()), before=before,
+        after=ownership_steps(candidate, owner, normals),
+    )
 
 
 def main():
@@ -1013,7 +1126,12 @@ def main():
             timings = diagnostic["wall_seconds_by_phase"] = dict(polarity=perf_counter() - phase_start)
             print(f"Dropped {len(conflicts)} conflicting cycle edges", flush=True)
             phase_start = perf_counter()
-            xyz, cloud_normals, sources, placements = merge_component(group, charts, signs, accepted, hip)
+            offsets, diagnostic["normal_depth_alignment"] = align_normal_depths(group, accepted, signs)
+            timings["normal_depth_alignment"] = perf_counter() - phase_start
+            phase_start = perf_counter()
+            xyz, cloud_normals, sources, placements = merge_component(
+                group, charts, signs, accepted, offsets, hip,
+            )
             timings["merge"] = perf_counter() - phase_start
             print(f"Merged {len(xyz)} samples in {timings['merge']:.9f} s", flush=True)
             chart, normals, owner, origin, parameterization, grid_timings = grid_surface(
@@ -1046,6 +1164,17 @@ def main():
                     )
                 finally:
                     timings["arap_and_cleanup"] = perf_counter() - phase_start
+                if len(group) > 1:
+                    phase_start = perf_counter()
+                    region = crop_region(chart.valid)
+                    chart = Chart(np.ascontiguousarray(chart.xyz[region]), chart.valid[region], chart.name)
+                    owner, normals = owner[region], normals[region]
+                    polish_normals = hip.vertex_normals(chart)
+                    chart, polished, diagnostic["post_arap_ridge_polish"] = polish_welded(
+                        chart, polish_normals, owner, cfg, cache, hip,
+                    )
+                    metrics.update(polished)
+                    timings["post_arap_ridge_polish"] = perf_counter() - phase_start
             region = crop_region(chart.valid)
             chart = Chart(chart.xyz[region], chart.valid[region], chart.name)
             if len(group) > 1:

@@ -1073,7 +1073,7 @@ def main():
                         help="Orient the welded surface in a tifxyz carrier's UV frame")
     parser.add_argument("--flip-reference-v", action="store_true",
                         help="Reverse the reference's display rows while preserving normal polarity")
-    parser.add_argument("--skip-ink-inference", action="store_true",
+    parser.add_argument("--skip-ink-inference", "--skip-inference", action="store_true",
                         help="Export the mesh and sampled stack for a separate Stage 4 run")
     args = parser.parse_args()
     ensure_environment()

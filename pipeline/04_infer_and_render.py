@@ -876,6 +876,31 @@ def trace_polarity(layers, sign, model, villa, torch, size=128, stride=64):
     return output.astype(np.float16)
 
 
+def trace_depth_projection(layers, model, villa, torch, size=256, stride=128):
+    """Max-project recto TRACE predictions from five centered 17-slice windows."""
+    depth, height, width = layers.shape
+    center = depth // 2
+    output = np.zeros((height, width), np.float16)
+    for top in range(0, height, 1400):
+        bottom = min(top + 1400, height)
+        lo, hi = max(0, top - 192), min(height, bottom + 192)
+        if not layers[center, lo:hi].any():
+            continue
+        projections = []
+        for delta in range(-2, 3):
+            indices = center + delta + np.arange(-8, 9)
+            window = layers[indices, lo:hi]
+            print(f"TRACE +1: rows {top}..{bottom - 1}, window {indices[0]}..{indices[-1]}",
+                  flush=True)
+            views = [trace_view(np.rot90(window, rotation, axes=(1, 2)), model, villa,
+                                torch, size, stride) for rotation in (0, 1)]
+            restored = (views[0].astype(np.float32)
+                        + np.rot90(views[1], -1).astype(np.float32)) / 510
+            projections.append(restored[top - lo:bottom - lo])
+        output[top:bottom] = np.maximum.reduce(projections)
+    return output
+
+
 def ink_greyscale(values, valid):
     low, high = np.percentile(values[valid].astype(np.float32), [50, 99.9])
     image = np.full(valid.shape, 255, np.uint8)
@@ -932,7 +957,8 @@ def trace_depth_sharpen(folder, torch):
 
 
 def render_trace_product(folder, layers, texture, valid, support, orders, maps, ahn,
-                         common, first, start, trace_model, torch, *, recto_only=False):
+                         common, first, start, trace_model, torch, *, recto_only=False,
+                         matched_claim=False):
     checkpoint, villa, model = trace_model
     model.to("cuda")
     layers = np.stack(layers)
@@ -943,11 +969,43 @@ def render_trace_product(folder, layers, texture, valid, support, orders, maps, 
     trace_start = perf_counter()
     size, stride = (PRODUCT_RECTO_TILE, PRODUCT_RECTO_STRIDE) if recto_only else (128, 64)
     for (sign, suffix), ahn_mean in zip(orders, maps):
-        trace = trace_polarity(layers, sign, model, villa, torch, size, stride)
+        if matched_claim:
+            if ahn_mean.shape != valid.shape or layers.shape[1:] != valid.shape:
+                raise ValueError("Matched TRACE/A-hn requires identical surface grid shapes")
+            trace = trace_depth_projection(layers, model, villa, torch, size, stride)
+        else:
+            trace = trace_polarity(layers, sign, model, villa, torch, size, stride)
         trace[~valid] = 0
         ahn_mean[~valid] = 0
         product = (trace.astype(np.float32) * ahn_mean).astype(np.float16)
         grey, limits = ink_greyscale(product, valid)
+        if matched_claim:
+            rect = (250, 415, 4648, 1521)
+            x0, y0, x1, y1 = rect
+            if x1 > valid.shape[1] or y1 > valid.shape[0]:
+                raise ValueError(f"Claim box {rect} is outside matched grid {valid.shape[::-1]}")
+            crop = np.s_[y0:y1, x0:x1]
+            crop_valid = valid[crop]
+            trace_grey, trace_limits = ink_greyscale(trace[crop], crop_valid)
+            product_grey, limits = ink_greyscale(product[crop], crop_valid)
+            trace_path = folder / "claim_box_trace_only.png"
+            product_path = folder / "claim_box_product_matched.png"
+            for path, image in ((trace_path, trace_grey), (product_path, product_grey)):
+                if not cv2.imwrite(str(path), image):
+                    raise OSError(f"Could not save matched claim crop: {path}")
+            for name, values in (("trace_probability_plus.tif", trace),
+                                 ("ahn_mean_probability_plus.tif", ahn_mean),
+                                 ("product_probability_plus.tif", product)):
+                tifffile.imwrite(folder / name, values.astype(np.float32))
+            atomic_json(folder / "04_matched_claim_report.json", dict(
+                **common, grid_shape=list(valid.shape), depth_offsets=list(range(-2, 3)),
+                trace_window_depth=17, ahn_checkpoint="hn4_s0_final", polarity=1,
+                tile_size=256, stride=128, autocast_dtype="bfloat16",
+                claim_box=list(rect), trace_stretch_p50_p999=trace_limits,
+                product_stretch_p50_p999=limits, zero_resizing=True,
+                outputs=[str(trace_path), str(product_path)],
+            ))
+            continue
         ink = folder / f"ink_product{suffix}.png"
         panels = folder / f"three_panel_product{suffix}.png"
         for path, image in ((ink, grey), (panels, np.concatenate(
@@ -986,7 +1044,7 @@ def load_s1(torch):
 
 
 def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compare, product,
-                     recto_only=False):
+                     recto_only=False, matched_claim=False):
     start = perf_counter()
     pitch = native_pitch_um(cfg)
     sampling = json.loads((folder / "sampling_report.json").read_text())
@@ -1004,7 +1062,8 @@ def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compar
     from ink8um.inference import gkern
     from safetensors.torch import load_file
 
-    seeds = (cfg["ahn_seed"],) if "ahn_seed" in cfg and not product else range(3)
+    seeds = ((0,) if matched_claim else
+             (cfg["ahn_seed"],) if "ahn_seed" in cfg and not product else range(3))
     members = [checkpoint / "checkpoints" / f"hn4_s{seed}_final" for seed in seeds]
     params = [json.loads((member / "config.json").read_text()) for member in members]
     if not all(param == params[0] for param in params):
@@ -1050,7 +1109,8 @@ def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compar
             run["layer_indices"] = [first + index for index in run["layer_indices"]]
         del load_member, model
         render_trace_product(folder, product_layers, texture, valid, support, orders, maps, ahn,
-                             common, first, start, trace_model, torch, recto_only=recto_only)
+                             common, first, start, trace_model, torch, recto_only=recto_only,
+                             matched_claim=matched_claim)
         return
     if compare:
         ahn_orders = ((1, "_ahn_plus"), (-1, "_ahn_minus"))
@@ -1109,8 +1169,10 @@ def main():
                           help="Render the PHerc. 0306B +n product on 256-pixel tiles")
     polarity.add_argument("--trace-depth-sharpen", action="store_true",
                           help="Max-project TRACE v3B windows centered at depths -3..+3 and multiply by saved A-hn")
+    polarity.add_argument("--matched-claim-product", action="store_true",
+                          help="Run +n TRACE v3B and hn4_s0_final on one grid and save matched claim crops")
     args = parser.parse_args()
-    product = args.ink_product or args.ink_product_recto
+    product = args.ink_product or args.ink_product_recto or args.matched_claim_product
     if (args.reverse_depth or args.dual_polarity or args.compare_ink_models or product or args.trace_depth_sharpen) and (not args.assembly or args.sample_only):
         parser.error("Depth-order options require assembly inference")
     if args.output_dir is None and (args.sample_only or not args.assembly):
@@ -1149,7 +1211,9 @@ def main():
                 return
             infer_pherc0306b(args.assembly, cfg, torch, dual_polarity=args.dual_polarity,
                              reverse_depth=args.reverse_depth, compare=args.compare_ink_models,
-                             product=product, recto_only=args.ink_product_recto)
+                             product=product,
+                             recto_only=args.ink_product_recto or args.matched_claim_product,
+                             matched_claim=args.matched_claim_product)
             return
         if args.compare_ink_models or product:
             parser.error("The requested ink mode requires a PHerc. 0306B assembly")

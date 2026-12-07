@@ -47,6 +47,9 @@ TILE_SIZE = 256
 TILE_STRIDE = 128
 INK_COMPARISON_STRIDE = 160
 TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
+PRODUCT_RECTO_TILE = 256
+PRODUCT_RECTO_STRIDE = 128
+PRODUCT_RECTO_TTA = tuple((rotation, flip) for rotation in range(4) for flip in (False, True))
 BACKGROUND_SIGMA = 48
 TILE_BATCH_SIZE = 8
 INTACT_PERCENTILE = 35
@@ -645,7 +648,7 @@ def native_ink_tiles(coverage, valid, size, stride, *, extend_edges=True):
 def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_name,
                      comparison, checkpoint, members, load_member, forward, size, stride,
                      depth, clip_max, blend, blending, normalization, reverse_before_slicing,
-                     batch_size, autocast_dtype, product=False):
+                     batch_size, autocast_dtype, product=False, recto_only=False):
     start = perf_counter()
     center = len(layers) // 2
     relative_offsets = np.arange(depth) - depth // 2
@@ -653,7 +656,7 @@ def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_nam
     descending = center - relative_offsets if reverse_before_slicing else ascending[::-1]
     layer_indices = {1: ascending, -1: descending}
     tiles, supplemental = native_ink_tiles(
-        valid & (layers[center] > 0), valid, size, stride, extend_edges=not product,
+        valid & (layers[center] > 0), valid, size, stride, extend_edges=not product or recto_only,
     )
     if not tiles:
         raise ValueError(f"{model_name}: no tiles have at least 25% CT coverage")
@@ -666,15 +669,25 @@ def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_nam
 
     def predict(inputs):
         with torch.inference_mode(), torch.autocast("cuda", dtype=autocast_dtype):
-            logits = forward(inputs.float().mul_(1 / 255.0))
-            if logits.ndim != 4 or logits.shape[:2] != (len(inputs), 1):
-                raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
-            probabilities = logits.float().sigmoid()
-            if probabilities.shape[-2:] != (size, size):
-                probabilities = torch.nn.functional.interpolate(
-                    probabilities, size=(size, size), mode="bilinear", align_corners=False,
-                )
-            return probabilities[:, 0].cpu().numpy()
+            image = inputs.float().mul_(1 / 255.0)
+            transforms = PRODUCT_RECTO_TTA if recto_only else ((0, False),)
+            total = 0
+            for rotation, flip in transforms:
+                view = image.rot90(rotation, (-2, -1)) if rotation else image
+                logits = forward(view.flip((-1,)) if flip else view)
+                if logits.ndim != 4 or logits.shape[:2] != (len(inputs), 1):
+                    raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
+                probabilities = logits.float().sigmoid()
+                if probabilities.shape[-2:] != (size, size):
+                    probabilities = torch.nn.functional.interpolate(
+                        probabilities, size=(size, size), mode="bilinear", align_corners=False,
+                    )
+                if flip:
+                    probabilities = probabilities.flip((-1,))
+                if rotation:
+                    probabilities = probabilities.rot90(-rotation, (-2, -1))
+                total = total + probabilities
+            return (total / len(transforms))[:, 0].cpu().numpy()
 
     passes = []
     results = []
@@ -718,6 +731,8 @@ def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_nam
         tiles_per_member_and_polarity=len(tiles), supplemental_tiles=supplemental, passes=passes,
         wall_seconds=perf_counter() - start,
     )
+    if recto_only:
+        metadata["tta_views"] = len(PRODUCT_RECTO_TTA)
     if product:
         if any(not np.isfinite(total).all() for total in accumulated):
             raise RuntimeError("A-hn prediction contains nonfinite values")
@@ -791,13 +806,12 @@ def trace_normalize(inputs, torch):
     return ((values.clamp(lo[:, None], hi[:, None]) - median) / scale[:, None]).reshape_as(inputs)
 
 
-def trace_view(window, model, villa, torch):
+def trace_view(window, model, villa, torch, size=128, stride=64):
     """One villa grid orientation, with mirror4 averaging before the uint8 stitch."""
-    size = 128
     h, w = window.shape[-2:]
     nonempty = window.any(axis=0)
     blocks = [(b.y0, b.x0, b.valid_h, b.valid_w)
-              for b in villa.iter_blocks((h, w), size, 64, None, (1, 1))
+              for b in villa.iter_blocks((h, w), size, stride, None, (1, 1))
               if nonempty[b.y0:b.y0 + b.valid_h, b.x0:b.x0 + b.valid_w].any()]
     blend = villa.compute_importance_map_2d(patch_size=(size, size), mode="hann").numpy()
     total = np.zeros((h, w), np.float32)
@@ -835,7 +849,7 @@ def trace_view(window, model, villa, torch):
     return (np.clip(total, 0, 1) * 255).astype(np.uint8)
 
 
-def trace_polarity(layers, sign, model, villa, torch):
+def trace_polarity(layers, sign, model, villa, torch, size=128, stride=64):
     """Average the reference row bands, depth windows, and two mirror4 grids."""
     depth, height, width = layers.shape
     center = depth // 2
@@ -853,7 +867,8 @@ def trace_polarity(layers, sign, model, villa, torch):
                   flush=True)
             views = []
             for rotation in (0, 1):
-                view = trace_view(np.rot90(window, rotation, axes=(1, 2)), model, villa, torch)
+                view = trace_view(np.rot90(window, rotation, axes=(1, 2)), model, villa, torch,
+                                  size, stride)
                 restored = np.rot90(view, -rotation)[top - lo:bottom - lo]
                 views.append(restored.astype(np.float32) / 255)
             depth_maps.append((views[0] + views[1]) / 2)
@@ -871,7 +886,7 @@ def ink_greyscale(values, valid):
 
 
 def render_trace_product(folder, layers, texture, valid, support, orders, maps, ahn,
-                         common, first, start, trace_model, torch):
+                         common, first, start, trace_model, torch, *, recto_only=False):
     checkpoint, villa, model = trace_model
     model.to("cuda")
     layers = np.stack(layers)
@@ -880,8 +895,9 @@ def render_trace_product(folder, layers, texture, valid, support, orders, maps, 
         raise ValueError("No valid CT pixels have A-hn tile coverage")
     results = []
     trace_start = perf_counter()
+    size, stride = (PRODUCT_RECTO_TILE, PRODUCT_RECTO_STRIDE) if recto_only else (128, 64)
     for (sign, suffix), ahn_mean in zip(orders, maps):
-        trace = trace_polarity(layers, sign, model, villa, torch)
+        trace = trace_polarity(layers, sign, model, villa, torch, size, stride)
         trace[~valid] = 0
         ahn_mean[~valid] = 0
         product = (trace.astype(np.float32) * ahn_mean).astype(np.float16)
@@ -904,7 +920,7 @@ def render_trace_product(folder, layers, texture, valid, support, orders, maps, 
         **common, surface_layers=[first, first + PRODUCT_DEPTH - 1], normal_offsets=[-20, 20],
         tone_pixels=int(valid.sum()), ahn=ahn, trace=dict(
             checkpoint=str(checkpoint), source=TRACE_URL, sha256=TRACE_SHA256,
-            tile_size=128, stride=64, layer_window_depth=17, center_offsets=[-1, 0, 1],
+            tile_size=size, stride=stride, layer_window_depth=17, center_offsets=[-1, 0, 1],
             preprocessing="Villa p1/p99 clipping and median/MAD scaling", autocast_dtype="bfloat16",
             blending="Hann", tta_views=8, row_band=1400, row_context=192,
             wall_seconds=perf_counter() - trace_start,
@@ -923,7 +939,8 @@ def load_s1(torch):
     return checkpoint, model
 
 
-def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compare, product):
+def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compare, product,
+                     recto_only=False):
     start = perf_counter()
     pitch = native_pitch_um(cfg)
     sampling = json.loads((folder / "sampling_report.json").read_text())
@@ -953,8 +970,8 @@ def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compar
 
     # The published 64-pixel source tile is expanded to 256 pixels inside the model.
     # Wide comparison tiles keep that internal grid and change the source field of view.
-    size = model.input_upsample_hw if compare else model.tile_size
-    stride = INK_COMPARISON_STRIDE if compare else model.stride
+    size = PRODUCT_RECTO_TILE if recto_only else model.input_upsample_hw if compare else model.tile_size
+    stride = PRODUCT_RECTO_STRIDE if recto_only else INK_COMPARISON_STRIDE if compare else model.stride
     gaussian = gkern(size, nsig=3)
     common = dict(ct_only=True, inference_pitch_um=pitch, valid_pixels=int(valid.sum()),
                   gpu_architecture=torch.cuda.get_device_properties(0).gcnArchName)
@@ -963,6 +980,8 @@ def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compar
         first = (SURFACE_DEPTH - PRODUCT_DEPTH) // 2
         product_layers = layers[first:first + PRODUCT_DEPTH]
         orders = ((1, "_plus"), (-1, "_minus"))
+        if recto_only:
+            orders = orders[:1]
         # Channels-last uses the ROCm convolution kernels for the 3D backbone.
         for parameter in model.parameters():
             if parameter.ndim == 5:
@@ -976,7 +995,8 @@ def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compar
             size=size, stride=stride, depth=model.in_depth, clip_max=model.clip_max,
             blend=(gaussian / gaussian.max()).astype(np.float32), blending="±3σ Gaussian",
             normalization="clip uint8 at 200, divide by 255, then model InstanceNorm3d",
-            reverse_before_slicing=True, batch_size=4, autocast_dtype=torch.bfloat16, product=True,
+            reverse_before_slicing=True, batch_size=4, autocast_dtype=torch.bfloat16,
+            product=True, recto_only=recto_only,
         )
         ahn["model_input_shape"] = [model.input_upsample_depth, model.input_upsample_hw,
                                     model.input_upsample_hw]
@@ -984,7 +1004,7 @@ def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compar
             run["layer_indices"] = [first + index for index in run["layer_indices"]]
         del load_member, model
         render_trace_product(folder, product_layers, texture, valid, support, orders, maps, ahn,
-                             common, first, start, trace_model, torch)
+                             common, first, start, trace_model, torch, recto_only=recto_only)
         return
     if compare:
         ahn_orders = ((1, "_ahn_plus"), (-1, "_ahn_minus"))
@@ -1039,8 +1059,11 @@ def main():
                           help="Compare both checkpoints and depth orders on 256-pixel PHerc. 0306B tiles")
     polarity.add_argument("--ink-product", action="store_true",
                           help="Render TRACE v3B × three-seed A-hn in both PHerc. 0306B depth orders")
+    polarity.add_argument("--ink-product-recto", action="store_true",
+                          help="Render the PHerc. 0306B +n product on 256-pixel tiles")
     args = parser.parse_args()
-    if (args.reverse_depth or args.dual_polarity or args.compare_ink_models or args.ink_product) and (not args.assembly or args.sample_only):
+    product = args.ink_product or args.ink_product_recto
+    if (args.reverse_depth or args.dual_polarity or args.compare_ink_models or product) and (not args.assembly or args.sample_only):
         parser.error("Depth-order options require assembly inference")
     if args.output_dir is None and (args.sample_only or not args.assembly):
         parser.error("--output-dir is required for sampling or patch inference")
@@ -1075,9 +1098,9 @@ def main():
         if is_pherc0306b(cfg):
             infer_pherc0306b(args.assembly, cfg, torch, dual_polarity=args.dual_polarity,
                              reverse_depth=args.reverse_depth, compare=args.compare_ink_models,
-                             product=args.ink_product)
+                             product=product, recto_only=args.ink_product_recto)
             return
-        if args.compare_ink_models or args.ink_product:
+        if args.compare_ink_models or product:
             parser.error("The requested ink mode requires a PHerc. 0306B assembly")
 
     checkpoint, model = load_s1(torch)

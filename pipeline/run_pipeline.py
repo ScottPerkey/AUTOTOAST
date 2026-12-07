@@ -351,8 +351,15 @@ def main():
                         help="Require this fraction of final vertices to pass native CT ridge verification")
     parser.add_argument("--min-mask-retention", type=float,
                         help="Minimum fraction of chart pixels retained during Stage 5 cleanup")
-    parser.add_argument("--ink-product", action=argparse.BooleanOptionalAction, default=None,
-                        help="Run TRACE v3B × three-seed A-hn on the PHerc. 0306B assembly")
+    ink_mode = parser.add_mutually_exclusive_group()
+    ink_mode.add_argument("--ink-product", action=argparse.BooleanOptionalAction, default=None,
+                          help="Run TRACE v3B × three-seed A-hn in both PHerc. 0306B depth orders")
+    ink_mode.add_argument("--ink-product-recto", action="store_true",
+                          help="Run the PHerc. 0306B +n product on 256-pixel tiles")
+    parser.add_argument("--reference-uv", type=Path,
+                        help="Orient Stage 5 in a tifxyz carrier's UV frame")
+    parser.add_argument("--flip-reference-v", action=argparse.BooleanOptionalAction, default=None,
+                        help="Reverse the reference's display rows while preserving normal polarity")
     parser.add_argument("--target-slab", action="store_true",
                         help="Use a 2 × 2 × 4 grid in the lower 9.83 mm of the selected scout cube")
     parser.add_argument("--seed-z", type=int)
@@ -538,11 +545,25 @@ def main():
         if not 0 <= args.min_mask_retention <= 1:
             parser.error("--min-mask-retention must be in [0, 1]")
         config["min_mask_retention"] = args.min_mask_retention
-    ink_product = args.ink_product if args.ink_product is not None else (prior or {}).get("ink_product")
+    recto_only = args.ink_product_recto or (
+        args.ink_product is None and (prior or {}).get("ink_product_recto", False)
+    )
+    ink_product = recto_only or (args.ink_product if args.ink_product is not None
+                                else (prior or {}).get("ink_product"))
     if ink_product:
         if not is_pherc0306b(config):
             parser.error("--ink-product requires PHerc. 0306B")
         config["ink_product"] = True
+    if recto_only:
+        config["ink_product_recto"] = True
+    reference_uv = args.reference_uv or (prior or {}).get("reference_uv")
+    flip_reference_v = (args.flip_reference_v if args.flip_reference_v is not None
+                        else (prior or {}).get("flip_reference_v", False))
+    if flip_reference_v and not reference_uv:
+        parser.error("--flip-reference-v requires --reference-uv")
+    if reference_uv:
+        config["reference_uv"] = str(Path(reference_uv).resolve())
+        config["flip_reference_v"] = flip_reference_v
     if is_pherc0306b(config) and 4 in stages:
         parser.error("PHerc0306B ink inference runs on the Stage 5 assembly")
     atomic_json(config_path, config)

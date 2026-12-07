@@ -15,6 +15,8 @@ from time import perf_counter
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.optimize import least_squares
+from scipy.spatial import cKDTree
+import tifffile
 
 from run_pipeline import (
     FULL_SHEET_SPAN_MM, PYTHON, ROOT, atomic_json, check,
@@ -622,7 +624,7 @@ def physical_spans(chart, voxel_mm):
     return spans
 
 
-def export_obj(path, chart, normals, scan):
+def export_obj(path, chart, normals, scan, *, reverse_winding=False):
     h, w = chart.valid.shape
     indices = np.zeros(chart.valid.shape, np.int32)
     indices[chart.valid] = np.arange(1, chart.valid.sum() + 1, dtype=np.int32)
@@ -638,6 +640,8 @@ def export_obj(path, chart, normals, scan):
             x = np.flatnonzero(shared_quads(chart.valid[y:y + 2])[0])
             a, b, c, d = indices[y, x], indices[y, x + 1], indices[y + 1, x + 1], indices[y + 1, x]
             triangles = np.stack((a, b, c, a, c, d), axis=1).reshape(-1, 3)
+            if reverse_winding:
+                triangles = triangles[:, ::-1]
             np.savetxt(obj, np.repeat(triangles, 3, axis=1), fmt="f %d/%d/%d %d/%d/%d %d/%d/%d")
 
 
@@ -941,10 +945,52 @@ def surface_coordinates(xyz, normals, uv_pitch):
     return centered @ np.column_stack((planar_u, axial)), "pca"
 
 
-def grid_surface(xyz, normals, owners, hip, voxel_mm, *, target_size=(0, 0)):
+class ReferenceUV:
+    """Map native CT points into the text frame of a tifxyz carrier."""
+
+    def __init__(self, directory, *, flip_v=False):
+        meta = json.loads((directory / "meta.json").read_text())
+        xyz = np.stack([tifffile.imread(directory / f"{axis}.tif") for axis in "xyz"], axis=-1)
+        valid = np.isfinite(xyz).all(axis=-1) & (xyz >= 0).all(axis=-1)
+        interior = ndi.binary_erosion(valid, structure=RIM)
+        y, x = np.nonzero(interior)
+        scale = np.asarray(meta["scale"], np.float64)
+        if not len(x) or scale.shape != (2,) or not np.all(np.isfinite(scale) & (scale > 0)):
+            raise ValueError("Reference UV requires a valid tifxyz carrier with positive scale")
+        self.xyz = xyz[y, x]
+        self.uv = np.column_stack((x, y)) / scale
+        du = (xyz[y, x + 1] - xyz[y, x - 1]) * (0.5 * scale[0])
+        dv = (xyz[y + 1, x] - xyz[y - 1, x]) * (0.5 * scale[1])
+        frame = np.stack((du, dv), axis=-1)
+        self.inverse = np.linalg.pinv(frame)
+        self.normals = np.cross(du, dv)
+        if flip_v:
+            self.uv[:, 1] *= -1
+            self.inverse[:, 1] *= -1
+        self.tree = cKDTree(self.xyz)
+
+    def coordinates(self, xyz):
+        uv = np.empty((len(xyz), 2), np.float64)
+        for start in range(0, len(xyz), 262144):
+            batch = slice(start, start + 262144)
+            _, index = self.tree.query(xyz[batch], workers=4)
+            delta = xyz[batch] - self.xyz[index]
+            uv[batch] = self.uv[index] + np.einsum("nij,nj->ni", self.inverse[index], delta)
+        return uv
+
+    def polarity(self, chart):
+        xyz, _, normals = chart.samples
+        _, index = self.tree.query(xyz)
+        return 1 if np.median(np.einsum("ij,ij->i", normals, self.normals[index])) >= 0 else -1
+
+
+def grid_surface(xyz, normals, owners, hip, voxel_mm, *, target_size=(0, 0), reference_uv=None):
     """Fit one smooth XYZ field and sample it over the merged cloud's support."""
     start = perf_counter()
-    uv, parameterization = surface_coordinates(xyz, normals, hip.uv_pitch)
+    if reference_uv is None:
+        uv, parameterization = surface_coordinates(xyz, normals, hip.uv_pitch)
+    else:
+        uv, parameterization = reference_uv.coordinates(xyz), "reference_tifxyz"
     low = np.floor(uv.min(axis=0) / hip.uv_pitch).astype(int)
     high = np.ceil(uv.max(axis=0) / hip.uv_pitch).astype(int)
     uv = uv / hip.uv_pitch - low
@@ -1023,6 +1069,12 @@ def main():
                         help="Enforce the configured continuous arc minimum on each UV axis")
     parser.add_argument("--explicit-patches", action="store_true",
                         help="Load only the supplied patch directories, or the output directory's cached patches")
+    parser.add_argument("--reference-uv", type=Path,
+                        help="Orient the welded surface in a tifxyz carrier's UV frame")
+    parser.add_argument("--flip-reference-v", action="store_true",
+                        help="Reverse the reference's display rows while preserving normal polarity")
+    parser.add_argument("--skip-ink-inference", action="store_true",
+                        help="Export the mesh and sampled stack for a separate Stage 4 run")
     args = parser.parse_args()
     ensure_environment()
     out = args.output_dir.resolve()
@@ -1036,6 +1088,11 @@ def main():
         patch_dirs = [out / "patches"]
     charts = list(load_charts(patch_dirs))
     cfg = configuration(out)
+    reference_dir = args.reference_uv or cfg.get("reference_uv")
+    flip_reference_v = args.flip_reference_v or cfg.get("flip_reference_v", False)
+    if flip_reference_v and not reference_dir:
+        parser.error("--flip-reference-v requires --reference-uv")
+    reference_uv = ReferenceUV(Path(reference_dir), flip_v=flip_reference_v) if reference_dir else None
     scan = cfg.get("scan", "PHerc1667")
     for chart in charts:
         chart_run = Path(chart.name).parent.parent
@@ -1118,6 +1175,9 @@ def main():
             print(f"Merging component of {len(group)} charts", flush=True)
             phase_start = perf_counter()
             signs, accepted, conflicts = component_polarities(group, component_edges)
+            if reference_uv is not None:
+                polarity = reference_uv.polarity(charts[group[0]])
+                signs = {index: sign * polarity for index, sign in signs.items()}
             diagnostic["dropped_polarity_edges"] = [
                 dict(base=charts[i].name, patch=charts[j].name, gap_bridge="joins" in evidence,
                      observed=evidence["normal_polarity"], assigned=signs[i] * signs[j])
@@ -1137,6 +1197,7 @@ def main():
             chart, normals, owner, origin, parameterization, grid_timings = grid_surface(
                 xyz, cloud_normals, sources, hip, voxel_mm,
                 target_size=target_size if args.require_full_sheet else (0, 0),
+                reference_uv=reference_uv,
             )
             timings.update(grid_timings)
             merged_samples = len(xyz)
@@ -1236,7 +1297,7 @@ def main():
 
         def write_mesh():
             start = perf_counter()
-            export_obj(dest / "surface.obj", chart, normals, scan)
+            export_obj(dest / "surface.obj", chart, normals, scan, reverse_winding=flip_reference_v)
             return perf_counter() - start
 
         with ThreadPoolExecutor(max_workers=1) as workers:
@@ -1245,13 +1306,19 @@ def main():
             subprocess.run([*stage4, "--output-dir", str(out), "--sample-only", dest.name],
                            check=True, env=environment())
             sampling_seconds = perf_counter() - phase_start
-            phase_start = perf_counter()
-            if cfg.get("ink_product"):
-                inference_args = ["--ink-product"]
-            else:
-                inference_args = ["--dual-polarity"] if cfg.get("dual_polarity") else []
-            subprocess.run([*stage4, *inference_args], check=True, env=environment())
-            inference_seconds = perf_counter() - phase_start
+            inference_seconds = 0.0
+            inference_report = None
+            if not args.skip_ink_inference:
+                phase_start = perf_counter()
+                if cfg.get("ink_product"):
+                    mode = "--ink-product-recto" if cfg.get("ink_product_recto") else "--ink-product"
+                    inference_args = [mode]
+                    inference_report = dest / "04_ink_product_report.json"
+                else:
+                    inference_args = ["--dual-polarity"] if cfg.get("dual_polarity") else []
+                    inference_report = dest / "04_report.json"
+                subprocess.run([*stage4, *inference_args], check=True, env=environment())
+                inference_seconds = perf_counter() - phase_start
             mesh_seconds = mesh.result()
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
@@ -1268,11 +1335,12 @@ def main():
                                        ink_inference=inference_seconds),
             ct_only=True, artifacts=str(dest),
             sampling_report=str(dest / "sampling_report.json"),
-            inference_report=str(dest / ("04_ink_product_report.json" if cfg.get("ink_product")
-                                         else "04_report.json")),
+            inference_report=str(inference_report) if inference_report else None,
         )
         if support is not None:
             report["final_ct_ridge_support"] = support
+        if reference_dir:
+            report["reference_uv"] = dict(path=str(Path(reference_dir).resolve()), flip_v=flip_reference_v)
         atomic_json(dest / "stitch_report.json", report)
         reports.append(report)
         print(f"Exported {w} × {h} UV pixels spanning {width_mm:.6f} × {height_mm:.6f} mm", flush=True)

@@ -885,6 +885,52 @@ def ink_greyscale(values, valid):
     return image, [float(low), float(high)]
 
 
+def trace_depth_sharpen(folder, torch):
+    """Max-project seven centered TRACE windows and multiply by mean A-hn."""
+    layers, valid = load_surface_volume(folder)
+    ahn_path = folder / "ahn_mean_probability_plus.tif"
+    if not ahn_path.is_file():
+        raise FileNotFoundError(f"A-hn mean probability is missing: {ahn_path}")
+    ahn = tifffile.imread(ahn_path).astype(np.float32)
+    if ahn.shape != valid.shape:
+        # The exported A-hn product is on the assembly UV grid; map the source
+        # TIFF stack and mask onto that same grid before running TRACE.
+        h, w = ahn.shape
+        layers = [cv2.resize(layer, (w, h), interpolation=cv2.INTER_LINEAR) for layer in layers]
+        valid = cv2.resize(valid.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+    layers = np.stack(layers)
+    trace_model = load_trace()
+    checkpoint, villa, model = trace_model
+    model.to("cuda")
+    center = len(layers) // 2
+    maps = []
+    for delta in range(-3, 4):
+        indices = center + delta + np.arange(-8, 9)
+        print(f"TRACE depth {delta:+d}: layers {indices[0]}..{indices[-1]}", flush=True)
+        views = [trace_view(np.rot90(layers[indices], rotation, axes=(1, 2)), model, villa,
+                            torch, 256, 128) for rotation in (0, 1)]
+        maps.append((views[0].astype(np.float32) + np.rot90(views[1], -1).astype(np.float32)) / 510)
+    trace = np.maximum.reduce(maps)
+    valid &= layers[center] > 0
+    trace[~valid] = 0
+    product = trace * ahn
+    grey, limits = ink_greyscale(product, valid)
+    rect = (250, 415, 4648, 1521)
+    x0, y0, x1, y1 = rect
+    if not cv2.imwrite(str(folder / "ink_product_sharpened.png"), grey):
+        raise OSError("Could not save sharpened ink product")
+    if not cv2.imwrite(str(folder / "claim_box_sharpened.png"), grey[y0:y1, x0:x1]):
+        raise OSError("Could not save sharpened claim box")
+    tifffile.imwrite(folder / "trace_probability_sharpened.tif", trace)
+    tifffile.imwrite(folder / "product_probability_sharpened.tif", product)
+    atomic_json(folder / "04_depth_sharpen_report.json", dict(
+        checkpoint=str(checkpoint), sha256=TRACE_SHA256, depth_offsets=list(range(-3, 4)),
+        window_depth=17, tile_size=256, stride=128, autocast_dtype="bfloat16",
+        fusion="pixel-wise maximum across centered depth windows, multiplied by saved A-hn mean",
+        stretch_p50_p999=limits, claim_box=list(rect), valid_pixels=int(valid.sum()),
+    ))
+
+
 def render_trace_product(folder, layers, texture, valid, support, orders, maps, ahn,
                          common, first, start, trace_model, torch, *, recto_only=False):
     checkpoint, villa, model = trace_model
@@ -1061,9 +1107,11 @@ def main():
                           help="Render TRACE v3B × three-seed A-hn in both PHerc. 0306B depth orders")
     polarity.add_argument("--ink-product-recto", action="store_true",
                           help="Render the PHerc. 0306B +n product on 256-pixel tiles")
+    polarity.add_argument("--trace-depth-sharpen", action="store_true",
+                          help="Max-project TRACE v3B windows centered at depths -3..+3 and multiply by saved A-hn")
     args = parser.parse_args()
     product = args.ink_product or args.ink_product_recto
-    if (args.reverse_depth or args.dual_polarity or args.compare_ink_models or product) and (not args.assembly or args.sample_only):
+    if (args.reverse_depth or args.dual_polarity or args.compare_ink_models or product or args.trace_depth_sharpen) and (not args.assembly or args.sample_only):
         parser.error("Depth-order options require assembly inference")
     if args.output_dir is None and (args.sample_only or not args.assembly):
         parser.error("--output-dir is required for sampling or patch inference")
@@ -1096,6 +1144,9 @@ def main():
         run_dir = args.assembly.resolve().parents[1]
         cfg = configuration(run_dir) if (run_dir / "run_config.json").exists() else {}
         if is_pherc0306b(cfg):
+            if args.trace_depth_sharpen:
+                trace_depth_sharpen(args.assembly, torch)
+                return
             infer_pherc0306b(args.assembly, cfg, torch, dual_polarity=args.dual_polarity,
                              reverse_depth=args.reverse_depth, compare=args.compare_ink_models,
                              product=product, recto_only=args.ink_product_recto)

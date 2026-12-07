@@ -1246,8 +1246,11 @@ def main():
                            check=True, env=environment())
             sampling_seconds = perf_counter() - phase_start
             phase_start = perf_counter()
-            subprocess.run([*stage4, *(["--dual-polarity"] if cfg.get("dual_polarity") else [])],
-                           check=True, env=environment())
+            if cfg.get("ink_product"):
+                inference_args = ["--ink-product"]
+            else:
+                inference_args = ["--dual-polarity"] if cfg.get("dual_polarity") else []
+            subprocess.run([*stage4, *inference_args], check=True, env=environment())
             inference_seconds = perf_counter() - phase_start
             mesh_seconds = mesh.result()
         report = dict(
@@ -1265,7 +1268,8 @@ def main():
                                        ink_inference=inference_seconds),
             ct_only=True, artifacts=str(dest),
             sampling_report=str(dest / "sampling_report.json"),
-            inference_report=str(dest / "04_report.json"),
+            inference_report=str(dest / ("04_ink_product_report.json" if cfg.get("ink_product")
+                                         else "04_report.json")),
         )
         if support is not None:
             report["final_ct_ridge_support"] = support

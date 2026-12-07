@@ -3,7 +3,9 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -38,6 +40,9 @@ SLIDES = tuple(range(-3, 4))
 MODEL_OFFSETS = np.arange(-31, 31)
 SLIDING_OFFSETS = np.arange(-34, 34)
 SURFACE_DEPTH = 65
+PRODUCT_DEPTH = 41
+TRACE_SHA256 = "812ffe2b42b3293974052ebbee60a0fe939ca2bfc3f03a517a0bc2e2339e5da2"
+TRACE_URL = "https://github.com/Jashann/vesuvius-scrolling/releases/download/v1.0/v3B_best.pth"
 TILE_SIZE = 256
 TILE_STRIDE = 128
 INK_COMPARISON_STRIDE = 160
@@ -608,9 +613,13 @@ def infer_surface(folder, model, torch, functional, *, uv_pitch=1):
     )
 
 
-def native_ink_tiles(coverage, valid, size, stride):
-    """Use the published CT coverage rule, with edge tiles for full mask support."""
+def native_ink_tiles(coverage, valid, size, stride, *, extend_edges=True):
+    """Use the published CT coverage rule and optionally extend edge coverage."""
     h, w = valid.shape
+    if not extend_edges:
+        return [(y, x) for y in range(0, h - size + 1, stride)
+                for x in range(0, w - size + 1, stride)
+                if np.count_nonzero(coverage[y:y + size, x:x + size]) >= size**2 / 4], 0
     ys = sorted(set([*range(0, max(h - size + 1, 1), stride), max(0, h - size)]))
     xs = sorted(set([*range(0, max(w - size + 1, 1), stride), max(0, w - size)]))
     tiles, deferred = [], []
@@ -636,14 +645,18 @@ def native_ink_tiles(coverage, valid, size, stride):
 def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_name,
                      comparison, checkpoint, members, load_member, forward, size, stride,
                      depth, clip_max, blend, blending, normalization, reverse_before_slicing,
-                     batch_size, autocast_dtype):
+                     batch_size, autocast_dtype, product=False):
     start = perf_counter()
     center = len(layers) // 2
     relative_offsets = np.arange(depth) - depth // 2
     ascending = center + relative_offsets
     descending = center - relative_offsets if reverse_before_slicing else ascending[::-1]
     layer_indices = {1: ascending, -1: descending}
-    tiles, supplemental = native_ink_tiles(valid & (layers[center] > 0), valid, size, stride)
+    tiles, supplemental = native_ink_tiles(
+        valid & (layers[center] > 0), valid, size, stride, extend_edges=not product,
+    )
+    if not tiles:
+        raise ValueError(f"{model_name}: no tiles have at least 25% CT coverage")
     weight = np.zeros(valid.shape, np.float32)
     accumulated = [np.zeros_like(weight) for _ in orders]
     for y, x in tiles:
@@ -668,6 +681,7 @@ def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_nam
     for member in members:
         load_member(member)
         for (sign, suffix), total in zip(orders, accumulated):
+            member_sum = np.zeros_like(total) if product else total
             inference_start = perf_counter()
             indices = layer_indices[sign]
             print(f"{folder.name} {member.name} {suffix}: {len(tiles)} tiles, "
@@ -685,14 +699,29 @@ def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_nam
                     for (y, x), probability in zip(positions[offset:offset + fitted_size], probabilities):
                         region = np.s_[y:y + size, x:x + size]
                         h, w = total[region].shape
-                        total[region] += probability[:h, :w] * blend[:h, :w]
+                        member_sum[region] += probability[:h, :w] * blend[:h, :w]
                     offset += fitted_size
                 if (first + len(positions)) % 64 == 0:
                     print(f"  {first + len(positions)}/{len(tiles)} tiles", flush=True)
+            if product:
+                np.divide(member_sum, weight, out=member_sum, where=weight > 0)
+                total += member_sum.astype(np.float16)
             seconds = perf_counter() - inference_start
             print(f"  completed in {seconds:.3f} s", flush=True)
             passes.append(dict(member=member.name, polarity=sign, wall_seconds=seconds,
                                layer_indices=indices.tolist()))
+
+    metadata = dict(
+        checkpoint=str(checkpoint), ensemble=[member.name for member in members],
+        tile_size=size, stride=stride, blending=blending, input_normalization=normalization,
+        autocast_dtype=str(autocast_dtype).removeprefix("torch."),
+        tiles_per_member_and_polarity=len(tiles), supplemental_tiles=supplemental, passes=passes,
+        wall_seconds=perf_counter() - start,
+    )
+    if product:
+        if any(not np.isfinite(total).all() for total in accumulated):
+            raise RuntimeError("A-hn prediction contains nonfinite values")
+        return [(total / len(members)).astype(np.float16) for total in accumulated], weight > 0, metadata
 
     background_weight = ndi.gaussian_filter(valid.astype(np.float32), BACKGROUND_SIGMA)
     if np.any(weight[valid] <= 0):
@@ -714,13 +743,174 @@ def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_nam
         tifffile.imwrite(probability_path, probability)
         results.append(dict(image=str(image), polarity=sign, probability=str(probability_path),
                             probability_range=limits, layer_indices=layer_indices[sign].tolist()))
-    return dict(
-        checkpoint=str(checkpoint), ensemble=[member.name for member in members],
-        tile_size=size, stride=stride, blending=blending, input_normalization=normalization,
-        autocast_dtype=str(autocast_dtype).removeprefix("torch."),
-        tiles_per_member_and_polarity=len(tiles), supplemental_tiles=supplemental,
-        results=results, passes=passes, wall_seconds=perf_counter() - start,
+    return dict(metadata, results=results, wall_seconds=perf_counter() - start)
+
+
+def load_trace():
+    # The submission pins villa at a329895ea5e9bde78752e60dbc0a4878dd2ab909.
+    villa_src = Path(os.environ.get("VILLA_SRC", ROOT / "checkpoints/villa/vesuvius/src"))
+    checkpoint = ROOT / "checkpoints/trace_v3b.pth"
+    if not (villa_src / "vesuvius/ink_detection").is_dir():
+        raise FileNotFoundError(f"Set VILLA_SRC to the pinned villa vesuvius/src directory: {villa_src}")
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"Download {TRACE_URL} to {checkpoint}")
+    with checkpoint.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != TRACE_SHA256:
+            raise ValueError(f"TRACE v3B checkpoint SHA-256 mismatch: {checkpoint}")
+    sys.path.insert(0, str(villa_src))
+    from vesuvius.ink_detection.inference import infer as villa
+
+    args = villa.normalize_inference_paths(
+        villa.parse_args(["/dev/null", str(checkpoint), "/dev/null", "--no-compile"]),
     )
+    config = villa.configure_model(args)
+    if (config.input_depth, config.patch_size, config.preprocessing) != (17, 128, "tifxyz_robust"):
+        raise ValueError("Unexpected TRACE v3B input configuration")
+    return checkpoint, villa, config.model.eval()
+
+
+def trace_normalize(inputs, torch):
+    """Villa percentile clipping and median/MAD scaling, independently per tile."""
+    values = inputs.flatten(1).float()
+    sorted_values = values.sort(dim=1).values
+    limits = []
+    for percentile in (0.01, 0.99):
+        index = percentile * (values.shape[1] - 1)
+        lower = int(index)
+        limits.append(sorted_values[:, lower].lerp(sorted_values[:, lower + 1], index - lower))
+    lo, hi = limits
+    clipped = sorted_values.clamp(lo[:, None], hi[:, None])
+    mid = clipped.shape[1] // 2
+    median = (clipped[:, mid - 1] + clipped[:, mid])[:, None] * 0.5
+    deviation = (clipped - median).abs()
+    mad = (deviation.kthvalue(mid, dim=1).values + deviation.kthvalue(mid + 1, dim=1).values) * 0.7413
+    std = values.std(dim=1, unbiased=False)
+    span = (hi - lo) * 0.5
+    fallback = torch.where(std >= 1e-6, std, torch.where(span >= 1e-6, span, 1.0))
+    scale = torch.where(torch.isfinite(mad) & (mad >= 1e-6), mad, fallback)
+    return ((values.clamp(lo[:, None], hi[:, None]) - median) / scale[:, None]).reshape_as(inputs)
+
+
+def trace_view(window, model, villa, torch):
+    """One villa grid orientation, with mirror4 averaging before the uint8 stitch."""
+    size = 128
+    h, w = window.shape[-2:]
+    nonempty = window.any(axis=0)
+    blocks = [(b.y0, b.x0, b.valid_h, b.valid_w)
+              for b in villa.iter_blocks((h, w), size, 64, None, (1, 1))
+              if nonempty[b.y0:b.y0 + b.valid_h, b.x0:b.x0 + b.valid_w].any()]
+    blend = villa.compute_importance_map_2d(patch_size=(size, size), mode="hann").numpy()
+    total = np.zeros((h, w), np.float32)
+    weight = np.zeros_like(total)
+
+    def predict(inputs):
+        image = trace_normalize(inputs, torch)[:, None]
+        probabilities = []
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            for axes in ((), (-2,), (-1,), (-2, -1)):
+                logits = model(image.flip(axes) if axes else image)
+                probability = logits.float().sigmoid()
+                if probability.shape[-2:] != (size, size):
+                    probability = torch.nn.functional.interpolate(
+                        probability, size=(size, size), mode="bilinear", align_corners=False,
+                    )
+                probabilities.append(probability.flip(axes) if axes else probability)
+        return (sum(probabilities) / len(probabilities))[:, 0].cpu().numpy()
+
+    for first in range(0, len(blocks), TILE_BATCH_SIZE):
+        batch = blocks[first:first + TILE_BATCH_SIZE]
+        inputs = np.zeros((len(batch), len(window), size, size), np.uint8)
+        for tile, (y, x, bh, bw) in zip(inputs, batch):
+            tile[:, :bh, :bw] = window[:, y:y + bh, x:x + bw]
+        offset = 0
+        for count, maps in fit_tile_batch(inputs, predict, torch):
+            for probability, (y, x, bh, bw) in zip(maps, batch[offset:offset + count]):
+                region = np.s_[y:y + bh, x:x + bw]
+                total[region] += probability[:bh, :bw] * blend[:bh, :bw]
+                weight[region] += blend[:bh, :bw]
+            offset += count
+    np.divide(total, weight, out=total, where=weight > 0)
+    if not np.isfinite(total).all():
+        raise RuntimeError("TRACE v3B prediction contains nonfinite values")
+    return (np.clip(total, 0, 1) * 255).astype(np.uint8)
+
+
+def trace_polarity(layers, sign, model, villa, torch):
+    """Average the reference row bands, depth windows, and two mirror4 grids."""
+    depth, height, width = layers.shape
+    center = depth // 2
+    output = np.zeros((height, width), np.float32)
+    for top in range(0, height, 1400):
+        bottom = min(top + 1400, height)
+        lo, hi = max(0, top - 192), min(height, bottom + 192)
+        if not layers[center, lo:hi].any():
+            continue
+        depth_maps = []
+        for delta in (-1, 0, 1):
+            indices = center + sign * (delta + np.arange(-8, 9))
+            window = layers[indices, lo:hi]
+            print(f"TRACE {sign:+d}: rows {top}..{bottom - 1}, window {indices[0]}..{indices[-1]}",
+                  flush=True)
+            views = []
+            for rotation in (0, 1):
+                view = trace_view(np.rot90(window, rotation, axes=(1, 2)), model, villa, torch)
+                restored = np.rot90(view, -rotation)[top - lo:bottom - lo]
+                views.append(restored.astype(np.float32) / 255)
+            depth_maps.append((views[0] + views[1]) / 2)
+        output[top:bottom] = np.mean(depth_maps, axis=0)
+    return output.astype(np.float16)
+
+
+def ink_greyscale(values, valid):
+    low, high = np.percentile(values[valid].astype(np.float32), [50, 99.9])
+    image = np.full(valid.shape, 255, np.uint8)
+    if high > low:
+        tone = (values[valid].astype(np.float32) - low) / (high - low)
+        image[valid] = np.rint(255 * (1 - np.clip(tone, 0, 1))).astype(np.uint8)
+    return image, [float(low), float(high)]
+
+
+def render_trace_product(folder, layers, texture, valid, support, orders, maps, ahn,
+                         common, first, start, trace_model, torch):
+    checkpoint, villa, model = trace_model
+    model.to("cuda")
+    layers = np.stack(layers)
+    valid = valid & support & (layers[PRODUCT_DEPTH // 2] > 0)
+    if not valid.any():
+        raise ValueError("No valid CT pixels have A-hn tile coverage")
+    results = []
+    trace_start = perf_counter()
+    for (sign, suffix), ahn_mean in zip(orders, maps):
+        trace = trace_polarity(layers, sign, model, villa, torch)
+        trace[~valid] = 0
+        ahn_mean[~valid] = 0
+        product = (trace.astype(np.float32) * ahn_mean).astype(np.float16)
+        grey, limits = ink_greyscale(product, valid)
+        ink = folder / f"ink_product{suffix}.png"
+        panels = folder / f"three_panel_product{suffix}.png"
+        for path, image in ((ink, grey), (panels, np.concatenate(
+                [texture, ink_greyscale(trace, valid)[0], grey], axis=1))):
+            if not cv2.imwrite(str(path), image):
+                raise OSError(f"PNG export failed: {path}")
+        for name, values in (("trace", trace), ("ahn_mean", ahn_mean), ("product", product)):
+            tifffile.imwrite(folder / f"{name}_probability{suffix}.tif", values.astype(np.float32))
+        center = first + PRODUCT_DEPTH // 2
+        results.append(dict(
+            polarity=sign, image=str(ink), panels=str(panels), stretch_p50_p999=limits,
+            trace_layer_ranges=[[center + sign * (delta - 8), center + sign * (delta + 8)]
+                                for delta in (-1, 0, 1)],
+        ))
+    atomic_json(folder / "04_ink_product_report.json", dict(
+        **common, surface_layers=[first, first + PRODUCT_DEPTH - 1], normal_offsets=[-20, 20],
+        tone_pixels=int(valid.sum()), ahn=ahn, trace=dict(
+            checkpoint=str(checkpoint), source=TRACE_URL, sha256=TRACE_SHA256,
+            tile_size=128, stride=64, layer_window_depth=17, center_offsets=[-1, 0, 1],
+            preprocessing="Villa p1/p99 clipping and median/MAD scaling", autocast_dtype="bfloat16",
+            blending="Hann", tta_views=8, row_band=1400, row_context=192,
+            wall_seconds=perf_counter() - trace_start,
+        ), panel_order=["Center CT with CLAHE", "TRACE v3B", "TRACE v3B × mean A-hn"],
+        results=results, wall_seconds=perf_counter() - start,
+    ))
 
 
 def load_s1(torch):
@@ -733,11 +923,12 @@ def load_s1(torch):
     return checkpoint, model
 
 
-def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compare):
+def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compare, product):
     start = perf_counter()
     pitch = native_pitch_um(cfg)
     sampling = json.loads((folder / "sampling_report.json").read_text())
-    if sampling["normal_pitch_um"] != pitch or sampling["uv_pitch_voxels"] != 1:
+    if (sampling["normal_pitch_um"] != pitch or sampling["uv_pitch_voxels"] != 1
+            or sampling.get("normal_pitch_voxels", 1) != 1):
         raise ValueError("PHerc. 0306B inference requires a native 8.64 µm surface stack")
     layers, valid = load_surface_volume(folder)
     if not np.array_equal(valid, np.load(folder / "valid.npy")):
@@ -750,7 +941,7 @@ def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compar
     from ink8um.inference import gkern
     from safetensors.torch import load_file
 
-    seeds = (cfg["ahn_seed"],) if "ahn_seed" in cfg else range(3)
+    seeds = (cfg["ahn_seed"],) if "ahn_seed" in cfg and not product else range(3)
     members = [checkpoint / "checkpoints" / f"hn4_s{seed}_final" for seed in seeds]
     params = [json.loads((member / "config.json").read_text()) for member in members]
     if not all(param == params[0] for param in params):
@@ -767,6 +958,34 @@ def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compar
     gaussian = gkern(size, nsig=3)
     common = dict(ct_only=True, inference_pitch_um=pitch, valid_pixels=int(valid.sum()),
                   gpu_architecture=torch.cuda.get_device_properties(0).gcnArchName)
+    if product:
+        trace_model = load_trace()
+        first = (SURFACE_DEPTH - PRODUCT_DEPTH) // 2
+        product_layers = layers[first:first + PRODUCT_DEPTH]
+        orders = ((1, "_plus"), (-1, "_minus"))
+        # Channels-last uses the ROCm convolution kernels for the 3D backbone.
+        for parameter in model.parameters():
+            if parameter.ndim == 5:
+                parameter.data = parameter.data.contiguous(memory_format=torch.channels_last_3d)
+            elif parameter.ndim == 4:
+                parameter.data = parameter.data.contiguous(memory_format=torch.channels_last)
+        maps, support, ahn = infer_native_ink(
+            folder, product_layers, valid, texture, orders, torch, model_name="ahn",
+            comparison=False, checkpoint=checkpoint, members=members, load_member=load_member,
+            forward=lambda inputs: model(inputs[:, None].contiguous(memory_format=torch.channels_last_3d)),
+            size=size, stride=stride, depth=model.in_depth, clip_max=model.clip_max,
+            blend=(gaussian / gaussian.max()).astype(np.float32), blending="±3σ Gaussian",
+            normalization="clip uint8 at 200, divide by 255, then model InstanceNorm3d",
+            reverse_before_slicing=True, batch_size=4, autocast_dtype=torch.bfloat16, product=True,
+        )
+        ahn["model_input_shape"] = [model.input_upsample_depth, model.input_upsample_hw,
+                                    model.input_upsample_hw]
+        for run in ahn["passes"]:
+            run["layer_indices"] = [first + index for index in run["layer_indices"]]
+        del load_member, model
+        render_trace_product(folder, product_layers, texture, valid, support, orders, maps, ahn,
+                             common, first, start, trace_model, torch)
+        return
     if compare:
         ahn_orders = ((1, "_ahn_plus"), (-1, "_ahn_minus"))
     elif dual_polarity:
@@ -818,8 +1037,10 @@ def main():
                           help="Render both assembly depth orders and select by residual contrast")
     polarity.add_argument("--compare-ink-models", action="store_true",
                           help="Compare both checkpoints and depth orders on 256-pixel PHerc. 0306B tiles")
+    polarity.add_argument("--ink-product", action="store_true",
+                          help="Render TRACE v3B × three-seed A-hn in both PHerc. 0306B depth orders")
     args = parser.parse_args()
-    if (args.reverse_depth or args.dual_polarity or args.compare_ink_models) and (not args.assembly or args.sample_only):
+    if (args.reverse_depth or args.dual_polarity or args.compare_ink_models or args.ink_product) and (not args.assembly or args.sample_only):
         parser.error("Depth-order options require assembly inference")
     if args.output_dir is None and (args.sample_only or not args.assembly):
         parser.error("--output-dir is required for sampling or patch inference")
@@ -853,10 +1074,11 @@ def main():
         cfg = configuration(run_dir) if (run_dir / "run_config.json").exists() else {}
         if is_pherc0306b(cfg):
             infer_pherc0306b(args.assembly, cfg, torch, dual_polarity=args.dual_polarity,
-                             reverse_depth=args.reverse_depth, compare=args.compare_ink_models)
+                             reverse_depth=args.reverse_depth, compare=args.compare_ink_models,
+                             product=args.ink_product)
             return
-        if args.compare_ink_models:
-            parser.error("--compare-ink-models requires a PHerc. 0306B assembly")
+        if args.compare_ink_models or args.ink_product:
+            parser.error("The requested ink mode requires a PHerc. 0306B assembly")
 
     checkpoint, model = load_s1(torch)
     model_seconds = perf_counter() - model_start

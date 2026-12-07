@@ -349,6 +349,10 @@ def main():
                         help="Use the selected cube in a PHerc1667 scout report")
     parser.add_argument("--min-ridge-support", type=float,
                         help="Require this fraction of final vertices to pass native CT ridge verification")
+    parser.add_argument("--min-mask-retention", type=float,
+                        help="Minimum fraction of chart pixels retained during Stage 5 cleanup")
+    parser.add_argument("--ink-product", action=argparse.BooleanOptionalAction, default=None,
+                        help="Run TRACE v3B × three-seed A-hn on the PHerc. 0306B assembly")
     parser.add_argument("--target-slab", action="store_true",
                         help="Use a 2 × 2 × 4 grid in the lower 9.83 mm of the selected scout cube")
     parser.add_argument("--seed-z", type=int)
@@ -530,6 +534,15 @@ def main():
                 flags.add("--no-offline")
             if not flags.intersection(explicit):
                 config[key] = prior[key]
+    if args.min_mask_retention is not None:
+        if not 0 <= args.min_mask_retention <= 1:
+            parser.error("--min-mask-retention must be in [0, 1]")
+        config["min_mask_retention"] = args.min_mask_retention
+    ink_product = args.ink_product if args.ink_product is not None else (prior or {}).get("ink_product")
+    if ink_product:
+        if not is_pherc0306b(config):
+            parser.error("--ink-product requires PHerc. 0306B")
+        config["ink_product"] = True
     if is_pherc0306b(config) and 4 in stages:
         parser.error("PHerc0306B ink inference runs on the Stage 5 assembly")
     atomic_json(config_path, config)

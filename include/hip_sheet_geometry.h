@@ -63,14 +63,14 @@ int sheet_chart_violations(const float *xyz, const uint8_t *mask, int h, int w,
 int sheet_composite_shifts(void *handle, const float *xyz, const float *normals,
                            const uint8_t *flags, int count, int steps, float *shifts);
 /* For marching, bridge_mask flags predicted intervals excluded from mask.
-   The welded path accepts a null bridge_mask. */
+   The welded path accepts a positive fractional spacing and a null bridge_mask. */
 int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
-                   int h, int w, int spacing, int steps, int iterations, int welded,
+                   int h, int w, float spacing, int steps, int iterations, int welded,
                    const int *bounds, const int *volume, sheet_load_tiles load,
                    float *output, uint8_t *mask, uint8_t *bridge_mask, int *output_width);
 /* Reuse a CT directory between charts within the same bounds and source. */
 int sheet_resident_cached(void *handle, const float *xyz, const float *normals,
-                          const uint8_t *valid, int h, int w, int spacing,
+                          const uint8_t *valid, int h, int w, float spacing,
                           int steps, int iterations, int welded, float *output,
                           uint8_t *mask, uint8_t *bridge_mask, int *output_width);
 

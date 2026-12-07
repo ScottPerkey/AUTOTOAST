@@ -17,7 +17,7 @@ from scipy import ndimage as ndi
 from scipy.optimize import least_squares
 
 from run_pipeline import (
-    ASSEMBLY_UV_PITCH as UV_PITCH, FULL_SHEET_SPAN_MM, PYTHON, ROOT, atomic_json, check,
+    FULL_SHEET_SPAN_MM, PYTHON, ROOT, atomic_json, check,
     assembly_pitch_voxels, configuration, ensure_environment, environment, is_pherc0306b,
     library, module, native_pitch_um, ptr,
 )
@@ -141,7 +141,7 @@ def load_charts(paths):
 
 
 class StitchHIP:
-    def __init__(self, uv_pitch=UV_PITCH):
+    def __init__(self, uv_pitch=1.0):
         self.uv_pitch = uv_pitch
         self.lib = library("libhip_stitch.so")
         p, i, f = C.c_void_p, C.c_int, C.c_float
@@ -571,12 +571,12 @@ def physical_spans(chart, voxel_mm):
     return spans
 
 
-def export_obj(path, chart, normals):
+def export_obj(path, chart, normals, scan):
     h, w = chart.valid.shape
     indices = np.zeros(chart.valid.shape, np.int32)
     indices[chart.valid] = np.arange(1, chart.valid.sum() + 1, dtype=np.int32)
     with path.open("w") as obj:
-        obj.write("# PHerc1667 native XYZ, UV aligned with surface_volume TIFFs\n")
+        obj.write(f"# {scan} native XYZ, UV aligned with surface_volume TIFFs\n")
         for y in range(h):
             x = np.flatnonzero(chart.valid[y])
             np.savetxt(obj, chart.xyz[y, x], fmt="v %.6f %.6f %.6f")
@@ -909,7 +909,7 @@ def main():
     parser.add_argument("--require-full-sheet", action="store_true",
                         help="Enforce the configured continuous arc minimum on each UV axis")
     parser.add_argument("--explicit-patches", action="store_true",
-                        help="Load only the supplied patch directories")
+                        help="Load only the supplied patch directories, or the output directory's cached patches")
     args = parser.parse_args()
     ensure_environment()
     out = args.output_dir.resolve()
@@ -918,7 +918,10 @@ def main():
                 or (path / "surfaces").is_dir() or (path / "patches").is_dir()
                 or any(path.glob("*/03_report.json"))):
             parser.error(f"Expected a pipeline run or certified sheet directory: {path}")
-    charts = list(load_charts(args.patch_dir if args.explicit_patches else [out, *args.patch_dir]))
+    patch_dirs = args.patch_dir if args.explicit_patches else [out, *args.patch_dir]
+    if args.explicit_patches and not patch_dirs:
+        patch_dirs = [out / "patches"]
+    charts = list(load_charts(patch_dirs))
     cfg = configuration(out)
     scan = cfg.get("scan", "PHerc1667")
     for chart in charts:
@@ -927,7 +930,13 @@ def main():
                       if (chart_run / "run_config.json").is_file() else "PHerc1667")
         if chart_scan != scan:
             raise ValueError(f"Cannot weld {chart_scan} geometry into {scan}: {chart.name}")
-    support_threshold = max(MIN_RIDGE_SUPPORT, cfg.get("min_ridge_support", MIN_RIDGE_SUPPORT))
+    support_threshold = cfg.get("min_ridge_support", MIN_RIDGE_SUPPORT)
+    if not 0 <= support_threshold <= 1:
+        raise ValueError("min_ridge_support must be in [0, 1]")
+    support_threshold = support_threshold or MIN_RIDGE_SUPPORT
+    min_retention = cfg.get("min_mask_retention", MIN_RETENTION)
+    if not 0 <= min_retention <= 1:
+        raise ValueError("min_mask_retention must be in [0, 1]")
     target_span = cfg.get("min_sheet_span_mm", FULL_SHEET_SPAN_MM)
     target_size = cfg.get("min_sheet_size_mm", (target_span, target_span))
     voxel_mm = native_pitch_um(cfg) / 1000
@@ -1032,7 +1041,9 @@ def main():
                 print(f"Pre-ARAP CT ridge support: {ridge_vertices}/{projected_pixels}", flush=True)
                 phase_start = perf_counter()
                 try:
-                    chart, metrics = relax_welded(chart, normals, cfg, relaxer, hip, cache)
+                    chart, metrics = relax_welded(
+                        chart, normals, cfg, relaxer, hip, cache, min_retention=min_retention,
+                    )
                 finally:
                     timings["arap_and_cleanup"] = perf_counter() - phase_start
             region = crop_region(chart.valid)
@@ -1096,7 +1107,7 @@ def main():
 
         def write_mesh():
             start = perf_counter()
-            export_obj(dest / "surface.obj", chart, normals)
+            export_obj(dest / "surface.obj", chart, normals, scan)
             return perf_counter() - start
 
         with ThreadPoolExecutor(max_workers=1) as workers:

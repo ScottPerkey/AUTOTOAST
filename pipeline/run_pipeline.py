@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = "/home/arch/.conda/envs/vesuvius-rocm/bin/python"
 PRELOAD = "/opt/rocm/lib/libhsa-runtime64.so"
 NO_PATCH_GEOMETRY = 2
-ASSEMBLY_UV_PITCH = 2
+LEGACY_ASSEMBLY_UV_PITCH = 2
 NATIVE_VOXEL_UM = 2.399
 PHERC0306B_VOXEL_UM = 8.64
 MODEL_PITCH_UM = 7.91
@@ -47,7 +47,8 @@ def native_pitch_um(cfg):
 
 
 def assembly_pitch_voxels(cfg):
-    return 1 if is_pherc0306b(cfg) else ASSEMBLY_UV_PITCH
+    target_pitch_um = PHERC0306B_VOXEL_UM if is_pherc0306b(cfg) else MODEL_PITCH_UM
+    return target_pitch_um / native_pitch_um(cfg)
 
 
 def environment():
@@ -520,6 +521,9 @@ def main():
             })
         # Resume preserves settings unless an option was explicitly supplied.
         explicit = {arg.split("=", 1)[0] for arg in sys.argv[1:]}
+        for key in ("ahn_seed", "min_mask_retention"):
+            if key in prior:
+                config[key] = prior[key]
         for key in ("offline", "max_seeds", "expand_steps", "fit_iterations"):
             flags = {"--" + key.replace("_", "-")}
             if key == "offline":

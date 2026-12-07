@@ -828,7 +828,7 @@ static __global__ void apply_chart_snap(ChartGrid chart, const float3 *offset,
   chart.normal[i] = unit(add(n,mul(unit(normal[i]),0.25f)));
 }
 
-static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations, bool welded, int pitch) {
+static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations, bool welded, float pitch) {
   size_t count = (size_t)fine.h*fine.w;
   int blocks = (count-1)/128+1;
   ResidentBuffer<float3> points, reference, solver, temp, smooth, normals;
@@ -877,11 +877,11 @@ static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations,
 }
 
 extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float *normals,
-                                      const uint8_t *valid, int h, int w, int spacing,
+                                      const uint8_t *valid, int h, int w, float spacing,
                                       int steps, int iterations, int welded, float *output,
                                       uint8_t *mask, uint8_t *bridge_mask, int *output_width) {
   if (!handle || h < 2 || w < 2 || h > INT32_MAX/w ||
-      (spacing != 1 && spacing != (welded ? 2 : 4)) ||
+      (welded ? !(isfinite(spacing) && spacing > 0) : (spacing != 1 && spacing != 4)) ||
       steps < 0 || iterations < 1 || (!welded && !bridge_mask)) return hipErrorInvalidValue;
   auto &ct = *(ResidentCT *)handle;
   RES_TRY(ct.trim_for_next_chart());
@@ -897,17 +897,18 @@ extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float
   ChartGrid fine = {seed_xyz.data,seed_normal.data,seed_mask.data,h,w};
   if (!welded) {
     ChartGrid seed = fine;
-    int capacity = max(0,(spacing == 4 ? 512 : 2048)-w);
-    int left = min(steps/spacing,capacity/2);
-    int grown_width = w+left+min(capacity,steps/spacing);
+    const int march_pitch = static_cast<int>(spacing);
+    int capacity = max(0,(march_pitch == 4 ? 512 : 2048)-w);
+    int left = min(steps/march_pitch,capacity/2);
+    int grown_width = w+left+min(capacity,steps/march_pitch);
     size_t grown_size = (size_t)h*grown_width;
     RES_TRY(grown_xyz.alloc(grown_size));
     RES_TRY(grown_normal.alloc(grown_size));
     RES_TRY(grown_mask.alloc(grown_size));
     ChartGrid grown = {grown_xyz.data,grown_normal.data,grown_mask.data,h,grown_width};
     MarchState march = {};
-    RES_TRY(march_chart(seed,grown,ct,left,capacity,steps/spacing,spacing,march));
-    fine.w = min(2048,(w+march.left+march.right-1)*spacing+1);
+    RES_TRY(march_chart(seed,grown,ct,left,capacity,steps/march_pitch,march_pitch,march));
+    fine.w = min(2048,(w+march.left+march.right-1)*march_pitch+1);
     count = (size_t)h*fine.w;
     if (count > INT32_MAX) return hipErrorInvalidValue;
     RES_TRY(points.alloc(count));
@@ -921,7 +922,7 @@ extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float
     RES_TRY(alignment.alloc(2));
     RES_TRY(hipMemsetAsync(alignment.data,0,2*sizeof(int)));
     align_seed<<<(h*w-1)/128+1,128>>>(seed,alignment.data);
-    subdivide_chart<<<(count-1)/128+1,128>>>(seed,grown,fine,march.left,left,spacing,alignment.data,bridged.data);
+    subdivide_chart<<<(count-1)/128+1,128>>>(seed,grown,fine,march.left,left,march_pitch,alignment.data,bridged.data);
     RES_TRY(hipGetLastError());
     RES_TRY(hipStreamSynchronize(0));
   }
@@ -935,7 +936,7 @@ extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float
 
 
 extern "C" int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
-                               int h, int w, int spacing, int steps, int iterations, int welded,
+                               int h, int w, float spacing, int steps, int iterations, int welded,
                                const int *bounds, const int *volume, sheet_load_tiles load,
                                float *output, uint8_t *mask, uint8_t *bridge_mask, int *output_width) {
   if (!load) return hipErrorInvalidValue;

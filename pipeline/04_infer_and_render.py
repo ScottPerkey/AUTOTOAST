@@ -18,7 +18,7 @@ from scipy.special import expit
 
 from run_pipeline import (
     AIR_GAP_RIDGE_MAX,
-    ASSEMBLY_UV_PITCH,
+    LEGACY_ASSEMBLY_UV_PITCH,
     MODEL_PITCH_UM,
     MODEL_PITCH_VOXELS,
     PYTHON,
@@ -360,11 +360,13 @@ def uv_transform(image, shape, scale):
                           shape[::-1], flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
 
 
-def model_uv_stack(stack, valid):
-    step = MODEL_PITCH_VOXELS / ASSEMBLY_UV_PITCH
+def model_uv_stack(stack, valid, uv_pitch):
+    step = MODEL_PITCH_VOXELS / uv_pitch
+    if step == 1:
+        return (stack * valid).astype(np.float32), valid
     shape = tuple(int(np.ceil((size - 1) / step)) + 1 for size in valid.shape)
     def resample(values):
-        return uv_transform(ndi.gaussian_filter(values, (step - 1) / 2), shape, step)
+        return uv_transform(ndi.gaussian_filter(values, max(0, (step - 1) / 2)), shape, step)
 
     support = resample(valid.astype(np.float32))
     model_valid = support > 1e-4
@@ -385,9 +387,10 @@ def model_uv_stack(stack, valid):
 
 def prepare_assembly(folder, model, torch):
     report_path = folder / "sampling_report.json"
-    if (not report_path.is_file()
-            or json.loads(report_path.read_text()).get("normal_pitch_um") != MODEL_PITCH_UM):
+    sampling = json.loads(report_path.read_text()) if report_path.is_file() else {}
+    if sampling.get("normal_pitch_um") != MODEL_PITCH_UM:
         raise ValueError("Use Stage 5 sampling to regenerate the 65-layer 7.91 µm surface volume")
+    uv_pitch = sampling.get("uv_pitch_voxels", LEGACY_ASSEMBLY_UV_PITCH)
     stack, full_valid = load_surface_volume(folder)
     stem = next(
         layer for layer in model.modules()
@@ -406,15 +409,15 @@ def prepare_assembly(folder, model, torch):
     papyrus = full_valid & (ridge > AIR_GAP_RIDGE_MAX)
     if not papyrus.any():
         raise ValueError("The surface volume has no bright papyrus")
-    layers, valid = model_uv_stack(stack[first:first + depth], papyrus)
-    ridge_layers, ct_valid = model_uv_stack(ridge[None], full_valid)
+    layers, valid = model_uv_stack(stack[first:first + depth], papyrus, uv_pitch)
+    ridge_layers, ct_valid = model_uv_stack(ridge[None], full_valid, uv_pitch)
     texture = masked_clahe(np.maximum.reduce(stack[center - 3:center + 4]), full_valid)
-    return stem, first, layers, valid, ridge_layers[0], ct_valid, papyrus, full_valid, texture
+    return stem, first, layers, valid, ridge_layers[0], ct_valid, papyrus, full_valid, texture, uv_pitch
 
 
 def infer_assembly(folder, model, torch, functional, prepared, *, reverse_depth=False, suffix=""):
     start = perf_counter()
-    stem, first, layers, model_valid, model_ridge, ct_valid, papyrus, full_valid, texture = prepared
+    stem, first, layers, model_valid, model_ridge, ct_valid, papyrus, full_valid, texture, uv_pitch = prepared
     depth = len(layers)
     volumetric = isinstance(stem, torch.nn.Conv3d)
     valid = model_valid.copy()
@@ -456,7 +459,7 @@ def infer_assembly(folder, model, torch, functional, prepared, *, reverse_depth=
     probability = np.zeros_like(accumulated)
     probability[valid] = expit(accumulated[valid] / weights[valid])
     model_shape = probability.shape
-    step = ASSEMBLY_UV_PITCH / MODEL_PITCH_VOXELS
+    step = uv_pitch / MODEL_PITCH_VOXELS
     support = uv_transform(valid.astype(np.float32), full_valid.shape, step)
     probability = uv_transform(probability, full_valid.shape, step)
     valid = papyrus & (support > 0)
@@ -529,7 +532,7 @@ def infer_assembly(folder, model, torch, functional, prepared, *, reverse_depth=
         high_pass_clahe=dict(clip_limit=2.0, tiles=[8, 8], valid_only=True),
         panel_order=["Recto texture (center seven-layer MIP, CLAHE)",
                      "TTA probability (p2–p98)", "High-pass ink residual (p2–p98, CLAHE)"],
-        pixels_per_native_voxel=1 / ASSEMBLY_UV_PITCH,
+        pixels_per_native_voxel=1 / uv_pitch,
         invalid_probability_zero=True,
         device=device.name,
         gpu_architecture=device.gcnArchName,
@@ -641,7 +644,8 @@ def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
     from ink8um.inference import gkern
     from safetensors.torch import load_file
 
-    members = [checkpoint / "checkpoints" / f"hn4_s{seed}_final" for seed in range(3)]
+    seeds = (cfg["ahn_seed"],) if "ahn_seed" in cfg else range(3)
+    members = [checkpoint / "checkpoints" / f"hn4_s{seed}_final" for seed in seeds]
     params = [json.loads((member / "config.json").read_text()) for member in members]
     if not all(param == params[0] for param in params):
         raise ValueError("A-hn ensemble members disagree on the model configuration")

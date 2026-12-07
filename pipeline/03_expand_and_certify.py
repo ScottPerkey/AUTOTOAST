@@ -64,7 +64,7 @@ class Relaxer:
         self.loader = G.S.TileLoader(self.field, partial=reader.offline)
         self.lib = library("libhip_sheet_geometry.so")
         self.resident = self.lib.sheet_resident_cached
-        self.resident.argtypes = [C.c_void_p] * 4 + [C.c_int] * 6 + [
+        self.resident.argtypes = [C.c_void_p] * 4 + [C.c_int] * 2 + [C.c_float] + [C.c_int] * 3 + [
             C.c_void_p, C.c_void_p, C.c_void_p, C.POINTER(C.c_int),
         ]
 

@@ -1810,3 +1810,73 @@ Offline diagnostic retries on the 15-chart group
   produced a strip that met the two requested dimension gates and
   the 60% retention gate. The production mesh, 65-plane stack, both
   full-strip PNGs and a verification of Greek letters remain outstanding.
+
+PHerc0306B native-pitch cached export
+
+The shared assembly pitch divides the model's physical UV pitch by the
+scan voxel size. PHerc0306B exports at 8.640 µm/px (1 voxel/px) and
+PHerc1667 at 7.910 µm/px (3.297207 voxels/px on 2.399 µm voxels).
+Stage 4 uses the sampling report's UV pitch when reading an assembly.
+Older PHerc1667 reports without that field use 2 voxels/px.
+The welded HIP solver accepts fractional pitch. Chart growth continues
+to use its existing integer march spacing.
+
+The previous PHerc0306B assembly was already sampled at 8.640 µm/px.
+Its 2,389 × 1,544 canvas covered 20.63232 × 13.33152 mm in UV. The
+4.838954 × 3.990485 mm measurements were uninterrupted surface arcs.
+A 256-pixel width at 8.640 µm/px corresponds to 2.21184 mm.
+The released hn4_s0_final uses 64 source pixels per side (0.55296 mm)
+at stride 21 and internally upsamples to 256. Full-strip inference
+preserves that tile geometry and evaluates both signed depth orders.
+
+The local run configuration sets min_ridge_support=0.20,
+min_mask_retention=0.40, ahn_seed=0, offline=true and dual_polarity=true.
+The 40% post-ARAP retention gate applies to this run, which uses the 12
+cached windows. The 25 × 10 mm
+uninterrupted-arc target remains a reported measurement for this run.
+Rebuild the HIP library and rerun the cached export with this command:
+
+  make build/libhip_sheet_geometry.so
+  PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
+  "$PYTHON" -m py_compile pipeline/*.py
+  ulimit -n 65535
+  "$PYTHON" pipeline/05_stitch_and_export.py \
+    --output-dir outputs/pherc0306b_25mm --explicit-patches
+
+Completed offline run from 12 cached windows and 99 input charts
+
+The 15-chart component projected to a 4,743 × 2,287 UV grid. The
+export cropped it to 2,560 × 2,243 pixels, with a 22.109760 × 19.370880 mm UV extent
+and 11.253855 × 13.422686 mm uninterrupted XYZ arcs. Cleanup kept
+47.150238% of the projected union. Direct ridge support was
+728,142/3,042,611 (23.931485%).
+Offline Stage 5 read the CT cache and downloaded zero chunks.
+
+The mesh, all 65 TIFF layers and both 7,680 × 2,243 three-panel PNGs
+were verified in stitched/assembly_0001. Inference evaluated 8,015
+tiles per polarity with hn4_s0_final at 8.640 µm/px. The measured
+tile count reflects the larger valid mask and the checkpoint's 64-pixel
+source tiles. Its 256-pixel internal input covers the same 0.55296 mm.
+
+Wall timings (mesh export and CT sampling can overlap)
+  Python compilation — 0.044370428 wall seconds (exit 0)
+  Stage 5 subprocess total — 3852.122236682 wall seconds (exit 0)
+  Stage 5 in-process total — 3851.406403455 s
+  Registration — 7.102529715 s
+  Geometry total through candidate selection — 45.344576192 s
+  Polarity — 0.000047866 s
+  Merge — 1.763968687 s
+  Projection — 2.112746040 s
+  Hip grid — 0.072714732 s
+  Ct snap — 7.568492748 s
+  Arap and cleanup — 23.788896392 s
+  Ridge audit — 1.322378381 s
+  Array export — 0.291358378 s
+  Mesh export — 16.800295867 s
+  Ct sampling — 4.326747820 s
+  Ink inference — 3801.438684171 s
+  Assembly export total — 3806.060902047 s
+  A-hn in-process total — 3793.990007043 s
+  hn4_s0_final +n — 1925.472153884 s
+  hn4_s0_final -n — 1862.305456169 s
+  OBJ re-export with corrected scan header — 16.851333555 wall seconds

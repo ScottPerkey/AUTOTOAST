@@ -40,7 +40,7 @@ SLIDING_OFFSETS = np.arange(-34, 34)
 SURFACE_DEPTH = 65
 TILE_SIZE = 256
 TILE_STRIDE = 128
-AHN_TILE_STRIDE = 32
+INK_COMPARISON_STRIDE = 160
 TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
 BACKGROUND_SIGMA = 48
 TILE_BATCH_SIZE = 8
@@ -608,7 +608,7 @@ def infer_surface(folder, model, torch, functional, *, uv_pitch=1):
     )
 
 
-def ahn_tiles(coverage, valid, size, stride):
+def native_ink_tiles(coverage, valid, size, stride):
     """Use the published CT coverage rule, with edge tiles for full mask support."""
     h, w = valid.shape
     ys = sorted(set([*range(0, max(h - size + 1, 1), stride), max(0, h - size)]))
@@ -633,37 +633,17 @@ def ahn_tiles(coverage, valid, size, stride):
     return tiles, supplemental
 
 
-def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
+def infer_native_ink(folder, layers, valid, texture, orders, torch, *, model_name,
+                     comparison, checkpoint, members, load_member, forward, size, stride,
+                     depth, clip_max, blend, blending, normalization, reverse_before_slicing,
+                     batch_size, autocast_dtype):
     start = perf_counter()
-    pitch = native_pitch_um(cfg)
-    sampling = json.loads((folder / "sampling_report.json").read_text())
-    if sampling["normal_pitch_um"] != pitch or sampling["uv_pitch_voxels"] != 1:
-        raise ValueError("A-hn requires a surface stack at the native 8.64 µm pitch in XYZ")
-    layers, valid = load_surface_volume(folder)
-    if not np.array_equal(valid, np.load(folder / "valid.npy")):
-        raise ValueError("The full assembly lacks CT sampling coverage")
-
-    checkpoint = ROOT / "models/pherc0306b-ink-ahn"
-    sys.path.insert(0, str(checkpoint / "code/v8in_loader"))
-    from ink8um import InkDetector
-    from safetensors.torch import load_file
-
-    seeds = (cfg["ahn_seed"],) if "ahn_seed" in cfg else range(3)
-    members = [checkpoint / "checkpoints" / f"hn4_s{seed}_final" for seed in seeds]
-    params = [json.loads((member / "config.json").read_text()) for member in members]
-    if not all(param == params[0] for param in params):
-        raise ValueError("A-hn ensemble members disagree on the model configuration")
-    model = InkDetector(**params[0]).eval().to("cuda")
-    size, stride, depth = model.tile_size, AHN_TILE_STRIDE, model.in_depth
     center = len(layers) // 2
-    # The claim uses 24 layers in stored order, centered as [-12, +11].
-    # Reverse the full stack before slicing for the opposite normal.
     relative_offsets = np.arange(depth) - depth // 2
-    orders = ((1, "_plus"), (-1, "_minus")) if dual_polarity else (
-        (-1 if reverse_depth else 1, ""),)
-    texture = masked_clahe(layers[center], valid)
-    tiles, supplemental = ahn_tiles(valid & (layers[center] > 0), valid, size, stride)
-    blend = hann_window(size)
+    ascending = center + relative_offsets
+    descending = center - relative_offsets if reverse_before_slicing else ascending[::-1]
+    layer_indices = {1: ascending, -1: descending}
+    tiles, supplemental = native_ink_tiles(valid & (layers[center] > 0), valid, size, stride)
     weight = np.zeros(valid.shape, np.float32)
     accumulated = [np.zeros_like(weight) for _ in orders]
     for y, x in tiles:
@@ -672,44 +652,56 @@ def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
         weight[region] += blend[:h, :w]
 
     def predict(inputs):
-        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
-            logits = model(inputs.float().mul_(1 / 255.0))
-            return logits.float().sigmoid()[:, 0].cpu().numpy()
+        with torch.inference_mode(), torch.autocast("cuda", dtype=autocast_dtype):
+            logits = forward(inputs.float().mul_(1 / 255.0))
+            if logits.ndim != 4 or logits.shape[:2] != (len(inputs), 1):
+                raise ValueError(f"Unexpected checkpoint output: {logits.shape}")
+            probabilities = logits.float().sigmoid()
+            if probabilities.shape[-2:] != (size, size):
+                probabilities = torch.nn.functional.interpolate(
+                    probabilities, size=(size, size), mode="bilinear", align_corners=False,
+                )
+            return probabilities[:, 0].cpu().numpy()
 
     passes = []
+    results = []
     for member in members:
-        model.load_state_dict(load_file(member / "model.safetensors"), strict=True)
+        load_member(member)
         for (sign, suffix), total in zip(orders, accumulated):
             inference_start = perf_counter()
-            indices = center + sign * relative_offsets
+            indices = layer_indices[sign]
             print(f"{folder.name} {member.name} {suffix}: {len(tiles)} tiles, "
                   f"layers {indices[0]}..{indices[-1]}", flush=True)
-            for first in range(0, len(tiles), 4):
-                positions = tiles[first:first + 4]
+            for first in range(0, len(tiles), batch_size):
+                positions = tiles[first:first + batch_size]
                 inputs = np.zeros((len(positions), depth, size, size), np.uint8)
                 for j, (y, x) in enumerate(positions):
                     for k, layer in enumerate(indices):
                         pixels = layers[layer][y:y + size, x:x + size]
                         h, w = pixels.shape
-                        inputs[j, k, :h, :w] = np.minimum(pixels, model.clip_max)
+                        inputs[j, k, :h, :w] = np.minimum(pixels, clip_max)
                 offset = 0
-                for batch_size, probabilities in fit_tile_batch(inputs, predict, torch):
-                    for (y, x), probability in zip(positions[offset:offset + batch_size], probabilities):
+                for fitted_size, probabilities in fit_tile_batch(inputs, predict, torch):
+                    for (y, x), probability in zip(positions[offset:offset + fitted_size], probabilities):
                         region = np.s_[y:y + size, x:x + size]
                         h, w = total[region].shape
                         total[region] += probability[:h, :w] * blend[:h, :w]
-                    offset += batch_size
-                if (first + len(positions)) % 256 == 0:
+                    offset += fitted_size
+                if (first + len(positions)) % 64 == 0:
                     print(f"  {first + len(positions)}/{len(tiles)} tiles", flush=True)
-            passes.append(dict(member=member.name, polarity=sign, wall_seconds=perf_counter() - inference_start))
+            seconds = perf_counter() - inference_start
+            print(f"  completed in {seconds:.3f} s", flush=True)
+            passes.append(dict(member=member.name, polarity=sign, wall_seconds=seconds,
+                               layer_indices=indices.tolist()))
 
-    results = []
+    background_weight = ndi.gaussian_filter(valid.astype(np.float32), BACKGROUND_SIGMA)
+    if np.any(weight[valid] <= 0):
+        raise RuntimeError(f"{model_name} tiling left uncovered valid pixels")
     for (sign, suffix), total in zip(orders, accumulated):
-        if np.any(weight[valid] <= 0) or not np.isfinite(total[valid]).all():
-            raise RuntimeError("A-hn prediction contains unsupported or nonfinite valid pixels")
+        if not np.isfinite(total[valid]).all():
+            raise RuntimeError(f"{model_name} prediction contains nonfinite valid pixels")
         probability = np.divide(total, len(members) * weight, out=np.zeros_like(total), where=valid)
         raw, limits = percentile_image(probability, valid)
-        background_weight = ndi.gaussian_filter(valid.astype(np.float32), BACKGROUND_SIGMA)
         background = ndi.gaussian_filter(probability, BACKGROUND_SIGMA)
         residual = np.zeros_like(probability)
         residual[valid] = probability[valid] - background[valid] / background_weight[valid]
@@ -717,15 +709,100 @@ def infer_ahn(folder, cfg, torch, *, dual_polarity, reverse_depth):
         image = folder / f"three_panel{suffix}.png"
         if not cv2.imwrite(str(image), np.concatenate([texture, raw, masked_clahe(high_pass, valid)], axis=1)):
             raise OSError(f"PNG export failed: {image}")
-        tifffile.imwrite(folder / f"ahn_probability{suffix}.tif", probability)
-        results.append(dict(image=str(image), polarity=sign, probability_range=limits,
-                            layer_indices=(center + sign * relative_offsets).tolist()))
-    atomic_json(folder / "04_report.json", dict(
-        ct_only=True, checkpoint=str(checkpoint), ensemble=[member.name for member in members],
-        inference_pitch_um=pitch, tile_size=size, stride=stride, blending="2D Hann",
-        input_normalization="clip uint8 at 200, divide by 255, then model InstanceNorm3d",
+        probability_name = f"ink_probability{suffix}" if comparison else f"{model_name}_probability{suffix}"
+        probability_path = folder / f"{probability_name}.tif"
+        tifffile.imwrite(probability_path, probability)
+        results.append(dict(image=str(image), polarity=sign, probability=str(probability_path),
+                            probability_range=limits, layer_indices=layer_indices[sign].tolist()))
+    return dict(
+        checkpoint=str(checkpoint), ensemble=[member.name for member in members],
+        tile_size=size, stride=stride, blending=blending, input_normalization=normalization,
+        autocast_dtype=str(autocast_dtype).removeprefix("torch."),
         tiles_per_member_and_polarity=len(tiles), supplemental_tiles=supplemental,
-        valid_pixels=int(valid.sum()), results=results, passes=passes, wall_seconds=perf_counter() - start,
+        results=results, passes=passes, wall_seconds=perf_counter() - start,
+    )
+
+
+def load_s1(torch):
+    from transformers import AutoModel
+
+    checkpoint = ROOT / "checkpoints/1667_iter5"
+    model = AutoModel.from_pretrained(
+        str(checkpoint), trust_remote_code=True, local_files_only=True,
+    ).eval().to("cuda")
+    return checkpoint, model
+
+
+def infer_pherc0306b(folder, cfg, torch, *, dual_polarity, reverse_depth, compare):
+    start = perf_counter()
+    pitch = native_pitch_um(cfg)
+    sampling = json.loads((folder / "sampling_report.json").read_text())
+    if sampling["normal_pitch_um"] != pitch or sampling["uv_pitch_voxels"] != 1:
+        raise ValueError("PHerc. 0306B inference requires a native 8.64 µm surface stack")
+    layers, valid = load_surface_volume(folder)
+    if not np.array_equal(valid, np.load(folder / "valid.npy")):
+        raise ValueError("The full assembly lacks CT sampling coverage")
+    texture = masked_clahe(layers[len(layers) // 2], valid)
+
+    checkpoint = ROOT / "models/pherc0306b-ink-ahn"
+    sys.path.insert(0, str(checkpoint / "code/v8in_loader"))
+    from ink8um import InkDetector
+    from ink8um.inference import gkern
+    from safetensors.torch import load_file
+
+    seeds = (cfg["ahn_seed"],) if "ahn_seed" in cfg else range(3)
+    members = [checkpoint / "checkpoints" / f"hn4_s{seed}_final" for seed in seeds]
+    params = [json.loads((member / "config.json").read_text()) for member in members]
+    if not all(param == params[0] for param in params):
+        raise ValueError("A-hn ensemble members disagree on the model configuration")
+    model = InkDetector(**params[0]).eval().to("cuda")
+
+    def load_member(member):
+        model.load_state_dict(load_file(member / "model.safetensors"), strict=True)
+
+    # The published 64-pixel source tile is expanded to 256 pixels inside the model.
+    # Wide comparison tiles keep that internal grid and change the source field of view.
+    size = model.input_upsample_hw if compare else model.tile_size
+    stride = INK_COMPARISON_STRIDE if compare else model.stride
+    gaussian = gkern(size, nsig=3)
+    common = dict(ct_only=True, inference_pitch_um=pitch, valid_pixels=int(valid.sum()),
+                  gpu_architecture=torch.cuda.get_device_properties(0).gcnArchName)
+    if compare:
+        ahn_orders = ((1, "_ahn_plus"), (-1, "_ahn_minus"))
+    elif dual_polarity:
+        ahn_orders = ((1, "_plus"), (-1, "_minus"))
+    else:
+        ahn_orders = ((-1 if reverse_depth else 1, ""),)
+    ahn = infer_native_ink(
+        folder, layers, valid, texture, ahn_orders, torch, model_name="ahn",
+        comparison=compare, checkpoint=checkpoint, members=members, load_member=load_member, forward=model,
+        size=size, stride=stride, depth=model.in_depth, clip_max=model.clip_max,
+        blend=(gaussian / gaussian.max()).astype(np.float32), blending="±3σ Gaussian",
+        normalization="clip uint8 at 200, divide by 255, then model InstanceNorm3d",
+        reverse_before_slicing=True, batch_size=4, autocast_dtype=torch.float16,
+    )
+    ahn["model_input_shape"] = [model.input_upsample_depth, model.input_upsample_hw,
+                                model.input_upsample_hw]
+    if not compare:
+        atomic_json(folder / "04_report.json", {**common, **ahn, "wall_seconds": perf_counter() - start})
+        return
+
+    # Release A-hn weights before loading the second GPU checkpoint.
+    del load_member, model
+    s1_checkpoint, s1_model = load_s1(torch)
+    s1_size = s1_model.config.input_size
+    s1 = infer_native_ink(
+        folder, layers, valid, texture, ((1, "_s1_plus"), (-1, "_s1_minus")), torch,
+        model_name="s1", comparison=True, checkpoint=s1_checkpoint, members=[s1_checkpoint],
+        load_member=lambda _: None, forward=lambda inputs: s1_model(inputs).logits,
+        size=s1_size, stride=INK_COMPARISON_STRIDE, depth=s1_model.config.input_depth,
+        clip_max=200, blend=hann_window(s1_size), blending="Hann",
+        normalization="clip uint8 at 200 and divide by 255",
+        reverse_before_slicing=False, batch_size=TILE_BATCH_SIZE, autocast_dtype=torch.bfloat16,
+    )
+    s1["model_input_shape"] = [s1_model.config.input_depth, s1_size, s1_size]
+    atomic_json(folder / "04_ink_comparison_report.json", dict(
+        **common, ahn=ahn, s1=s1, wall_seconds=perf_counter() - start,
     ))
 
 
@@ -739,8 +816,10 @@ def main():
                           help="Feed the assembly TIFFs in descending depth order")
     polarity.add_argument("--dual-polarity", action="store_true",
                           help="Render both assembly depth orders and select by residual contrast")
+    polarity.add_argument("--compare-ink-models", action="store_true",
+                          help="Compare both checkpoints and depth orders on 256-pixel PHerc. 0306B tiles")
     args = parser.parse_args()
-    if (args.reverse_depth or args.dual_polarity) and (not args.assembly or args.sample_only):
+    if (args.reverse_depth or args.dual_polarity or args.compare_ink_models) and (not args.assembly or args.sample_only):
         parser.error("Depth-order options require assembly inference")
     if args.output_dir is None and (args.sample_only or not args.assembly):
         parser.error("--output-dir is required for sampling or patch inference")
@@ -773,20 +852,13 @@ def main():
         run_dir = args.assembly.resolve().parents[1]
         cfg = configuration(run_dir) if (run_dir / "run_config.json").exists() else {}
         if is_pherc0306b(cfg):
-            infer_ahn(args.assembly, cfg, torch, dual_polarity=args.dual_polarity,
-                      reverse_depth=args.reverse_depth)
+            infer_pherc0306b(args.assembly, cfg, torch, dual_polarity=args.dual_polarity,
+                             reverse_depth=args.reverse_depth, compare=args.compare_ink_models)
             return
+        if args.compare_ink_models:
+            parser.error("--compare-ink-models requires a PHerc. 0306B assembly")
 
-    from transformers import AutoModel
-
-    checkpoint = ROOT / "checkpoints/1667_iter5"
-    model = (
-        AutoModel.from_pretrained(
-            str(checkpoint), trust_remote_code=True, local_files_only=True
-        )
-        .eval()
-        .to("cuda")
-    )
+    checkpoint, model = load_s1(torch)
     model_seconds = perf_counter() - model_start
     summary = {}
     if args.assembly:
@@ -818,7 +890,7 @@ def main():
         (args.assembly or out) / "04_report.json",
         dict(
             ct_only=True,
-            checkpoint="checkpoints/1667_iter5",
+            checkpoint=str(checkpoint.relative_to(ROOT)),
             tile_size=TILE_SIZE,
             stride=TILE_STRIDE,
             blending="Hann",

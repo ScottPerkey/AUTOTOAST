@@ -1967,3 +1967,71 @@ Wall timings in seconds (mesh export and CT sampling can overlap)
   A-hn in-process total                      1608.496630394
   hn4_s0_final +n                             801.593608752
   hn4_s0_final -n                             801.563106426
+
+PHerc0306B wide-tile checkpoint comparison
+-----------------------------------------
+
+The First Letters submission uses 64 × 64 source pixels at stride 21
+for A-hn. It clips uint8 at 200 and divides by 255. The checkpoint applies
+affine InstanceNorm3d to the source tile before interpolating it to an
+internal 96 × 256 × 256 grid (depth × height × width). The published
+single-view A-hn branch uses 24 planes, numbered 08–31 on its 41-layer
+render (surface plane 20), and stitches probabilities with a ±3σ Gaussian
+divided by the sum of the weights. The published claim averages three
+A-hn seeds and multiplies that map by TRACE v3B. Sources at upstream
+revision 7e40c10c231b8ebe4c9ce6dbc92e4f931bee1ab3:
+
+  https://github.com/SirProdigle/pherc0306b-first-letters/blob/7e40c10c231b8ebe4c9ce6dbc92e4f931bee1ab3/docs/METHOD.md
+  https://github.com/SirProdigle/pherc0306b-first-letters/blob/7e40c10c231b8ebe4c9ce6dbc92e4f931bee1ab3/submission/code/smoke_v7.py
+  https://github.com/SirProdigle/pherc0306b-first-letters/blob/7e40c10c231b8ebe4c9ce6dbc92e4f931bee1ab3/submission/code/third_party/v8in/ink8um/modeling.py
+
+The standard A-hn assembly path uses the published source size, stride
+and weighting, with edge and supplemental tiles to cover the exported
+valid mask. The explicit comparison uses 256 × 256 native source
+pixels (2.21184 mm across) at stride 160. This gives InstanceNorm3d a
+wider field of view while retaining the checkpoint's internal grid
+and weights. It changes the source-to-encoder spatial scale by 4×
+relative to the published recipe. Both comparison models use the
+same 8.64 µm TIFF grid and one view per tile, with FP16 autocast for
+A-hn and BF16 autocast for Scroll 1. The configured A-hn member is hn4_s0_final with TIFFs 20–43 for +n and
+44–21 for -n. The local 1667_iter5 checkpoint uses its 62-plane,
+256 × 256 input, clip-200 /255 scaling, and Hann blending, with
+TIFFs 01–62 for +n and 62–01 for -n. The Scroll 1 comparison uses
+the exported physical pitch directly.
+
+  PYTHON=/home/arch/.conda/envs/vesuvius-rocm/bin/python
+  "$PYTHON" -m py_compile pipeline/*.py
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$PYTHON" \
+    pipeline/04_infer_and_render.py \
+    --assembly outputs/pherc0306b_25mm/stitched/assembly_0001 \
+    --compare-ink-models
+
+This command reads the existing 65 TIFFs and 3,019,485-pixel mask.
+It writes three_panel_{ahn,s1}_{plus,minus}.png and the corresponding
+ink_probability TIFFs. The PNG panels show center-layer CT, probability
+and the high-pass probability residual. The comparison report is
+04_ink_comparison_report.json.
+
+Measured on the RX 9070 (gfx1201). Each pass ran 149 tiles including
+four supplemental tiles. The pass timers include input staging, GPU
+inference and probability accumulation.
+
+  Checkpoint       Polarity    Pass wall seconds
+  hn4_s0_final     +n              34.961205413
+  hn4_s0_final     -n              34.691758968
+  1667_iter5       +n              13.185147006
+  1667_iter5       -n              12.945503895
+
+In-process comparison time was 104.691462163 seconds. Command wall
+time, including Python startup and four PNG and TIFF exports, was
+111.566 seconds. All four PNGs decoded at 6,954 × 2,155. Every valid
+pixel had finite probability support and all masked pixels were zero.
+The 65 source TIFFs, masks, geometry reports and baseline renders and
+maps passed the same SHA-256 manifest before and after the comparison.
+The comparison did not sample or download CT.
+
+Compared visually with the 64-pixel Hann baseline, the prominent
+bright circular hotspots are absent from the wide A-hn renders. Small
+round features remain in the high-pass images. Scroll 1 shows broader
+bands and localized blobs. The comparison did not establish a readable
+Greek sequence.

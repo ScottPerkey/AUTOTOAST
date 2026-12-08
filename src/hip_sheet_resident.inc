@@ -230,6 +230,11 @@ struct ResidentCT {
   }
 };
 
+// Single-chart w074 runs may cover the complete 38 mm claim span.  Keep this
+// cap identical to Relaxer.output_width in 03_expand_and_certify.py.
+static constexpr int resident_chart_width_cap = 5120;
+static constexpr int resident_chart_height_cap = 2048;
+
 extern "C" int sheet_ct_create(const int *bounds, const int *volume,
                                 sheet_load_tiles load, void **handle) {
   if (!load || !handle) return hipErrorInvalidValue;
@@ -880,7 +885,8 @@ extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float
                                       const uint8_t *valid, int h, int w, float spacing,
                                       int steps, int iterations, int welded, float *output,
                                       uint8_t *mask, uint8_t *bridge_mask, int *output_width) {
-  if (!handle || h < 2 || w < 2 || h > INT32_MAX/w ||
+  if (!handle || h < 2 || (!welded && h > resident_chart_height_cap) ||
+      w < 2 || w > resident_chart_width_cap || h > INT32_MAX/w ||
       (welded ? !(isfinite(spacing) && spacing > 0) : (spacing != 1 && spacing != 4)) ||
       steps < 0 || iterations < 1 || (!welded && !bridge_mask)) return hipErrorInvalidValue;
   auto &ct = *(ResidentCT *)handle;
@@ -898,7 +904,7 @@ extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float
   if (!welded) {
     ChartGrid seed = fine;
     const int march_pitch = static_cast<int>(spacing);
-    int capacity = max(0,(march_pitch == 4 ? 512 : 2048)-w);
+    int capacity = max(0,resident_chart_width_cap-w);
     int left = min(steps/march_pitch,capacity/2);
     int grown_width = w+left+min(capacity,steps/march_pitch);
     size_t grown_size = (size_t)h*grown_width;
@@ -908,7 +914,7 @@ extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float
     ChartGrid grown = {grown_xyz.data,grown_normal.data,grown_mask.data,h,grown_width};
     MarchState march = {};
     RES_TRY(march_chart(seed,grown,ct,left,capacity,steps/march_pitch,march_pitch,march));
-    fine.w = min(2048,(w+march.left+march.right-1)*march_pitch+1);
+    fine.w = min(resident_chart_width_cap,(w+march.left+march.right-1)*march_pitch+1);
     count = (size_t)h*fine.w;
     if (count > INT32_MAX) return hipErrorInvalidValue;
     RES_TRY(points.alloc(count));

@@ -26,6 +26,8 @@ MIN_SEED_PIXELS = 25_000
 # Keep native triangle offsets (9 floats per triangle) and node IDs in range.
 CLEARANCE_CHUNK_TRIANGLES = 140_000_000
 CLEARANCE_QUERY_RESERVE = 1_048_576
+SINGLE_CHART_MAX_WIDTH = 5_120
+SINGLE_CHART_MAX_HEIGHT = 2_048
 
 
 class SheetMetrics(C.Structure):
@@ -85,11 +87,17 @@ class Relaxer:
         normals = np.ascontiguousarray(normals, np.float32)
         valid = np.ascontiguousarray(valid, bool)
         h, w = valid.shape
+        if not welded and (h > SINGLE_CHART_MAX_HEIGHT or w > SINGLE_CHART_MAX_WIDTH):
+            raise ValueError(
+                f"Chart {h}x{w} exceeds single-chart capacity "
+                f"{SINGLE_CHART_MAX_HEIGHT}x{SINGLE_CHART_MAX_WIDTH}"
+            )
         if welded:
             width = w
         else:
-            capacity = max(0, (512 if spacing == 4 else 2048) - w)
-            width = min(2048, (w + min(capacity, 2 * (steps // spacing)) - 1) * spacing + 1)
+            capacity = max(0, SINGLE_CHART_MAX_WIDTH - w)
+            width = min(SINGLE_CHART_MAX_WIDTH,
+                        (w + min(capacity, 2 * (steps // spacing)) - 1) * spacing + 1)
         # Native outputs are packed at the actual width after both fronts stop.
         points = np.empty((h * width, 3), np.float32)
         mask = np.empty(h * width, bool)
@@ -479,7 +487,11 @@ def main():
         print(f"{sheet['id']}: certified={sheet['certified']}, pixels={valid.sum()}", flush=True)
     atomic_json(out / "03_report.json", dict(
         ct_only=True, sheets=reports, skipped_seed_fragments=skipped_fragments,
-        min_seed_pixels=MIN_SEED_PIXELS, roi_bytes_read=reader.roi_bytes_read, timing=dict(
+        min_seed_pixels=MIN_SEED_PIXELS, roi_bytes_read=reader.roi_bytes_read,
+        chart_grid_capacity=dict(max_columns=SINGLE_CHART_MAX_WIDTH,
+                                 max_rows=SINGLE_CHART_MAX_HEIGHT,
+                                 max_vertices=SINGLE_CHART_MAX_WIDTH * SINGLE_CHART_MAX_HEIGHT),
+        timing=dict(
             backend="hip_resident", stage_seconds=perf_counter() - start,
             march_and_relax_seconds=resident_seconds, clearance_seconds=clearance_seconds,
             export_seconds=perf_counter() - before,

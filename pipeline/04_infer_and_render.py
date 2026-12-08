@@ -1342,6 +1342,10 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--sample-only", metavar="SHEET_ID", help=argparse.SUPPRESS)
     parser.add_argument("--assembly", type=Path, help="Infer directly from an existing stitched surface volume")
+    parser.add_argument("--official-first-letters", action="store_true",
+                        help="Run SirProdigle's published TRACE v3B × three-seed A-hn recipe")
+    parser.add_argument("--official-reference-mesh", type=Path,
+                        help="Sample the full cached tifxyz reference mesh before official inference")
     parser.add_argument("--studio-softloss", action="store_true",
                         help="Run Priyank Aranke's 16-plane Studio soft-loss detector")
     parser.add_argument("--studio-reference-mesh", type=Path,
@@ -1363,6 +1367,18 @@ def main():
     polarity.add_argument("--matched-claim-product", action="store_true",
                           help="Run +n TRACE v3B and hn4_s0_final on one grid and save matched claim crops")
     args = parser.parse_args()
+    if args.official_first_letters:
+        if not args.assembly or args.output_dir or args.sample_only:
+            parser.error("--official-first-letters requires --assembly and takes no --output-dir")
+        if any((args.reverse_depth, args.dual_polarity, args.compare_ink_models,
+                args.ink_product, args.ink_product_recto, args.trace_depth_sharpen,
+                args.matched_claim_product, args.studio_softloss)):
+            parser.error("--official-first-letters cannot be combined with other inference modes")
+        ensure_environment()
+        from official_first_letters import run_official_recipe
+        run_official_recipe(args.assembly.resolve(), args.official_reference_mesh.resolve()
+                            if args.official_reference_mesh else None)
+        return
     if args.studio_sample_reference_mesh:
         if not args.assembly:
             parser.error("Reference mesh sampling requires --assembly")

@@ -33,12 +33,13 @@ MAX_GAP = 0.0
 MIN_GAP_MATCHES = 6
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.60
-MIN_RIDGE_SUPPORT = 0.25
+MIN_RIDGE_SUPPORT = 0.18
 MAX_ASSEMBLIES = 5
 MERGE_RADIUS = 1.5
 SUPPORT_RADIUS = 1.5
 RIDGE_SEARCH = 6.0
 POLISH_RADIUS = 1.5
+CENTERLINE_RADIUS = 12.0
 RIM = ndi.generate_binary_structure(2, 1)
 RIM[1, 1] = False
 
@@ -457,6 +458,133 @@ def snap_composite(chart, normals, cfg, cache, hip, *, radius=RIDGE_SEARCH, seam
                 return int(accepted.sum())
         chart.xyz[retry] = original[retry]
         accepted[retry] = False
+
+
+def smooth_centerline_depth(depth, supported, valid):
+    """Denoise CT ridge shifts without averaging across depth discontinuities."""
+    observed = supported & valid & np.isfinite(depth)
+    if not observed.any():
+        raise WeldedGeometryError("Wide-band CT profile found no papyrus centerline candidates")
+    # Fill unsupported vertices from their nearest CT profile candidate. This
+    # carries the measured shift through holes instead of biasing it toward 0.
+    nearest = ndi.distance_transform_edt(~observed, return_distances=False,
+                                         return_indices=True)
+    field = np.asarray(depth[tuple(nearest)], np.float32)
+    field[observed] = depth[observed]
+
+    # A median pass removes isolated profile maxima while preserving genuine
+    # chart-scale depth steps.
+    median = ndi.median_filter(field, size=5, mode="nearest")
+    field[valid] = median[valid]
+
+    # Small bilateral passes smooth local noise but assign negligible weight
+    # across a large normal-depth jump (for example, to a neighboring wrap).
+    h, w = valid.shape
+    for _ in range(2):
+        numerator = field.copy()
+        denominator = np.ones_like(field)
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                if dx == 0 and dy == 0:
+                    continue
+                y0, y1 = max(0, -dy), min(h, h - dy)
+                x0, x1 = max(0, -dx), min(w, w - dx)
+                src = field[y0:y1, x0:x1]
+                dst = field[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+                pair = valid[y0:y1, x0:x1] & valid[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+                spatial = np.exp(-(dx * dx + dy * dy) / 8.0)
+                weight = spatial * np.exp(-0.5 * ((dst - src) / 2.5) ** 2) * pair
+                numerator[y0:y1, x0:x1] += weight * dst
+                denominator[y0:y1, x0:x1] += weight
+        field[valid] = (numerator / denominator)[valid]
+    return np.clip(field, -CENTERLINE_RADIUS, CENTERLINE_RADIUS)
+
+
+def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
+    """Snap the welded sheet to CT-only ridge centers across a wide normal band."""
+    geometry = module("03_expand_and_certify")
+    current_normals = hip.vertex_normals(chart)
+    reverse = chart.valid & (np.sum(current_normals * normals, axis=-1) < 0)
+    current_normals[reverse] *= -1
+    normals[chart.valid] = current_normals[chart.valid]
+    usable = (chart.valid & geometry.G.in_bounds(chart.xyz, cfg)
+              & (np.linalg.norm(normals, axis=-1) > 0.99))
+    rows, cols = np.nonzero(usable)
+    points = np.ascontiguousarray(chart.xyz[usable], np.float32)
+    reference = np.ascontiguousarray(normals[usable], np.float32)
+    shifts = np.full(len(points), np.nan, np.float32)
+    if len(points):
+        project = cache.lib.sheet_composite_shifts
+        p, i = C.c_void_p, C.c_int
+        project.argtypes = [p, p, p, p, i, i, p]
+        flags = np.full(len(points), 3, np.uint8)
+        cache.loader.check(project(cache.handle, ptr(points), ptr(reference), ptr(flags),
+                                   len(points), int(2 * CENTERLINE_RADIUS), ptr(shifts)))
+    raw = np.full(chart.valid.shape, np.nan, np.float32)
+    supported = np.zeros(chart.valid.shape, bool)
+    # Use the resident HIP ridge query to vet profile peaks against its full
+    # trilinear CT ridge detector. The search radius cannot reach the adjacent
+    # wrap, which is typically 15–20 voxels away.
+    tracked = np.full(len(points), np.nan, np.float32)
+    direct_candidates = 0
+    for start in range(0, len(points), 131072):
+        stop = min(start + 131072, len(points))
+        snapped, measured, strength = cache.query(
+            points[start:stop], reference[start:stop], CENTERLINE_RADIUS,
+        )
+        alignment = np.abs(np.einsum("ij,ij->i", measured, reference[start:stop]))
+        delta = snapped - points[start:stop]
+        depth = np.einsum("ij,ij->i", delta, reference[start:stop])
+        tangent = delta - depth[:, None] * reference[start:stop]
+        hit = ((strength > 0) & (alignment >= 0.9)
+               & (np.linalg.norm(tangent, axis=1) <= 0.75)
+               & (np.abs(depth) <= CENTERLINE_RADIUS))
+        direct_candidates += int(hit.sum())
+        tracked[start:stop][hit] = depth[hit]
+    # Keep a valid intensity-profile peak as a fallback where the ridge
+    # detector has no candidate at this vertex.
+    profile_hit = np.isfinite(shifts)
+    tracked[~np.isfinite(tracked) & profile_hit] = shifts[~np.isfinite(tracked) & profile_hit]
+    raw[rows, cols] = tracked
+    supported[rows, cols] = np.isfinite(tracked)
+    depth = smooth_centerline_depth(raw, supported, usable)
+
+    original = chart.xyz.copy()
+    baseline_bad = metric_violations(chart, MAX_UV_COSINE, hip.uv_pitch)
+    moved = usable & (np.abs(depth) > 1e-4)
+    chart.xyz[moved] += depth[moved, None] * normals[moved]
+    accepted = moved.copy()
+    while True:
+        defects = metric_violations(chart, MAX_UV_COSINE, hip.uv_pitch) & ~baseline_bad
+        if not defects.any():
+            break
+        rollback = ndi.binary_dilation(defects) & accepted
+        if not rollback.any():
+            rollback = ndi.maximum_filter(defects, size=19) & accepted
+            if not rollback.any():
+                break
+        chart.xyz[rollback] = original[rollback]
+        accepted[rollback] = False
+
+    # Recompute and lightly smooth the exported normal field after displacement.
+    tracked_normals = hip.vertex_normals(chart)
+    reverse = usable & (np.sum(tracked_normals * normals, axis=-1) < 0)
+    tracked_normals[reverse] *= -1
+    smoothed = np.stack([ndi.gaussian_filter(tracked_normals[..., axis], 0.75,
+                                              mode="nearest") for axis in range(3)], axis=-1)
+    length = np.linalg.norm(smoothed, axis=-1, keepdims=True)
+    tracked_normals[usable] = smoothed[usable] / np.maximum(length[usable], 1e-8)
+    normals[usable] = tracked_normals[usable]
+    return dict(vertices=int(usable.sum()), profile_candidates=int(supported.sum()),
+                direct_ridge_candidates=direct_candidates,
+                moved_vertices=int(accepted.sum()), radius_voxels=CENTERLINE_RADIUS,
+                profile_step_voxels=0.5,
+                median_depth_voxels=float(np.median(depth[usable])),
+                p10_depth_voxels=float(np.percentile(depth[usable], 10)),
+                p90_depth_voxels=float(np.percentile(depth[usable], 90)),
+                std_depth_voxels=float(np.std(depth[usable])),
+                positive_jacobian_verified=not bool(
+                    (metric_violations(chart, MAX_UV_COSINE, hip.uv_pitch) & ~baseline_bad).any()))
 
 
 def relax_welded(chart, normals, cfg, relaxer, hip, cache, *, min_retention=MIN_RETENTION):
@@ -1236,10 +1364,17 @@ def main():
                     )
                     metrics.update(polished)
                     timings["post_arap_ridge_polish"] = perf_counter() - phase_start
+                phase_start = perf_counter()
+                diagnostic["wide_band_centerline_lock"] = wide_band_centerline_lock(
+                    chart, normals, cfg, cache, hip, owner,
+                )
+                timings["wide_band_centerline_lock"] = perf_counter() - phase_start
             region = crop_region(chart.valid)
             chart = Chart(chart.xyz[region], chart.valid[region], chart.name)
             if len(group) > 1:
-                diagnostic["final_source_boundary_steps"] = ownership_steps(chart, owner[region])
+                diagnostic["final_source_boundary_steps"] = ownership_steps(
+                    chart, owner[region], normals[region],
+                )
             retained = np.bincount(owner[region][chart.valid] + 1, minlength=len(charts) + 1)
             for i, placement in zip(group, placements):
                 placement["retained_source_pixels"] = int(retained[i + 1])

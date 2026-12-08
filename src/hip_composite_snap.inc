@@ -62,9 +62,11 @@ static __global__ void composite_profiles(TileDirectory ct, const float3 *xyz,
         right = __fadd_rn(right,__fmul_rn(weights[j],value));
       }
       float curvature = (2*center-left)-right, offset = 0.5f*(k-1);
-      if (left_ok && center_ok && right_ok && (flags[i] == 2 || fabsf(offset) <= 0.5f) &&
+      if (left_ok && center_ok && right_ok && (flags[i] >= 2 || fabsf(offset) <= 0.5f) &&
           center >= 2 && center >= left && center >= right && curvature >= 0.12f) {
-        float score = center-1.5f*(offset*offset);
+        // Mode 3 is the sheet centerline lock: rank CT ridge strength across
+        // the full band without the legacy near-zero displacement prior.
+        float score = flags[i] >= 3 ? center : center-1.5f*(offset*offset);
         if (score > best) {
           best = score;
           shift = fminf(0.5f*steps,fmaxf(-0.5f*steps,offset+0.25f*(right-left)/curvature));

@@ -7,7 +7,7 @@ struct TileDirectory {
   uint8_t *availability;
 };
 
-enum { tile_w = 84, tile_h = 84, tile_d = 52,
+enum { tile_w = 104, tile_h = 104, tile_d = 72,
        tile_bytes = tile_w * tile_h * tile_d, slab_tiles = 32 };
 
 static __device__ const uint8_t *resident_tile(TileDirectory ct, float3 p, float3 &origin,
@@ -29,7 +29,7 @@ static __device__ const uint8_t *resident_tile(TileDirectory ct, float3 p, float
       ct.requests[atomicAdd(ct.missing, 1)] = id;
     return nullptr;
   }
-  origin = make_float3(x*64-10, y*64-10, z*32-10);
+  origin = make_float3(x*64-20, y*64-20, z*32-20);
   available = ct.availability[id];
   return ct.slabs[slot/slab_tiles] + (slot%slab_tiles)*tile_bytes;
 }
@@ -60,8 +60,8 @@ static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
   snapped = p;
   normal = n;
   strength = 0;
-  if (!(p.x >= 10 && p.y >= 10 && p.z >= 10 &&
-        p.x < ct.volume.x-10 && p.y < ct.volume.y-10 && p.z < ct.volume.z-10))
+  if (!(p.x >= 20 && p.y >= 20 && p.z >= 20 &&
+        p.x < ct.volume.x-20 && p.y < ct.volume.y-20 && p.z < ct.volume.z-20))
     return;
   float3 origin;
   uint8_t available;
@@ -265,8 +265,8 @@ static __global__ void localize_ridge_queries(TileDirectory ct, const float3 *xy
   float3 p = xyz[i], origin;
   uint8_t available;
   const uint8_t *tile = nullptr;
-  if (p.x >= 10 && p.y >= 10 && p.z >= 10 &&
-      p.x < ct.volume.x-10 && p.y < ct.volume.y-10 && p.z < ct.volume.z-10)
+  if (p.x >= 20 && p.y >= 20 && p.z >= 20 &&
+      p.x < ct.volume.x-20 && p.y < ct.volume.y-20 && p.z < ct.volume.z-20)
     tile = resident_tile(ct,p,origin,available);
   if (tile && !resident_footprint(p,origin,available,search)) tile = nullptr;
   local[i] = tile ? add(p,mul(origin,-1)) : p;
@@ -278,7 +278,7 @@ static __global__ void restore_ridge_world(const float3 *world, float3 *local,
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= count || !tiles[i]) return;
   float3 p = world[i];
-  float3 origin = make_float3((int)(p.x/64)*64-10,(int)(p.y/64)*64-10,(int)(p.z/32)*32-10);
+  float3 origin = make_float3((int)(p.x/64)*64-20,(int)(p.y/64)*64-20,(int)(p.z/32)*32-20);
   local[i] = add(local[i],origin);
 }
 

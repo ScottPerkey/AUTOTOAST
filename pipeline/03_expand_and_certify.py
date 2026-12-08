@@ -60,6 +60,10 @@ def chart_metrics(xyz, valid, spacing_bounds=(0.45, 1.85)):
 class Relaxer:
     def __init__(self, reader, iterations):
         self.field = G.S.RidgeField(reader)
+        # The stitch centerline lock searches twelve voxels along each normal.
+        # Give its resident HIP tiles a twenty-voxel halo for that search plus
+        # the detector's tensor and interpolation footprint.
+        self.field.halo = 20
         self.iterations = iterations
         self.loader = G.S.TileLoader(self.field, partial=reader.offline)
         self.lib = library("libhip_sheet_geometry.so")

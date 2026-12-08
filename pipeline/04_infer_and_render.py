@@ -50,6 +50,10 @@ TTA_TRANSFORMS = ((0, False), (1, False), (0, True), (1, True))
 PRODUCT_RECTO_TILE = 256
 PRODUCT_RECTO_STRIDE = 128
 PRODUCT_RECTO_TTA = tuple((rotation, flip) for rotation in range(4) for flip in (False, True))
+STUDIO_TILE_SIZE = 256
+STUDIO_TILE_STRIDE = 128
+STUDIO_DEPTH = 16
+STUDIO_CHECKPOINT_SHA256 = "96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90"
 BACKGROUND_SIGMA = 48
 TILE_BATCH_SIZE = 8
 INTACT_PERCENTILE = 35
@@ -564,6 +568,188 @@ def infer_surface(folder, model, torch, functional, *, uv_pitch=1):
     nearest = ndi.distance_transform_edt(
         ~valid, return_distances=False, return_indices=True,
     )
+
+
+def load_studio_model(torch):
+    """Load Priyank Aranke's released Studio soft-loss model from local files."""
+    from safetensors.torch import load_file
+
+    checkpoint = ROOT / "models/studio-softloss-20261023/studio-softloss-20261023-ema.safetensors"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"Download the Studio checkpoint to {checkpoint}")
+    with checkpoint.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != STUDIO_CHECKPOINT_SHA256:
+        raise ValueError(f"Studio soft-loss checkpoint SHA-256 mismatch: {checkpoint}")
+    source = ROOT / "models/studio-softloss-20261023/model.py"
+    if not source.is_file():
+        raise FileNotFoundError(f"Missing upstream Studio model definition: {source}")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("studio_softloss_model", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    model = module.DeepResidualUNet(deeper=False)
+    model.load_state_dict(load_file(str(checkpoint), device="cpu"), strict=True)
+    return checkpoint, model.eval().to("cuda")
+
+
+def studio_tile_starts(size):
+    last = max(0, size - STUDIO_TILE_SIZE)
+    return sorted({*range(0, last + 1, STUDIO_TILE_STRIDE), last})
+
+
+def studio_hann(size):
+    window = 0.5 - 0.5 * np.cos(2 * np.pi * (np.arange(size) + 0.5) / size)
+    return np.outer(window, window).astype(np.float32)
+
+
+def infer_studio_softloss(folder, model, torch, *, suffix=""):
+    """Infer the 16-plane Studio input with uint8 clipping and Hann blending."""
+    layers, valid = load_surface_volume(folder)
+    if len(layers) != SURFACE_DEPTH:
+        raise ValueError("Studio inference requires the synchronized 65-plane stack")
+    h, w = valid.shape
+    center = SURFACE_DEPTH // 2
+    # The released recipe reads planes 23 down to 8. On our centered stack this
+    # is +7 through -8 along the stored +normal axis (polarity +1).
+    indices = center + np.arange(7, -9, -1)
+    if len(indices) != STUDIO_DEPTH or indices.min() < 0 or indices.max() >= SURFACE_DEPTH:
+        raise ValueError("The 65-plane stack cannot provide the released Studio depth window")
+    depth = np.stack([layers[i] for i in indices])
+    tiles = [(y, x) for y in studio_tile_starts(h) for x in studio_tile_starts(w)
+             if valid[y:min(y + STUDIO_TILE_SIZE, h),
+                      x:min(x + STUDIO_TILE_SIZE, w)].any()]
+    window = studio_hann(STUDIO_TILE_SIZE)
+    accumulated = np.zeros((h, w), np.float32)
+    weights = np.zeros_like(accumulated)
+
+    def prepare(position):
+        y, x = position
+        rows = np.minimum(np.arange(y, y + STUDIO_TILE_SIZE), h - 1)
+        cols = np.minimum(np.arange(x, x + STUDIO_TILE_SIZE), w - 1)
+        tile = depth[:, rows[:, None], cols[None, :]].copy()
+        tile[:, ~valid[rows[:, None], cols[None, :]]] = 0
+        return np.minimum(tile, 200).astype(np.float32) / 255.0
+
+    def predict(batch):
+        inputs = batch[:, None]
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            logits = model(inputs).float()
+        if logits.ndim != 4 or logits.shape[:2] != (len(batch), 1):
+            raise ValueError(f"Unexpected Studio checkpoint output: {tuple(logits.shape)}")
+        return logits[:, 0].sigmoid().cpu().numpy()
+
+    print(f"{folder.name}: Studio soft-loss +n, layers {indices[0]}..{indices[-1]}, "
+          f"{len(tiles)} tiles, 256 px Hann blend", flush=True)
+    for first in range(0, len(tiles), 1):
+        position = tiles[first]
+        batch = prepare(position)[None]
+        for _, probability in fit_tile_batch(batch, predict, torch):
+            y, x = position
+            region = np.s_[y:min(y + STUDIO_TILE_SIZE, h), x:min(x + STUDIO_TILE_SIZE, w)]
+            th, tw = accumulated[region].shape
+            blend = window[:th, :tw]
+            accumulated[region] += probability[0, :th, :tw] * blend
+            weights[region] += blend
+        if (first + 1) % 128 == 0:
+            print(f"  {first + 1}/{len(tiles)} tiles", flush=True)
+    if np.any(weights[valid] <= 0):
+        raise RuntimeError("Studio Hann tiling left valid pixels uncovered")
+    probability = np.divide(accumulated, np.maximum(weights, 1e-12),
+                            out=np.zeros_like(accumulated), where=weights > 0)
+    probability[~valid] = 0
+    probability_path = folder / f"studio_softloss_probability{suffix}.tif"
+    tifffile.imwrite(probability_path, probability)
+
+    # Claim bounds are xyxy in the 4,900 x 1,927 synchronized view.
+    x0, y0, x1, y1 = 250, 415, 4648, 1521
+    crop = probability[y0:y1, x0:x1]
+    crop_valid = valid[y0:y1, x0:x1]
+    if crop.shape != (1106, 4398) or not crop_valid.any():
+        raise ValueError(f"Unexpected Studio claim crop {crop.shape} or no valid pixels")
+    low, high = np.percentile(crop[crop_valid], [50, 99.9])
+    gray = np.full(crop.shape, 255, np.uint8)
+    gray[crop_valid] = 255 - np.rint(
+        np.clip((crop[crop_valid] - low) / max(float(high - low), 1e-12), 0, 1) * 255
+    ).astype(np.uint8)
+    image_folder = folder.parent if suffix == "_reference" else folder
+    image_path = image_folder / f"claim_box_studio_{'reference' if suffix == '_reference' else 'autotoast'}.png"
+    if not cv2.imwrite(str(image_path), gray):
+        raise OSError(f"Could not write Studio claim crop: {image_path}")
+    return dict(
+        checkpoint=str((ROOT / "models/studio-softloss-20261023"
+                        / "studio-softloss-20261023-ema.safetensors").resolve()),
+        checkpoint_sha256=STUDIO_CHECKPOINT_SHA256, polarity=1, depth_indices=indices.tolist(),
+        input_normalization="clip uint8 at 200, divide by 255", tile_size=STUDIO_TILE_SIZE,
+        stride=STUDIO_TILE_STRIDE, blending="pixel-centered 2-D Hann weighted probability average",
+        autocast_dtype="bfloat16", tile_count=len(tiles), probability=str(probability_path.resolve()),
+        image=str(image_path.resolve()), crop_xyxy=[x0, y0, x1, y1], crop_shape=list(gray.shape),
+        display_percentiles_median_p999=[float(low), float(high)],
+    )
+
+
+def sample_reference_mesh(assembly, mesh_dir):
+    """Interpolate cached w074 carrier coordinates onto the assembly's 8.64 µm UV grid."""
+    cfg = configuration(assembly.parents[1])
+    stage = module("01_stream_and_seed")
+    reader = stage.open_native_ct(cfg)
+    mesh_dir = Path(mesh_dir)
+    destination = assembly / "studio_reference"
+    destination.mkdir(exist_ok=True)
+    target_shape = np.load(assembly / "valid.npy", mmap_mode="r").shape
+    source_xyz = np.stack([tifffile.imread(mesh_dir / f"{axis}.tif") for axis in "xyz"], axis=-1)
+    source_valid = np.isfinite(source_xyz).all(axis=-1) & (source_xyz >= 0).all(axis=-1)
+    if not source_valid.any():
+        raise ValueError("Reference w074 mesh has no valid coordinates")
+    nearest = ndi.distance_transform_edt(~source_valid, return_distances=False, return_indices=True)
+    filled = source_xyz.copy()
+    filled[~source_valid] = source_xyz[nearest[0][~source_valid], nearest[1][~source_valid]]
+    scale = 115.741 * 0.1728
+    if abs(scale - 20.0) > 0.001:
+        raise ValueError("Unexpected reference claim-frame mesh scale")
+    height, width = target_shape
+    xyz = np.lib.format.open_memmap(destination / "xyz.npy", mode="w+", dtype=np.float32,
+                                    shape=(height, width, 3))
+    valid = np.lib.format.open_memmap(destination / "valid.npy", mode="w+", dtype=bool,
+                                      shape=(height, width))
+    for y0 in range(0, height, 96):
+        y1 = min(y0 + 96, height)
+        yy, xx = np.mgrid[y0:y1, 0:width]
+        coords = np.stack((yy / scale, xx / scale))
+        support = ndi.map_coordinates(source_valid.astype(np.float32), coords, order=1,
+                                      mode="constant", cval=0)
+        valid[y0:y1] = support > 0.999
+        for axis in range(3):
+            xyz[y0:y1, :, axis] = ndi.map_coordinates(
+                filled[..., axis], coords, order=1, mode="nearest",
+            )
+    xyz.flush(); valid.flush()
+    normals = np.lib.format.open_memmap(destination / "normals.npy", mode="w+", dtype=np.float32,
+                                        shape=(height, width, 3))
+    for y0 in range(0, height, 96):
+        y1 = min(y0 + 96, height)
+        lo, hi = max(0, y0 - 1), min(height, y1 + 1)
+        plane = np.asarray(xyz[lo:hi])
+        dx = np.gradient(plane, axis=1)[y0 - lo:y1 - lo]
+        dy = np.gradient(plane, axis=0)[y0 - lo:y1 - lo]
+        normal = np.cross(dx, dy)
+        normal /= np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1e-12)
+        normals[y0:y1] = normal.astype(np.float32)
+    ref_normals = np.asarray(normals[::8, ::8]).reshape(-1, 3)
+    own_normals = np.asarray(np.load(assembly / "normals.npy", mmap_mode="r")[::8, ::8]).reshape(-1, 3)
+    overlap = np.asarray(valid[::8, ::8]).reshape(-1) & np.load(assembly / "valid.npy", mmap_mode="r")[::8, ::8].reshape(-1)
+    if overlap.any() and np.median(np.sum(ref_normals[overlap] * own_normals[overlap], axis=1)) < 0:
+        normals[:] *= -1
+        normals.flush()
+    del xyz, valid, normals
+    coverage = sample_assembly(
+        destination, reader, np.load(destination / "xyz.npy", mmap_mode="r"),
+        np.load(destination / "normals.npy", mmap_mode="r"),
+        np.load(destination / "valid.npy"), module("02_grow_vertical"), 1.0,
+    )
+    np.save(destination / "inference_valid.npy", coverage)
+    reader.close()
+    return destination
     tiles, window = surface_tiles(valid)
     support = np.maximum(ndi.gaussian_filter(valid.astype(np.float32), 2.0), 0.25)
     panels, ranges = [], []
@@ -1156,6 +1342,11 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--sample-only", metavar="SHEET_ID", help=argparse.SUPPRESS)
     parser.add_argument("--assembly", type=Path, help="Infer directly from an existing stitched surface volume")
+    parser.add_argument("--studio-softloss", action="store_true",
+                        help="Run Priyank Aranke's 16-plane Studio soft-loss detector")
+    parser.add_argument("--studio-reference-mesh", type=Path,
+                        help="Also sample this cached tifxyz mesh and render the reference comparison")
+    parser.add_argument("--studio-sample-reference-mesh", type=Path, help=argparse.SUPPRESS)
     polarity = parser.add_mutually_exclusive_group()
     polarity.add_argument("--reverse-depth", action="store_true",
                           help="Feed the assembly TIFFs in descending depth order")
@@ -1172,12 +1363,53 @@ def main():
     polarity.add_argument("--matched-claim-product", action="store_true",
                           help="Run +n TRACE v3B and hn4_s0_final on one grid and save matched claim crops")
     args = parser.parse_args()
+    if args.studio_sample_reference_mesh:
+        if not args.assembly:
+            parser.error("Reference mesh sampling requires --assembly")
+        ensure_environment()
+        sample_reference_mesh(args.assembly.resolve(), args.studio_sample_reference_mesh.resolve())
+        return
+    if args.studio_softloss:
+        if not args.assembly or args.sample_only or args.output_dir:
+            parser.error("--studio-softloss requires --assembly and takes no --output-dir")
+        if any((args.reverse_depth, args.dual_polarity, args.compare_ink_models,
+                args.ink_product, args.ink_product_recto, args.trace_depth_sharpen,
+                args.matched_claim_product)):
+            parser.error("--studio-softloss cannot be combined with other inference modes")
     product = args.ink_product or args.ink_product_recto or args.matched_claim_product
     if (args.reverse_depth or args.dual_polarity or args.compare_ink_models or product or args.trace_depth_sharpen) and (not args.assembly or args.sample_only):
         parser.error("Depth-order options require assembly inference")
     if args.output_dir is None and (args.sample_only or not args.assembly):
         parser.error("--output-dir is required for sampling or patch inference")
     ensure_environment()
+    if args.studio_softloss:
+        assembly = args.assembly.resolve()
+        if args.studio_reference_mesh:
+            reference = assembly / "studio_reference"
+            if not (reference / "surface_volume/00.tif").is_file():
+                subprocess.run(
+                    [PYTHON, str(Path(__file__).resolve()), "--assembly", str(assembly),
+                     "--studio-sample-reference-mesh", str(args.studio_reference_mesh.resolve())],
+                    env=environment(), check=True,
+                )
+        import torch
+        if not torch.cuda.is_available():
+            raise RuntimeError("ROCm Torch GPU is unavailable; Studio inference requires HIP")
+        torch.set_num_threads(2)
+        device = torch.cuda.get_device_properties(0)
+        if not device.gcnArchName.startswith("gfx1201") or not torch.cuda.is_bf16_supported():
+            raise RuntimeError(f"Studio mode requires bf16 on gfx1201; found {device.gcnArchName}")
+        checkpoint, model = load_studio_model(torch)
+        results = [infer_studio_softloss(assembly, model, torch)]
+        if args.studio_reference_mesh:
+            results.append(infer_studio_softloss(assembly / "studio_reference", model, torch,
+                                                 suffix="_reference"))
+        atomic_json(assembly / "studio_softloss_report.json", dict(
+            checkpoint=str(checkpoint.resolve()), checkpoint_sha256=STUDIO_CHECKPOINT_SHA256,
+            model="DeepResidualUNet(deeper=False)", device=device.name,
+            gpu_architecture=device.gcnArchName, autocast_dtype="bfloat16", results=results,
+        ))
+        return
     out = args.output_dir.resolve() if args.output_dir else None
     if args.sample_only:
         folder = args.assembly or out / "surfaces" / args.sample_only

@@ -230,6 +230,36 @@ the panels show inpainted CT texture (slice 30), reverse-orientation ink
 probability (`1667_iter5`), and community ground-truth ink labels
 (`inklabels_v2`).
 
+## PHerc. 0306B CT-Only Milestone and Grand Prize Phase
+
+The latest hard-mode validation uses PHerc. 0306B native CT at 8.640 µm and
+116 keV. Across the 41.46 × 17.21 mm `w074` claim box, autonomous CT-only
+segmentation reached 95.73% valid coverage. After normalized seam smoothing at
+$\sigma = 45$ px and a ±8-voxel CT ridge lock, the median signed normal offset
+was +0.13 voxels. The measured geometry is in
+`outputs/pherc0306b_w074_full/stitched/assembly_0001_smooth/`.
+
+TRACE v3B × A-hn rendering reached p99.9 = 0.6463, compared with 0.630 on the
+human-edited reference mesh. The render recovers clear Greek letterforms
+`ΙΟΤΙΚ... Ω` with zero manual mesh edits. Geometry and rendering inputs for this
+result are CT-derived; the reference mesh is used only for the stated output
+comparison.
+
+PHerc. 0306B is a crushed half-scroll and is excluded from the Grand Prize
+eligibility list. Its damaged geometry makes it a hard-mode validation
+benchmark, separate from the prize candidate search. The project is now moving
+to the $800,000 Grand Prize phase, which requires 70%+ full-scroll unrolling.
+The eligible cylinders are `PHerc. 268`, `PHerc. 1447`, `PHerc. 800`,
+`PHerc. 1218`, `PHerc. 1203`, and `PHerc. 191`.
+
+CT cleanliness ranking proceeds in two stages. Stage 1 screens all six
+cylinders with a 32× pyramid and sparse probes at native resolution. A probe
+counts as a ridge candidate when $|n \cdot n_{CT}| \ge 0.90$; accepted ridges
+must have at least 4.5 voxels of wrap separation. Stage 2 examines the top two
+candidates with five full-cross-section horizontal CT slabs, ordered from top
+to bottom. The first stage ranks cheaply across the eligible set; the second
+checks the leading cylinders across their full cross-sections before selection.
+
 ## References
 
 - Seales, W. B., Parker, C. S., Segal, M., Tov, E., Shor, P., and Porath, Y.

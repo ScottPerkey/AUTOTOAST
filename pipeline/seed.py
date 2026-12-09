@@ -57,7 +57,7 @@ def detect_seeds(field, xy, zb, z, max_seeds):
     yy, xx = np.mgrid[y0 + 12:y1 - 12:4, x0 + 12:x1 - 12:4]
     queries = np.column_stack((xx.ravel(), yy.ravel(), np.full(xx.size, z)))
     points, directions, score = field.query(queries)
-    score[np.abs(directions[:, 2]) > 0.75] = 0
+    score[np.abs(directions[:, 2]) > 0.85] = 0
     # Limit candidates per spatial bucket so a bright region cannot dominate
     # the shortlist. Rank resulting chains by supported extent.
     buckets = set()
@@ -88,7 +88,7 @@ def detect_seeds(field, xy, zb, z, max_seeds):
         raw_pts, raw_n, raw_score = field.query(pts)
         disp = np.linalg.norm(raw_pts - pts, axis=-1)
         align = np.abs(np.sum(raw_n * traced_n, axis=-1))
-        ok = (raw_score > 0) & (disp <= 0.75) & (align >= 0.90) & (np.abs(raw_n[:, 2]) <= 0.75)
+        ok = (raw_score > 0) & (disp <= 0.75) & (align >= 0.90) & (np.abs(raw_n[:, 2]) <= 0.85)
         best = []
         cur = []
         for idx, is_ok in enumerate(ok):

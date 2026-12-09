@@ -376,7 +376,7 @@ static __global__ void trace_resident(TileDirectory ct, AnchorTrace *traces, int
     float3 point, normal;
     float strength;
     bool fault = false;
-    resident_ridge(ct,predicted,n,1.5f,point,normal,strength,0.85f,&fault);
+    resident_ridge(ct,predicted,n,1.5f,point,normal,strength,0.75f,&fault);
     if (fault) break;
     bool hit = strength > 0;
     trace.gaps = hit ? 0 : trace.gaps+1;

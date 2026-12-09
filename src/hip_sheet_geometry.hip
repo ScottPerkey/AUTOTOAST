@@ -106,7 +106,7 @@ static __device__ void find_ridge(const uint8_t *t, int d, int h, int w,
     return;
   float coherence;
   float3 n = tensor_normal(t, w, h, p, &coherence);
-  if (coherence < 0.52f)
+  if (coherence < 0.32f)
     return;
   if (dot(n, old) < 0)
     n = mul(n, -1);

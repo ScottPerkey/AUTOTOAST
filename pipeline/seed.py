@@ -88,16 +88,25 @@ def detect_seeds(field, xy, zb, z, max_seeds):
         raw_pts, raw_n, raw_score = field.query(pts)
         disp = np.linalg.norm(raw_pts - pts, axis=-1)
         align = np.abs(np.sum(raw_n * traced_n, axis=-1))
-        ok = (raw_score > 0) & (disp <= 0.75) & (align >= 0.90) & (np.abs(raw_n[:, 2]) <= 0.85)
+        ok = (raw_score > 0) & (disp <= 1.0) & (align >= 0.85) & (np.abs(raw_n[:, 2]) <= 0.85)
         best = []
         cur = []
+        gaps = 0
         for idx, is_ok in enumerate(ok):
             if is_ok:
+                gaps = 0
                 cur.append((pts[idx], raw_n[idx], True))
                 if len(cur) > len(best):
                     best = cur
             else:
-                cur = []
+                gaps += 1
+                if gaps <= 3 and cur:
+                    cur.append((pts[idx], traced_n[idx], False))
+                else:
+                    cur = []
+                    gaps = 0
+        while best and not best[-1][2]:
+            best.pop()
         return best
 
     chains = [verified_span(c) for c in chains]

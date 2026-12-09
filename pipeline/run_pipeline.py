@@ -5,30 +5,29 @@ Each stage runs in a fresh process so custom HIP and Torch never share a runtime
 """
 
 import argparse
-import ctypes as C
-import importlib.util
 from itertools import product
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
 from time import perf_counter
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pipeline.common import (
+    FULL_SHEET_SPAN_MM, NO_PATCH_GEOMETRY, atomic_json, configuration,
+    ensure_environment, environment, python_executable,
+)
+if __name__ == "__main__":
+    ensure_environment()
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[1]
-PYTHON = "/home/arch/.conda/envs/vesuvius-rocm/bin/python"
-PRELOAD = "/opt/rocm/lib/libhsa-runtime64.so"
-NO_PATCH_GEOMETRY = 2
-LEGACY_ASSEMBLY_UV_PITCH = 2
-NATIVE_VOXEL_UM = 2.399
-PHERC0306B_VOXEL_UM = 8.64
-MODEL_PITCH_UM = 7.91
-MODEL_PITCH_VOXELS = MODEL_PITCH_UM / NATIVE_VOXEL_UM
-AIR_GAP_RIDGE_MAX = 60
-FULL_SHEET_SPAN_MM = 15.0
+from pipeline.ct import open_native_ct
+from pipeline.geometry import RidgeField
+from pipeline.profiles import ROOT, available_scans, is_coarse_scroll, is_pherc0306b, resolve_profile
+
 STAGES = (
     "01_stream_and_seed",
     "02_grow_vertical",
@@ -36,126 +35,6 @@ STAGES = (
     "04_infer_and_render",
     "05_stitch_and_export",
 )
-
-
-def is_pherc0306b(cfg):
-    return cfg.get("scan") == "PHerc0306B"
-
-
-def native_pitch_um(cfg):
-    scan = cfg.get("scan", "PHerc1667")
-    if scan == "PHerc1667":
-        return NATIVE_VOXEL_UM
-    if scan == "PHerc0306B":
-        return PHERC0306B_VOXEL_UM
-    if scan == "PHerc0813":
-        return 9.362
-    ranking = ROOT / "outputs/scroll_cleanliness_ranking.json"
-    if ranking.is_file():
-        for entry in json.loads(ranking.read_text()).get("ranked", []):
-            if entry.get("scan") == scan and "voxel_um" in entry:
-                return float(entry["voxel_um"])
-    raise ValueError(f"Unknown native voxel pitch for scan {scan}")
-
-
-def is_coarse_scroll(cfg):
-    return native_pitch_um(cfg) >= 6.0
-
-def assembly_pitch_voxels(cfg):
-    if is_coarse_scroll(cfg):
-        return 1.0
-    return MODEL_PITCH_UM / native_pitch_um(cfg)
-
-
-def environment():
-    env = os.environ.copy()
-    env.update(LD_PRELOAD=PRELOAD, HIP_VISIBLE_DEVICES="0")
-    return env
-
-
-def ensure_environment():
-    """Re-exec before importing any GPU runtime, including direct stage calls."""
-    if (
-        Path(sys.executable).resolve() != Path(PYTHON).resolve()
-        or os.environ.get("HIP_VISIBLE_DEVICES") != "0"
-        or PRELOAD not in os.environ.get("LD_PRELOAD", "").split(":")
-    ):
-        os.execve(PYTHON, [PYTHON, *sys.argv], environment())
-
-
-def json_scalar(value):
-    """Convert NumPy scalars wherever the JSON encoder encounters them."""
-    if isinstance(value, np.bool_):
-        return bool(value)
-    if isinstance(value, np.integer):
-        return int(value)
-    if isinstance(value, np.floating):
-        return float(value)
-    if isinstance(value, np.generic):
-        scalar = value.item()
-        if not isinstance(scalar, np.generic):
-            return scalar
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-
-
-def atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(value, indent=2, allow_nan=False, default=json_scalar) + "\n"
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                            suffix=".partial", delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(payload)
-            stream.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
-def module(name):
-    """Import a numbered stage without extra helper Python files."""
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(
-        name, ROOT / "pipeline" / (name + ".py")
-    )
-    result = importlib.util.module_from_spec(spec)
-    sys.modules[name] = result
-    spec.loader.exec_module(result)
-    return result
-
-
-def ptr(array):
-    if not array.flags.c_contiguous:
-        raise ValueError("HIP arrays must be C contiguous")
-    return C.c_void_p(array.ctypes.data)
-
-
-def check(code):
-    if code:
-        raise RuntimeError(f"HIP operation failed with status {code}")
-
-
-def library(name):
-    if "torch" in sys.modules:
-        raise RuntimeError("Custom HIP must run in a separate process from Torch")
-    path = ROOT / "build" / name
-    if not path.is_file():
-        raise FileNotFoundError(f"{path}: run make first")
-    return C.CDLL(str(path))
-
-
-def configuration(output):
-    return json.loads((Path(output) / "run_config.json").read_text())
-
-
-def stage_output():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    args = parser.parse_args()
-    ensure_environment()
-    return args.output_dir.resolve()
 
 
 def patch_windows(low, high, width, overlap):
@@ -188,7 +67,7 @@ def run_stage(stage, out, extra=(), *, timing_dir=None):
     print(f"Stage {stage}: {STAGES[stage - 1]} ({out})", flush=True)
     start = perf_counter()
     result = subprocess.run(
-        [PYTHON, str(ROOT / "pipeline" / (STAGES[stage - 1] + ".py")),
+        [python_executable(), str(ROOT / "pipeline" / (STAGES[stage - 1] + ".py")),
          "--output-dir", str(out), *extra],
         env=environment(),
     )
@@ -237,6 +116,12 @@ def tile_windows(cfg):
             patch_windows(y0, y1, 1600, 640),
             patch_windows(x0, x1, 2000, 720),
         )
+    if float(cfg["profile"]["voxel_um"]) >= 6.0:
+        return product(
+            patch_windows(z0, z1, 512, 256),
+            patch_windows(y0, y1, 2000, 640),
+            patch_windows(x0, x1, 2000, 640),
+        )
     if cfg.get("target_slab"):
         # Retain the lower scout window on both horizontal axes and the
         # original first depth window so its completed geometry can be reused.
@@ -255,13 +140,12 @@ def tile_windows(cfg):
 
 
 def prewarm_tiles(out, cfg):
-    source = module(STAGES[0])
-    reader = source.open_native_ct(dict(cfg, offline=False))
+    reader = open_native_ct(dict(cfg, offline=False))
     x0, y0, x1, y1 = cfg["xy_bounds"]
     z0, z1 = cfg["z_bounds"]
     # Include the complete halo of the ridge tiles that can intersect the
     # seed search bounds, and the Stage 5 normal sampling depth.
-    margin = source.RidgeField.core + source.RidgeField.halo + 16 + 128
+    margin = RidgeField.core + RidgeField.halo + 16 + 128
     low = np.maximum((x0, y0, z0) - margin, 0)
     high = np.minimum((x1, y1, z1) + margin, reader.shape[::-1])
     try:
@@ -279,7 +163,7 @@ def patch_resume_stage(patch, cfg):
     """Reuse completed upstream inputs when retrying an unfinished patch."""
     try:
         saved = configuration(patch)
-        if saved.get("scan", "PHerc1667") != cfg.get("scan", "PHerc1667"):
+        if saved["profile"] != cfg["profile"]:
             return 1
         if any(saved.get(key) != cfg[key] for key in
                ("xy_bounds", "z_bounds", "seed_z", "max_seeds", "source_level")):
@@ -323,7 +207,7 @@ def tiled_patches(out, cfg, stages):
         saved = configuration(patch)
         xa, ya, xb, yb = saved["xy_bounds"]
         za, zb = saved["z_bounds"]
-        if (saved.get("scan", "PHerc1667") == cfg.get("scan", "PHerc1667")
+        if (saved["profile"] == cfg["profile"]
                 and x0 <= xa < xb <= x1 and y0 <= ya < yb <= y1 and z0 <= za < zb <= z1):
             reused.add(patch)
             print(f"Reusing Stage 3 results: {patch}", flush=True)
@@ -379,13 +263,7 @@ def main():
     parser.add_argument("--target-slab", action="store_true",
                         help="Use a 2 × 2 × 4 grid in the lower 9.83 mm of the selected scout cube")
     parser.add_argument("--seed-z", type=int)
-    _scan_choices = ["PHerc1667", "PHerc0306B"]
-    if (ROOT / "outputs/scroll_cleanliness_ranking.json").is_file():
-        _scan_choices.extend(
-            r["scan"] for r in json.loads((ROOT / "outputs/scroll_cleanliness_ranking.json").read_text()).get("ranked", [])
-            if r.get("scan") not in _scan_choices
-        )
-    parser.add_argument("--scan", choices=tuple(_scan_choices))
+    parser.add_argument("--scan", choices=available_scans())
     parser.add_argument("--stages", default="1,2,3,4")
     parser.add_argument("--patch-dir", action="append", type=Path, default=[],
                         help="Additional certified sheet or run directory for stage 5 (repeatable)")
@@ -424,7 +302,8 @@ def main():
     # Output cleanup must never be able to overwrite the retained inputs.
     protected = [
         ROOT / d
-        for d in ("ct_cache", "checkpoints", "models", "pipeline", "src", "include", "build")
+        for d in ("ct_cache", "checkpoints", "models", "pipeline", "src", "include", "build",
+                  "profiles", "benchmarks", "tools", "docs", "archive", "assets")
     ]
     if out == ROOT or any(
         out == p or p in out.parents or out in p.parents for p in protected
@@ -435,7 +314,10 @@ def main():
     if args.max_seeds < 0 or args.expand_steps < 0 or args.fit_iterations < 1:
         parser.error("Invalid seed/expansion/iteration limit")
     config_path = out / "run_config.json"
-    prior = configuration(out) if config_path.exists() else None
+    try:
+        prior = configuration(out) if config_path.exists() else None
+    except ValueError as error:
+        parser.error(str(error))
     scan = args.scan or (prior or {}).get("scan", "PHerc1667")
     if prior and scan != prior.get("scan", "PHerc1667"):
         parser.error("Scan differs from the saved run; use a new output directory")
@@ -476,9 +358,9 @@ def main():
             parser.error("--scout-report supplies the bounds and seed Z")
         report = json.loads(Path(scout).read_text())
         selected = report.get("selected")
-        scout_region = module("scout_clean_region")
+        from tools import scout_clean_region as scout_region
         dimensions = report.get("slab_voxels_xyz", [scout_region.CUBE] * 3)
-        if (report.get("source") != scout_region.S.SOURCE or not selected
+        if (report.get("source") != scout_region.SOURCE or not selected
                 or selected["mean_ridge_coherence"] < scout_region.COHERENCE
                 or selected["weakest_plane_continuity"] <= 0
                 or selected["coherence_qualified_continuity"] < report.get("min_continuity", 0)):
@@ -499,7 +381,9 @@ def main():
         selected = json.loads(Path(scout).read_text())["selected"]
         x0, y0, z0 = selected["low_xyz"]
         x1, y1, _ = selected["high_xyz"]
-        if x1 - x0 != module("scout_clean_region").CUBE or y1 - y0 != x1 - x0:
+        from tools.scout_clean_region import CUBE
+
+        if x1 - x0 != CUBE or y1 - y0 != x1 - x0:
             parser.error("--target-slab is the legacy 16 mm XY tiling layout")
         xy, zb = [x0, y0, x1, y1], [z0, z0 + 4096]
         tiled, seed = True, sum(zb) // 2
@@ -529,6 +413,7 @@ def main():
         ct_only=True,
         source_level=0,
         scan=scan,
+        profile=resolve_profile(prior if prior else scan),
     )
     if min_sheet_size is not None:
         config["min_sheet_size_mm"] = min_sheet_size

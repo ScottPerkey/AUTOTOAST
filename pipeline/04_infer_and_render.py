@@ -30,6 +30,7 @@ from run_pipeline import (
     configuration,
     ensure_environment,
     environment,
+    is_coarse_scroll,
     is_pherc0306b,
     module,
     native_pitch_um,
@@ -100,7 +101,7 @@ def sample_worker(out, folder, assembly):
     normal = np.load(folder / "normals.npy", mmap_mode="r")
     valid = np.load(folder / "valid.npy")
     if assembly:
-        normal_pitch_um = native_pitch_um(cfg) if is_pherc0306b(cfg) else MODEL_PITCH_UM
+        normal_pitch_um = native_pitch_um(cfg) if is_coarse_scroll(cfg) else MODEL_PITCH_UM
         normal_pitch_voxels = normal_pitch_um / native_pitch_um(cfg)
         (folder / "sampling_report.json").unlink(missing_ok=True)
         valid = sample_assembly(folder, reader, xyz, normal, valid, geometry, normal_pitch_voxels)
@@ -1453,7 +1454,7 @@ def main():
     if args.assembly:
         run_dir = args.assembly.resolve().parents[1]
         cfg = configuration(run_dir) if (run_dir / "run_config.json").exists() else {}
-        if is_pherc0306b(cfg):
+        if is_coarse_scroll(cfg) and (args.compare_ink_models or product or args.trace_depth_sharpen or is_pherc0306b(cfg)):
             if args.trace_depth_sharpen:
                 trace_depth_sharpen(args.assembly, torch)
                 return
@@ -1464,7 +1465,7 @@ def main():
                              matched_claim=args.matched_claim_product)
             return
         if args.compare_ink_models or product:
-            parser.error("The requested ink mode requires a PHerc. 0306B assembly")
+            parser.error("The requested ink mode requires a coarse (~8-10 um) assembly")
 
     checkpoint, model = load_s1(torch)
     model_seconds = perf_counter() - model_start

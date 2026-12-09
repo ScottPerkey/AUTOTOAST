@@ -43,12 +43,28 @@ def is_pherc0306b(cfg):
 
 
 def native_pitch_um(cfg):
-    return PHERC0306B_VOXEL_UM if is_pherc0306b(cfg) else NATIVE_VOXEL_UM
+    scan = cfg.get("scan", "PHerc1667")
+    if scan == "PHerc1667":
+        return NATIVE_VOXEL_UM
+    if scan == "PHerc0306B":
+        return PHERC0306B_VOXEL_UM
+    if scan == "PHerc0813":
+        return 9.362
+    ranking = ROOT / "outputs/scroll_cleanliness_ranking.json"
+    if ranking.is_file():
+        for entry in json.loads(ranking.read_text()).get("ranked", []):
+            if entry.get("scan") == scan and "voxel_um" in entry:
+                return float(entry["voxel_um"])
+    raise ValueError(f"Unknown native voxel pitch for scan {scan}")
 
+
+def is_coarse_scroll(cfg):
+    return native_pitch_um(cfg) >= 6.0
 
 def assembly_pitch_voxels(cfg):
-    target_pitch_um = PHERC0306B_VOXEL_UM if is_pherc0306b(cfg) else MODEL_PITCH_UM
-    return target_pitch_um / native_pitch_um(cfg)
+    if is_coarse_scroll(cfg):
+        return 1.0
+    return MODEL_PITCH_UM / native_pitch_um(cfg)
 
 
 def environment():
@@ -363,7 +379,13 @@ def main():
     parser.add_argument("--target-slab", action="store_true",
                         help="Use a 2 × 2 × 4 grid in the lower 9.83 mm of the selected scout cube")
     parser.add_argument("--seed-z", type=int)
-    parser.add_argument("--scan", choices=("PHerc1667", "PHerc0306B"))
+    _scan_choices = ["PHerc1667", "PHerc0306B"]
+    if (ROOT / "outputs/scroll_cleanliness_ranking.json").is_file():
+        _scan_choices.extend(
+            r["scan"] for r in json.loads((ROOT / "outputs/scroll_cleanliness_ranking.json").read_text()).get("ranked", [])
+            if r.get("scan") not in _scan_choices
+        )
+    parser.add_argument("--scan", choices=tuple(_scan_choices))
     parser.add_argument("--stages", default="1,2,3,4")
     parser.add_argument("--patch-dir", action="append", type=Path, default=[],
                         help="Additional certified sheet or run directory for stage 5 (repeatable)")
@@ -551,8 +573,8 @@ def main():
     ink_product = recto_only or (args.ink_product if args.ink_product is not None
                                 else (prior or {}).get("ink_product"))
     if ink_product:
-        if not is_pherc0306b(config):
-            parser.error("--ink-product requires PHerc. 0306B")
+        if not is_coarse_scroll(config):
+            parser.error("--ink-product requires a coarse (~8-10 um) scroll")
         config["ink_product"] = True
     if recto_only:
         config["ink_product_recto"] = True

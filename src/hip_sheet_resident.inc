@@ -481,7 +481,7 @@ struct Front {
   int *gap;
 };
 
-enum { max_front_gap = 16, front_supported = 1, front_bridged = 2 };
+enum { max_front_gap = 2, front_supported = 1, front_bridged = 2 };
 
 struct MarchState {
   int step, left, right, hits, live, weak_steps, threshold, stopped, blocked;
@@ -601,7 +601,7 @@ static __global__ void sample_front(Front row, int h, MarchState *state, TileDir
   }
   float3 q = p, measured = n;
   float strength = 0;
-  if (row.live[i]) resident_ridge(ct,p,n,2,q,measured,strength,row.gap[i] ? 0.92f : 0.8f);
+  if (row.live[i]) resident_ridge(ct,p,n,1,q,measured,strength,row.gap[i] ? 0.92f : 0.8f);
   row.predict[i] = p;
   row.hit[i] = strength < 0 ? 2 : strength > 0;
   row.measured[i] = strength > 0 ? limit_turn(n,measured) : n;

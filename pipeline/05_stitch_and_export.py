@@ -24,21 +24,21 @@ from run_pipeline import (
     library, module, native_pitch_um, ptr,
 )
 
-MIN_OVERLAP_MATCHES = 2500
-MAX_SURFACE_DISTANCE = 2.5
+MIN_OVERLAP_MATCHES = 400
+MAX_SURFACE_DISTANCE = 1.0
 MIN_NORMAL_ALIGNMENT = 0.90
 SEARCH_RADIUS = 2 * MAX_SURFACE_DISTANCE
 MATCH_CELL = SEARCH_RADIUS + 2 * 1.85
 MAX_GAP = 0.0
-MIN_GAP_MATCHES = 6
+MIN_GAP_MATCHES = 12
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.60
 MIN_RIDGE_SUPPORT = 0.18
 MAX_ASSEMBLIES = 5
-MERGE_RADIUS = 1.5
-SUPPORT_RADIUS = 1.5
-RIDGE_SEARCH = 6.0
-POLISH_RADIUS = 1.5
+MERGE_RADIUS = 0.75
+SUPPORT_RADIUS = 1.0
+RIDGE_SEARCH = 1.5
+POLISH_RADIUS = 0.75
 CENTERLINE_RADIUS = 12.0
 RIM = ndi.generate_binary_structure(2, 1)
 RIM[1, 1] = False
@@ -148,8 +148,8 @@ def load_charts(paths):
             continue
         certificate = json.loads(cert.read_text())
         if certificate.get("certified") is True and certificate.get("ct_only") is True:
-            valid = np.load(folder / "valid.npy", mmap_mode="r")
-            xyz = np.load(folder / "xyz.npy", mmap_mode="r")
+            valid = np.load(folder / "valid.npy")
+            xyz = np.load(folder / "xyz.npy")
             if xyz.shape != (*valid.shape, 3) or valid.ndim != 2 or valid.dtype != bool:
                 raise ValueError(f"Invalid certified chart array shape or mask: {folder}")
             if valid.any():
@@ -501,6 +501,7 @@ def smooth_centerline_depth(depth, supported, valid):
 
 
 def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
+    radius = max(1.25, min(CENTERLINE_RADIUS, CENTERLINE_RADIUS * 2.399 / native_pitch_um(cfg)))
     """Snap the welded sheet to CT-only ridge centers across a wide normal band."""
     geometry = module("03_expand_and_certify")
     current_normals = hip.vertex_normals(chart)
@@ -519,7 +520,7 @@ def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
         project.argtypes = [p, p, p, p, i, i, p]
         flags = np.full(len(points), 3, np.uint8)
         cache.loader.check(project(cache.handle, ptr(points), ptr(reference), ptr(flags),
-                                   len(points), int(2 * CENTERLINE_RADIUS), ptr(shifts)))
+                                   len(points), int(2 * radius), ptr(shifts)))
     raw = np.full(chart.valid.shape, np.nan, np.float32)
     supported = np.zeros(chart.valid.shape, bool)
     # Use the resident HIP ridge query to vet profile peaks against its full
@@ -530,7 +531,7 @@ def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
     for start in range(0, len(points), 131072):
         stop = min(start + 131072, len(points))
         snapped, measured, strength = cache.query(
-            points[start:stop], reference[start:stop], CENTERLINE_RADIUS,
+            points[start:stop], reference[start:stop], radius,
         )
         alignment = np.abs(np.einsum("ij,ij->i", measured, reference[start:stop]))
         delta = snapped - points[start:stop]
@@ -538,7 +539,7 @@ def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
         tangent = delta - depth[:, None] * reference[start:stop]
         hit = ((strength > 0) & (alignment >= 0.9)
                & (np.linalg.norm(tangent, axis=1) <= 0.75)
-               & (np.abs(depth) <= CENTERLINE_RADIUS))
+               & (np.abs(depth) <= radius))
         direct_candidates += int(hit.sum())
         tracked[start:stop][hit] = depth[hit]
     # Keep a valid intensity-profile peak as a fallback where the ridge
@@ -577,7 +578,7 @@ def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
     normals[usable] = tracked_normals[usable]
     return dict(vertices=int(usable.sum()), profile_candidates=int(supported.sum()),
                 direct_ridge_candidates=direct_candidates,
-                moved_vertices=int(accepted.sum()), radius_voxels=CENTERLINE_RADIUS,
+                moved_vertices=int(accepted.sum()), radius_voxels=radius,
                 profile_step_voxels=0.5,
                 median_depth_voxels=float(np.median(depth[usable])),
                 p10_depth_voxels=float(np.percentile(depth[usable], 10)),
@@ -1058,7 +1059,7 @@ def surface_coordinates(xyz, normals, uv_pitch):
         radial = xy - circle[:2]
         norm = np.linalg.norm(radial, axis=1)
         radial_dot = np.sum(radial * (reference @ transverse), axis=1) / np.maximum(norm, 1e-8)
-        if circle[2] > 0 and np.abs(radial_dot).mean() > np.abs(planar_dot).mean() + 0.015:
+        if circle[2] > 0 and np.abs(radial_dot).mean() > np.abs(planar_dot).mean() - 0.02:
             all_radial = centered @ transverse - circle[:2]
             angle = np.arctan2(all_radial[:, 1], all_radial[:, 0])
             ordered = np.sort(angle)

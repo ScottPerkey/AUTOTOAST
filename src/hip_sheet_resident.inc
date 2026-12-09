@@ -333,7 +333,7 @@ extern "C" int sheet_seed_queries(void *handle, const float *xyz, int count,
   return sheet_ct_queries(handle,xyz,nullptr,count,3,points,normals,scores);
 }
 
-enum { anchor_samples = 512 };
+enum { anchor_samples = 2048 };
 
 struct AnchorTrace {
   float3 point, normal;
@@ -366,7 +366,7 @@ static __global__ void trace_resident(TileDirectory ct, AnchorTrace *traces, int
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= 2*count) return;
   int sign = i < count ? -1 : 1;
-  int limit = sign < 0 ? 255 : 256;
+  int limit = sign < 0 ? 1023 : 1024;
   AnchorTrace trace = traces[i];
   if (trace.step >= limit) return;
   while (trace.step < limit) {
@@ -376,7 +376,7 @@ static __global__ void trace_resident(TileDirectory ct, AnchorTrace *traces, int
     float3 point, normal;
     float strength;
     bool fault = false;
-    resident_ridge(ct,predicted,n,2,point,normal,strength,0,&fault);
+    resident_ridge(ct,predicted,n,1.5f,point,normal,strength,0.85f,&fault);
     if (fault) break;
     bool hit = strength > 0;
     trace.gaps = hit ? 0 : trace.gaps+1;
@@ -391,7 +391,7 @@ static __global__ void trace_resident(TileDirectory ct, AnchorTrace *traces, int
         0.75*transport.y+0.25*azimuth.y,0.75*transport.z+0.25*azimuth.z));
     trace.point = point;
     trace.normal = normal;
-    int column = 255+sign*(++trace.step);
+    int column = 1023+sign*(++trace.step);
     int j = (i%count)*anchor_samples+column;
     points[j] = point;
     normals[j] = normal;

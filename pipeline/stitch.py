@@ -29,7 +29,7 @@ from pipeline.hip import check, library, ptr
 from pipeline.profiles import ROOT, assembly_pitch_voxels, is_pherc0306b, native_pitch_um
 
 
-MIN_OVERLAP_MATCHES = 120
+MIN_OVERLAP_MATCHES = 30
 MIN_NORMAL_ALIGNMENT = 0.90
 MAX_GAP = 0.0
 MIN_GAP_MATCHES = 12

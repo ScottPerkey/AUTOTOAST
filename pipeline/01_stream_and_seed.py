@@ -51,9 +51,19 @@ PHERC0306B_METADATA = dict(METADATA, shape=[15898, 8849, 8849])
 
 
 def open_native_ct(cfg):
-    if cfg.get("scan", "PHerc1667") == "PHerc0306B":
+    scan = cfg.get("scan", "PHerc1667")
+    if scan == "PHerc0306B":
         return NativeCT(offline=cfg["offline"], cache=ROOT / "ct_cache/PHerc0306B",
                         source=PHERC0306B_SOURCE, metadata=PHERC0306B_METADATA)
+    ranking = ROOT / "outputs/scroll_cleanliness_ranking.json"
+    if scan != "PHerc1667" and ranking.is_file():
+        data = json.loads(ranking.read_text())
+        for entry in data.get("ranked", []):
+            if entry.get("scan") == scan:
+                src = entry["source"].rstrip("/") + "/0"
+                meta = dict(METADATA, shape=list(entry["shape_zyx"]))
+                return NativeCT(offline=cfg["offline"], cache=ROOT / "ct_cache" / scan,
+                                source=src, metadata=meta)
     return NativeCT(offline=cfg["offline"])
 
 
@@ -606,7 +616,7 @@ def detect_seeds(field, xy, zb, z, max_seeds):
     yy, xx = np.mgrid[y0 + 12:y1 - 12:4, x0 + 12:x1 - 12:4]
     queries = np.column_stack((xx.ravel(), yy.ravel(), np.full(xx.size, z)))
     points, directions, score = field.query(queries)
-    score[np.abs(directions[:, 2]) > 0.8] = 0
+    score[np.abs(directions[:, 2]) > 0.75] = 0
     # Limit candidates per spatial bucket so a bright region cannot dominate
     # the shortlist. Rank resulting chains by supported extent.
     buckets = set()
@@ -629,6 +639,27 @@ def detect_seeds(field, xy, zb, z, max_seeds):
     )
     seeds = []
     trees = []
+    def verified_span(chain):
+        if len(chain) < 12:
+            return []
+        pts = np.asarray([p[0] for p in chain], np.float32)
+        traced_n = np.asarray([p[1] for p in chain], np.float32)
+        raw_pts, raw_n, raw_score = field.query(pts)
+        disp = np.linalg.norm(raw_pts - pts, axis=-1)
+        align = np.abs(np.sum(raw_n * traced_n, axis=-1))
+        ok = (raw_score > 0) & (disp <= 0.75) & (align >= 0.90) & (np.abs(raw_n[:, 2]) <= 0.75)
+        best = []
+        cur = []
+        for idx, is_ok in enumerate(ok):
+            if is_ok:
+                cur.append((pts[idx], raw_n[idx], True))
+                if len(cur) > len(best):
+                    best = cur
+            else:
+                cur = []
+        return best
+
+    chains = [verified_span(c) for c in chains]
     for chain in sorted(chains, key=lambda c: sum(p[2] for p in c), reverse=True):
         if len(chain) < 12:
             continue

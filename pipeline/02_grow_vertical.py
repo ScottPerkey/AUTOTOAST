@@ -314,7 +314,7 @@ def ridge_front(field, base, normal, direction, length, search, front_spacing, t
     snapped, measured, strength = field.query(predicted, normal, search)
     hit = strength > 0
     if target_z is not None:
-        hit &= np.abs(measured[:, 2]) < 0.72
+        hit &= np.abs(tangent[:, 2]) >= 0.45
     weight = ndi.gaussian_filter1d(hit.astype(float), 2, mode="nearest")
     correction = ((snapped - predicted) * measured).sum(axis=-1) * hit
     correction = ndi.gaussian_filter1d(correction, 2, mode="nearest")
@@ -363,11 +363,11 @@ def grow_ribbons(field, seeds, cfg, folder):
                 supported = hit.sum() >= max(4, len(base) // 4)
                 if supported:
                     last_supported = len(front) + 1
-                # Carry short unsupported runs through holes. Longer runs
-                # remain invalid and cannot contribute triangles.
-                valid = inside & (gaps <= 20)
+                # Keep unsupported predictions out of the valid geometry mask
+                # and stop before blind extrapolation can bridge across wraps.
+                valid = hit
                 front.append((proposed, new_n, valid))
-                if len(front) - last_supported >= 20:
+                if len(front) - last_supported >= 4:
                     break
                 previous, n = proposed, new_n
             halves.append(front[:last_supported])

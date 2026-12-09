@@ -365,9 +365,9 @@ def grow_ribbons(field, seeds, cfg, folder):
                     last_supported = len(front) + 1
                 # Keep unsupported predictions out of the valid geometry mask
                 # and stop before blind extrapolation can bridge across wraps.
-                valid = hit
+                valid = inside & (gaps <= 3)
                 front.append((proposed, new_n, valid))
-                if len(front) - last_supported >= 4:
+                if len(front) - last_supported >= 8:
                     break
                 previous, n = proposed, new_n
             halves.append(front[:last_supported])

@@ -77,7 +77,7 @@ def ridge_front(field, base, normal, direction, length, search, front_spacing, t
     snapped, measured, strength = field.query(predicted, normal, search)
     hit = strength > 0
     if target_z is not None:
-        hit &= np.abs(tangent[:, 2]) >= 0.45
+        hit &= np.abs(tangent[:, 2]) >= 0.30
     weight = ndi.gaussian_filter1d(hit.astype(float), 2, mode="nearest")
     correction = ((snapped - predicted) * measured).sum(axis=-1) * hit
     correction = ndi.gaussian_filter1d(correction, 2, mode="nearest")

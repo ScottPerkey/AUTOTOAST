@@ -131,7 +131,7 @@ static __device__ void find_ridge(const uint8_t *t, int d, int h, int w,
     float c = contrast(t, w, h, add(p, mul(n, s)), n);
     float a = contrast(t, w, h, add(p, mul(n, s - 0.5f)), n);
     float b = contrast(t, w, h, add(p, mul(n, s + 0.5f)), n);
-    if (c < 2 || c < a || c < b || 2 * c - a - b < 0.12f)
+    if (c < 0.8f || c < a || c < b || 2 * c - a - b < 0.02f)
       continue;
     float score = search > 4.0f ? c : c - 1.5f * s * s;
     if (score <= best)

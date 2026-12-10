@@ -29,12 +29,14 @@ from pipeline.common import (
 from pipeline.ct import open_native_ct
 from pipeline.geometry import in_bounds, unit
 from pipeline.hip import check, library, ptr
-from pipeline.profiles import ROOT, assembly_pitch_voxels, is_pherc0306b, native_pitch_um
+from pipeline.profiles import ROOT, assembly_pitch_voxels, is_pherc0306b, native_pitch_um, resolve_profile
 
 
 MIN_OVERLAP_MATCHES = 30
 MIN_NORMAL_ALIGNMENT = 0.90
-MAX_GAP = 0.0
+MAX_GAP = 10.0
+PHERC0813_MIN_RETENTION = 0.80
+CENTERLINE_SMOOTHING_VOXELS = 1.5
 MIN_GAP_MATCHES = 12
 MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.85
@@ -223,9 +225,10 @@ class RegistrationCharts:
 
 
 class StitchHIP:
-    def __init__(self, uv_pitch, max_surface_distance):
+    def __init__(self, uv_pitch, max_surface_distance, *, max_gap=0.0):
         self.uv_pitch = uv_pitch
         self.max_surface_distance = max_surface_distance
+        self.max_gap = max_gap
         self.search_radius = 2 * max_surface_distance
         self.lib = library("libhip_stitch.so")
         p, i, f = C.c_void_p, C.c_int, C.c_float
@@ -234,8 +237,6 @@ class StitchHIP:
         self.lib.stitch_surface_free.restype = None
         self.lib.stitch_surface_query.argtypes = [p, p, i, f, p]
         self.lib.stitch_vertex_normals.argtypes = [p, p, i, i, p, i, p]
-        self.lib.stitch_rim_index.argtypes = [p, i, f, C.POINTER(p)]
-        self.lib.stitch_rim_query.argtypes = [p, p, i, p, p, p, p]
         self.lib.stitch_deduplicate.argtypes = [p, p, p, i, f, p]
         self.lib.stitch_grid.argtypes = [p, p, p, p, i, i, i, f, p, p, p, p]
         self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f, f, f]
@@ -293,26 +294,6 @@ class StitchHIP:
                 count, ptr(result),
             ))
         return result
-
-    def nearest_rim(self, left, right, name, lo, hi):
-        if name not in self.surfaces:
-            size = 24 * len(right)
-            while self.surfaces and self.surface_bytes + size > self.surface_budget:
-                self.evict_surface()
-            handle = C.c_void_p()
-            right = np.ascontiguousarray(right, np.float32)
-            check(self.lib.stitch_rim_index(ptr(right), len(right), MAX_GAP, C.byref(handle)))
-            self.surfaces[name] = handle, size
-            self.surface_bytes += size
-        self.surfaces.move_to_end(name)
-        handle, _ = self.surfaces[name]
-        left = np.ascontiguousarray(left, np.float32)
-        ids = np.empty(len(left), np.int32)
-        distance = np.empty(len(left), np.float64)
-        check(self.lib.stitch_rim_query(
-            handle, ptr(left), len(left), ptr(lo), ptr(hi), ptr(ids), ptr(distance),
-        ))
-        return distance, ids
 
     def deduplicate(self, xyz, owners, clearance):
         retained = np.empty(len(xyz), np.uint8)
@@ -591,9 +572,8 @@ def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
                                    len(points), int(2 * radius), ptr(shifts)))
     raw = np.full(chart.valid.shape, np.nan, np.float32)
     supported = np.zeros(chart.valid.shape, bool)
-    # Use the resident HIP ridge query to vet profile peaks against its full
-    # trilinear CT ridge detector. The search radius cannot reach the adjacent
-    # wrap, which is typically 15–20 voxels away.
+    # Vet the profile peaks against the resident trilinear CT ridge detector
+    # within the scan's configured centerline search radius.
     tracked = np.full(len(points), np.nan, np.float32)
     direct_candidates = 0
     for start in range(0, len(points), 131072):
@@ -618,11 +598,31 @@ def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
     supported[rows, cols] = np.isfinite(tracked)
     depth = smooth_centerline_depth(raw, supported, usable, radius)
 
+    smoothing_sigma = 0.0
+    if cfg["scan"] == "PHerc0813":
+        smoothing_sigma = CENTERLINE_SMOOTHING_VOXELS / hip.uv_pitch
+        # Low-pass the proposed centerline in XYZ so the fit removes inherited
+        # Stage 3 corrugation as well as noise in the measured ridge offsets.
+        # Project the update onto the original normal to preserve UV spacing.
+        weight = ndi.gaussian_filter(usable.astype(np.float32), smoothing_sigma,
+                                     mode="constant")
+        centerline = chart.xyz[usable] + depth[usable, None] * reference
+        correction = np.zeros(len(centerline), np.float32)
+        field = np.zeros_like(depth)
+        for axis in range(3):
+            field[usable] = centerline[:, axis]
+            smooth = ndi.gaussian_filter(field, smoothing_sigma, mode="constant")
+            correction += (smooth[usable] / weight[usable] - points[:, axis]) * reference[:, axis]
+        depth[usable] = np.clip(correction, -radius, radius)
+
     original = chart.xyz.copy()
     baseline_bad = metric_violations(chart, MAX_UV_COSINE, hip.uv_pitch)
     moved = usable & (np.abs(depth) > 1e-4)
     chart.xyz[moved] += depth[moved, None] * normals[moved]
     accepted = moved.copy()
+    outside = moved & ~in_bounds(chart.xyz, cfg)
+    chart.xyz[outside] = original[outside]
+    accepted[outside] = False
     while True:
         defects = metric_violations(chart, MAX_UV_COSINE, hip.uv_pitch) & ~baseline_bad
         if not defects.any():
@@ -647,7 +647,7 @@ def wide_band_centerline_lock(chart, normals, cfg, cache, hip, owner=None):
     return dict(vertices=int(usable.sum()), profile_candidates=int(supported.sum()),
                 direct_ridge_candidates=direct_candidates,
                 moved_vertices=int(accepted.sum()), radius_voxels=radius,
-                profile_step_voxels=0.5,
+                profile_step_voxels=0.5, smoothing_sigma_uv_pixels=smoothing_sigma,
                 median_depth_voxels=float(np.median(depth[usable])),
                 p10_depth_voxels=float(np.percentile(depth[usable], 10)),
                 p90_depth_voxels=float(np.percentile(depth[usable], 90)),
@@ -847,34 +847,50 @@ def boundary_gap(a, b, rims, hip, lo, hi):
         if chart.name not in rims:
             rim = chart.valid & ~ndi.binary_erosion(chart.valid)
             ids = np.flatnonzero(rim).astype(np.int32)
-            rims[chart.name] = chart.xyz[rim], hip.vertex_normals(chart, ids)
+            # Borrow the tangent of the nearby interior where a complete
+            # multi-voxel stencil exists.
+            normals = hip.vertex_normals(chart, ids)
+            samples, _, tangents = chart.samples
+            points = chart.xyz[rim]
+            if len(samples):
+                distance, index = cKDTree(samples).query(points, distance_upper_bound=4)
+                nearby = np.isfinite(distance)
+                normals[nearby] = tangents[index[nearby]]
+            rims[chart.name] = points, normals
         xyz, normals = rims[chart.name]
-        boundaries.append((xyz, normals))
+        keep = ((xyz >= lo) & (xyz <= hi)).all(axis=1)
+        boundaries.append((xyz[keep], normals[keep]))
     (left, nl), (right, nr) = boundaries
-    keep = ((left >= lo) & (left <= hi)).all(axis=1)
-    left, nl = left[keep], nl[keep]
-    if not len(left) or not len(right):
+    if min(len(left), len(right)) < MIN_GAP_MATCHES:
         return None
-    distance, j = hip.nearest_rim(left, right, b.name, lo, hi)
-    i = np.flatnonzero(np.isfinite(distance))
-    j = j[i]
+    # The closest rim point may be outside the normal corridor. Compare all
+    # nearby candidates before selecting the closest compatible match.
+    pairs = cKDTree(left).sparse_distance_matrix(cKDTree(right), hip.max_gap,
+                                                 output_type="ndarray")
+    i, j, distance = pairs["i"], pairs["j"], pairs["v"]
     gap = right[j] - left[i]
     dots = np.sum(nl[i] * nr[j], axis=1)
-    # Limit normal displacement from both endpoints so parallel wraps with
-    # close projected rims cannot join across the scroll thickness.
-    aligned = ((dots >= MIN_NORMAL_ALIGNMENT)
-               & (np.abs(np.sum(nl[i] * gap, axis=1)) <= hip.max_surface_distance)
+    tangent = ((np.abs(np.sum(nl[i] * gap, axis=1)) <= hip.max_surface_distance)
                & (np.abs(np.sum(nr[j] * gap, axis=1)) <= hip.max_surface_distance))
-    i, j = i[aligned], j[aligned]
-    if min(len(i), len(np.unique(j))) < MIN_GAP_MATCHES:
-        return None
-    return dict(matches=len(i), median_distance_voxels=float(np.median(distance[i])),
-                max_distance_voxels=float(distance[i].max()),
-                min_normal_dot=float(dots[aligned].min()),
-                mean_signed_normal_alignment=float(dots[aligned].mean()),
-                normal_polarity=1, cross_z=a.z_bounds != b.z_bounds,
-                joins=(left[i], right[j], nl[i], nr[j]))
-
+    best = None
+    for polarity in (1, -1):
+        compatible = np.flatnonzero(tangent & (polarity * dots >= MIN_NORMAL_ALIGNMENT))
+        ranked = compatible[np.argsort(distance[compatible], kind="stable")]
+        _, first = np.unique(i[ranked], return_index=True)
+        hits = ranked[first]
+        count = min(len(hits), len(np.unique(j[hits])))
+        if count < MIN_GAP_MATCHES:
+            continue
+        distances = distance[hits]
+        evidence = dict(matches=count, median_distance_voxels=float(np.median(distances)),
+                        max_distance_voxels=float(distances.max()),
+                        min_normal_dot=float((polarity * dots[hits]).min()),
+                        mean_signed_normal_alignment=float(dots[hits].mean()),
+                        normal_polarity=polarity, cross_z=a.z_bounds != b.z_bounds,
+                        joins=(left[i[hits]], right[j[hits]], nl[i[hits]], nr[j[hits]]))
+        if best is None or count > best["matches"]:
+            best = evidence
+    return best
 
 def registration_buckets(bounds, margin):
     """Yield each intersecting pair in its first shared spatial bucket."""
@@ -946,19 +962,21 @@ def connected_groups(charts, hip, *, dense_retry=False):
         return groups
 
     overlap_groups = components()
-    if MAX_GAP <= 0:
+    if hip.max_gap <= 0:
         return overlap_groups, edges, overlap_groups, bounds
     membership = {}
     for group in overlap_groups:
         membership.update((i, group[0]) for i in group)
     gaps = []
-    for bucket in registration_buckets(bounds, MAX_GAP):
+    for bucket in registration_buckets(bounds, hip.max_gap):
         cache = RegistrationCharts()
+        rims = {}
         try:
-            for i, j, lo, hi in bucket_pairs(bounds, MAX_GAP, *bucket):
-                if membership[i] != membership[j]:
+            for i, j, lo, hi in bucket_pairs(bounds, hip.max_gap, *bucket):
+                separation = np.maximum(lo - hi + 2 * hip.max_gap, 0)
+                if membership[i] != membership[j] and np.dot(separation, separation) <= hip.max_gap**2:
                     a, b = cache.get(charts[i]), cache.get(charts[j])
-                    evidence = boundary_gap(a, b, {}, hip, lo, hi)
+                    evidence = boundary_gap(a, b, rims, hip, lo, hi)
                     if evidence is not None:
                         gaps.append((i, j, evidence))
         finally:
@@ -971,17 +989,17 @@ def connected_groups(charts, hip, *, dense_retry=False):
     return groups, edges, overlap_groups, bounds
 
 
-def register_charts(charts, max_surface_distance, dense_retry, result):
+def register_charts(charts, max_surface_distance, max_gap, dense_retry, result):
     with result:
-        hip = StitchHIP(1.0, max_surface_distance)
+        hip = StitchHIP(1.0, max_surface_distance, max_gap=max_gap)
         result.send(connected_groups(charts, hip, dense_retry=dense_retry))
 
 
-def registration_graph(charts, max_surface_distance, *, dense_retry=False):
+def registration_graph(charts, max_surface_distance, *, max_gap=0.0, dense_retry=False):
     """Run registration in its own HIP context and return the registration evidence."""
     context = get_context("spawn")
     receive, send = context.Pipe(duplex=False)
-    worker = context.Process(target=register_charts, args=(charts, max_surface_distance, dense_retry, send))
+    worker = context.Process(target=register_charts, args=(charts, max_surface_distance, max_gap, dense_retry, send))
     with receive, send:
         worker.start()
         send.close()
@@ -1111,7 +1129,7 @@ def merge_component(group, charts, signs, edges, offsets, hip):
         # Add interior support at no more than one native voxel per step.
         # Synthetic support carries no source ownership.
         intervals = np.ceil(np.linalg.norm(b - a, axis=1)).astype(np.intp)
-        step, pair = np.nonzero(np.arange(1, int(MAX_GAP))[:, None] < intervals)
+        step, pair = np.nonzero(np.arange(1, intervals.max())[:, None] < intervals)
         weights = ((step + 1) / intervals[pair]).astype(np.float32)[:, None]
         points = a[pair] + weights * (b[pair] - a[pair])
         normals = first[pair] + weights * (last[pair] - first[pair])
@@ -1332,11 +1350,12 @@ def main():
     if not 0 <= support_threshold <= 1:
         raise ValueError("min_ridge_support must be in [0, 1]")
     support_threshold = support_threshold or MIN_RIDGE_SUPPORT
-    min_retention = cfg.get("min_mask_retention", MIN_RETENTION)
+    retention_floor = PHERC0813_MIN_RETENTION if scan == "PHerc0813" else MIN_RETENTION
+    min_retention = cfg.get("min_mask_retention", retention_floor)
     if not 0 <= min_retention <= 1:
         raise ValueError("min_mask_retention must be in [0, 1]")
     if scan == "PHerc0813":
-        min_retention = max(min_retention, MIN_RETENTION)
+        min_retention = max(min_retention, retention_floor)
         support_threshold = max(support_threshold, 0.15)
     target_span = cfg.get("min_sheet_span_mm", FULL_SHEET_SPAN_MM)
     target_size = cfg.get("min_sheet_size_mm", (target_span, target_span))
@@ -1347,19 +1366,23 @@ def main():
     reports = []
     rejected = []
     max_surface_distance = cfg["profile"]["geometry"]["max_surface_distance_voxels"]
+    max_gap = MAX_GAP if scan == "PHerc0813" else 0.0
+    if scan == "PHerc0813" and max_surface_distance == 1.0:
+        # Upgrade the legacy Stage 5 tolerance in cached Stage 3 run snapshots.
+        max_surface_distance = resolve_profile(scan)["geometry"]["max_surface_distance_voxels"]
     diagnostics = dict(min_overlap_matches=MIN_OVERLAP_MATCHES,
                        max_match_distance_voxels=max_surface_distance,
                        min_abs_normal_alignment=MIN_NORMAL_ALIGNMENT,
-                       max_gap_voxels=MAX_GAP, min_gap_normal_dot=MIN_NORMAL_ALIGNMENT)
+                       max_gap_voxels=max_gap, min_gap_normal_dot=MIN_NORMAL_ALIGNMENT)
 
     phase_start = perf_counter()
     dense_retry = scan == "PHerc0813"
     diagnostics["overlap_retry_stride"] = 1 if dense_retry else None
     groups, edges, overlap_groups, bounds = registration_graph(
-        charts, max_surface_distance, dense_retry=dense_retry,
+        charts, max_surface_distance, max_gap=max_gap, dense_retry=dense_retry,
     )
     registration_seconds = perf_counter() - phase_start
-    hip = StitchHIP(uv_pitch, max_surface_distance)
+    hip = StitchHIP(uv_pitch, max_surface_distance, max_gap=max_gap)
     diagnostics["overlaps"] = [
         dict(base=charts[i].name, patch=charts[j].name, **evidence)
         for i, j, evidence in edges if "joins" not in evidence

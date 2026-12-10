@@ -30,7 +30,7 @@
   },
   "geometry": {
     "clearance_voxels": 4.5,
-    "max_surface_distance_voxels": 1.0,
+    "max_surface_distance_voxels": 2.2,
     "ridge_search_voxels": 1.5,
     "centerline_radius_voxels": 3.074983977782525
   }

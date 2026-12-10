@@ -40,8 +40,9 @@ int sheet_seed_queries(void *handle, const float *xyz, int count,
 int sheet_ct_queries(void *handle, const float *xyz, const float *reference,
                      int count, float search, float *points, float *normals,
                      float *scores);
+/* Pass center_xy to trace in a cylindrical seed cross-section. */
 int sheet_trace_anchors(void *handle, const float *starts, const float *normals,
-                        int count, const float *bounds, float *points,
+                        int count, const float *bounds, const float *center_xy, float *points,
                         float *directions, uint8_t *support, int *lengths);
 /* Boundary peel. One pass updates the supplied mask in place; the caller
    keeps its largest connected component before requesting the next pass. */
@@ -71,7 +72,7 @@ int sheet_resident(const float *xyz, const float *normals, const uint8_t *valid,
 /* Reuse a CT directory between charts within the same bounds and source. */
 int sheet_resident_cached(void *handle, const float *xyz, const float *normals,
                           const uint8_t *valid, int h, int w, float spacing,
-                          int steps, int iterations, int welded, float *output,
+                          int steps, int iterations, int welded, int stiff, float *output,
                           uint8_t *mask, uint8_t *bridge_mask, int *output_width);
 
 #ifdef __cplusplus

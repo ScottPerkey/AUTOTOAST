@@ -233,7 +233,7 @@ struct ResidentCT {
 // Single-chart w074 runs may cover the complete 38 mm claim span.  Keep this
 // cap identical to Relaxer.output_width in 03_expand_and_certify.py.
 static constexpr int resident_chart_width_cap = 5120;
-static constexpr int resident_chart_height_cap = 2048;
+static constexpr int resident_chart_height_cap = 2560;
 
 extern "C" int sheet_ct_create(const int *bounds, const int *volume,
                                 sheet_load_tiles load, void **handle) {
@@ -361,8 +361,8 @@ static __global__ void init_anchors(const float3 *starts, const float3 *normals,
 }
 
 static __global__ void trace_resident(TileDirectory ct, AnchorTrace *traces, int count,
-                                      float3 low, float3 high, float3 *points,
-                                      float3 *normals, uint8_t *support, int *lengths) {
+                                      float3 low, float3 high, float2 center, bool cylindrical,
+                                      float3 *points, float3 *normals, uint8_t *support, int *lengths) {
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= 2*count) return;
   int sign = i < count ? -1 : 1;
@@ -370,25 +370,59 @@ static __global__ void trace_resident(TileDirectory ct, AnchorTrace *traces, int
   AnchorTrace trace = traces[i];
   if (trace.step >= limit) return;
   while (trace.step < limit) {
-    float3 p = trace.point, n = trace.normal;
-    double3 v = direction_unit(direction_project(trace.tangent,n));
-    float3 predicted = make_float3(p.x+4*v.x,p.y+4*v.y,p.z+4*v.z);
-    float3 point, normal;
-    float strength;
-    bool fault = false;
-    resident_ridge(ct,predicted,n,1.5f,point,normal,strength,0.75f,&fault);
+    float3 point = trace.point, normal = trace.normal;
+    double3 tangent = trace.tangent;
+    bool hit = false, fault = false;
+    // Internal midpoint samples guide the predictor through curvature while
+    // keeping the exported columns on the four-voxel march.
+    int substeps = cylindrical ? 2 : 1;
+    double pitch = 4.0/substeps;
+    for (int k = 0; k < substeps; ++k) {
+      double3 v = direction_unit(direction_project(tangent,normal));
+      if (cylindrical) v = direction_unit(make_double3(v.x,v.y,0));
+      float3 predicted = make_float3(point.x+pitch*v.x,point.y+pitch*v.y,point.z+pitch*v.z);
+      float3 measured;
+      float strength;
+      resident_ridge(ct,predicted,normal,1.5f,point,measured,strength,
+                     cylindrical ? 0.80f : 0.75f,&fault);
+      if (fault) break;
+      if (cylindrical) {
+        // Keep the arc in its seed cross-section. Inclined tensor normals
+        // still guide the ensuing axial march.
+        if (fabsf(measured.z) > 0.85f) {
+          point = predicted;
+          measured = normal;
+          strength = 0;
+        }
+        point.z = predicted.z;
+        normal = unit(add(mul(normal,0.65f),mul(measured,0.35f)));
+      } else {
+        normal = measured;
+      }
+      hit |= strength > 0;
+      double3 azimuth = direction_unit(make_double3(-sign*normal.y,sign*normal.x,0));
+      double3 transport = direction_project(v,normal);
+      if (cylindrical) {
+        azimuth = direction_unit(make_double3(center.y-point.y,point.x-center.x,0));
+        if (azimuth.x*v.x+azimuth.y*v.y < 0)
+          azimuth = make_double3(-azimuth.x,-azimuth.y,0);
+        transport = direction_unit(transport);
+      }
+      double weight = cylindrical ? 0.5 : 0.25;
+      tangent = direction_unit(make_double3(
+          (1-weight)*transport.x+weight*azimuth.x,
+          (1-weight)*transport.y+weight*azimuth.y,
+          (1-weight)*transport.z+weight*azimuth.z));
+    }
     if (fault) break;
-    bool hit = strength > 0;
     trace.gaps = hit ? 0 : trace.gaps+1;
-    if (trace.gaps > 6 || !(point.x >= low.x && point.y >= low.y && point.z >= low.z &&
-                            point.x < high.x && point.y < high.y && point.z < high.z)) {
+    if (trace.gaps > (cylindrical ? 12 : 6) ||
+        !(point.x >= low.x && point.y >= low.y && point.z >= low.z &&
+          point.x < high.x && point.y < high.y && point.z < high.z)) {
       trace.step = limit;
       break;
     }
-    double3 azimuth = direction_unit(make_double3(-sign*normal.y,sign*normal.x,0));
-    double3 transport = direction_project(v,normal);
-    trace.tangent = direction_unit(make_double3(0.75*transport.x+0.25*azimuth.x,
-        0.75*transport.y+0.25*azimuth.y,0.75*transport.z+0.25*azimuth.z));
+    trace.tangent = tangent;
     trace.point = point;
     trace.normal = normal;
     int column = 1023+sign*(++trace.step);
@@ -402,7 +436,7 @@ static __global__ void trace_resident(TileDirectory ct, AnchorTrace *traces, int
 }
 
 extern "C" int sheet_trace_anchors(void *handle, const float *starts, const float *normals,
-                                    int count, const float *bounds, float *points,
+                                    int count, const float *bounds, const float *center_xy, float *points,
                                     float *directions, uint8_t *support, int *lengths) {
   if (!handle || count < 1 || count > INT32_MAX/anchor_samples) return hipErrorInvalidValue;
   auto &ct = *(ResidentCT *)handle;
@@ -429,9 +463,10 @@ extern "C" int sheet_trace_anchors(void *handle, const float *starts, const floa
   RES_TRY(hipGetLastError());
   float3 low = make_float3(bounds[0],bounds[1],bounds[2]);
   float3 high = make_float3(bounds[3],bounds[4],bounds[5]);
+  float2 center = center_xy ? make_float2(center_xy[0],center_xy[1]) : float2{};
   int missing;
   do {
-    trace_resident<<<blocks,64>>>(ct.device,traces.data,count,low,high,point.data,
+    trace_resident<<<blocks,64>>>(ct.device,traces.data,count,low,high,center,center_xy != nullptr,point.data,
                                   direction.data,hits.data,lengths_gpu.data);
     RES_TRY(hipGetLastError());
     RES_TRY(ct.missing.download(&missing,1));
@@ -825,15 +860,15 @@ static __global__ void sample_chart(ChartGrid chart, TileDirectory ct, float3 *o
 }
 
 static __global__ void apply_chart_snap(ChartGrid chart, const float3 *offset,
-                                        const float3 *normal) {
+                                        const float3 *normal, float gain) {
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= chart.h*chart.w || !chart.valid[i]) return;
   float3 n = chart.normal[i];
-  chart.xyz[i] = add(chart.xyz[i],mul(n,offset[i].x/fmaxf(offset[i].y,0.4f)));
-  chart.normal[i] = unit(add(n,mul(unit(normal[i]),0.25f)));
+  chart.xyz[i] = add(chart.xyz[i],mul(n,gain*offset[i].x/fmaxf(offset[i].y,0.4f)));
+  chart.normal[i] = unit(add(n,mul(unit(normal[i]),gain*0.25f)));
 }
 
-static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations, bool welded, float pitch) {
+static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations, bool welded, float pitch, bool stiff) {
   size_t count = (size_t)fine.h*fine.w;
   int blocks = (count-1)/128+1;
   ResidentBuffer<float3> points, reference, solver, temp, smooth, normals;
@@ -872,18 +907,20 @@ static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations,
       RES_TRY(ct.missing.download(&missing,1));
       RES_TRY(ct.service(missing));
     } while (missing);
-    smooth_chart<<<blocks,128>>>(points.data,temp.data,fine.h,fine.w,false,1.8f,7,true);
-    smooth_chart<<<blocks,128>>>(temp.data,smooth.data,fine.h,fine.w,true,1.8f,7,true);
-    smooth_chart<<<blocks,128>>>(reference.data,temp.data,fine.h,fine.w,false,1.8f,7,true);
-    smooth_chart<<<blocks,128>>>(temp.data,normals.data,fine.h,fine.w,true,1.8f,7,true);
-    apply_chart_snap<<<blocks,128>>>(fine,smooth.data,normals.data);
+    float sigma = stiff ? 3.5f : 1.8f;
+    int radius = stiff ? 14 : 7;
+    smooth_chart<<<blocks,128>>>(points.data,temp.data,fine.h,fine.w,false,sigma,radius,true);
+    smooth_chart<<<blocks,128>>>(temp.data,smooth.data,fine.h,fine.w,true,sigma,radius,true);
+    smooth_chart<<<blocks,128>>>(reference.data,temp.data,fine.h,fine.w,false,sigma,radius,true);
+    smooth_chart<<<blocks,128>>>(temp.data,normals.data,fine.h,fine.w,true,sigma,radius,true);
+    apply_chart_snap<<<blocks,128>>>(fine,smooth.data,normals.data,stiff ? 0.5f : 1.0f);
   }
   return hipGetLastError();
 }
 
 extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float *normals,
                                       const uint8_t *valid, int h, int w, float spacing,
-                                      int steps, int iterations, int welded, float *output,
+                                      int steps, int iterations, int welded, int stiff, float *output,
                                       uint8_t *mask, uint8_t *bridge_mask, int *output_width) {
   if (!handle || h < 2 || (!welded && h > resident_chart_height_cap) ||
       w < 2 || w > resident_chart_width_cap || h > INT32_MAX/w ||
@@ -932,7 +969,7 @@ extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float
     RES_TRY(hipGetLastError());
     RES_TRY(hipStreamSynchronize(0));
   }
-  RES_TRY(relax_resident(fine,ct,iterations,welded != 0,welded ? spacing : 1));
+  RES_TRY(relax_resident(fine,ct,iterations,welded != 0,welded ? spacing : 1,stiff != 0));
   RES_TRY(hipMemcpy(output,fine.xyz,count*sizeof(float3),hipMemcpyDeviceToHost));
   RES_TRY(hipMemcpy(mask,fine.valid,count,hipMemcpyDeviceToHost));
   if (!welded) RES_TRY(bridged.download(bridge_mask,count));
@@ -948,6 +985,6 @@ extern "C" int sheet_resident(const float *xyz, const float *normals, const uint
   if (!load) return hipErrorInvalidValue;
   ResidentCT ct;
   RES_TRY(ct.init(bounds,volume,load));
-  return sheet_resident_cached(&ct,xyz,normals,valid,h,w,spacing,steps,iterations,welded,
+  return sheet_resident_cached(&ct,xyz,normals,valid,h,w,spacing,steps,iterations,welded,0,
                                 output,mask,bridge_mask,output_width);
 }

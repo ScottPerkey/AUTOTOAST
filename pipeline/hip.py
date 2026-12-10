@@ -33,6 +33,9 @@ class TileLoader:
 
     def __init__(self, field, *, partial=False):
         self.error = None
+        # The resident HIP directory uses a fixed twenty-voxel halo
+        # around its 64×64×32 CT core.
+        field.halo = 20
         shape = tuple((field.core + 2 * field.halo)[::-1])
         tile_bytes = int(np.prod(shape))
 

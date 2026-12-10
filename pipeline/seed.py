@@ -12,12 +12,16 @@ from pipeline.geometry import RidgeField, unit
 from pipeline.hip import ResidentCT, TileLoader, library, ptr
 
 
+MIN_WIDE_COLUMNS = 120
+MAX_WIDE_COLUMNS = 650
+
+
 class SeedField(ResidentCT):
     def __init__(self, reader, xy, zb):
         lib = library("libhip_sheet_geometry.so")
         p, i = C.c_void_p, C.c_int
         lib.sheet_seed_queries.argtypes = [p, p, i, p, p, p]
-        lib.sheet_trace_anchors.argtypes = [p, p, p, i, p, p, p, p, p]
+        lib.sheet_trace_anchors.argtypes = [p, p, p, i, p, p, p, p, p, p]
         x0, y0, x1, y1 = xy
         # A prediction can step beyond the trace bounds before it is rejected.
         bounds = [x0-16, y0-16, zb[0]-16, x1+16, y1+16, zb[1]+16]
@@ -33,7 +37,7 @@ class SeedField(ResidentCT):
             ))
         return points, normals, scores
 
-    def trace_anchors(self, starts, normals, low, high):
+    def trace_anchors(self, starts, normals, low, high, center=None):
         count = len(starts)
         bounds = np.array([*low, *high], np.float32)
         points = np.empty((count, 2048, 3), np.float32)
@@ -41,8 +45,9 @@ class SeedField(ResidentCT):
         supported = np.empty((count, 2048), bool)
         lengths = np.empty((2, count), np.int32)
         self.loader.check(self.lib.sheet_trace_anchors(
-            self.handle, ptr(starts), ptr(normals), count, ptr(bounds), ptr(points),
-            ptr(directions), ptr(supported), ptr(lengths),
+            self.handle, ptr(starts), ptr(normals), count, ptr(bounds),
+            None if center is None else ptr(center), ptr(points), ptr(directions),
+            ptr(supported), ptr(lengths),
         ))
         points[:, 1023], directions[:, 1023], supported[:, 1023] = starts, normals, True
         chains = []
@@ -52,7 +57,41 @@ class SeedField(ResidentCT):
         return chains
 
 
-def detect_seeds(field, xy, zb, z, max_seeds):
+def verified_span(chain, center):
+    if len(chain) < MIN_WIDE_COLUMNS:
+        return []
+    pts, measured, ridge_hit = map(np.asarray, zip(*chain))
+    # The tracer orients each measurement against its transported frame.
+    reference = unit(ndi.gaussian_filter1d(measured, 1.25, radius=3, axis=0, mode="nearest"))
+    align = (measured * reference).sum(axis=1)
+    supported = ridge_hit & (align >= 0.85) & (np.abs(measured[:, 2]) <= 0.85)
+    if len(pts) > MAX_WIDE_COLUMNS:
+        counts = np.r_[0, supported.cumsum()]
+        windows = counts[MAX_WIDE_COLUMNS:] - counts[:-MAX_WIDE_COLUMNS]
+        first = windows.argmax()
+        span = slice(first, first + MAX_WIDE_COLUMNS)
+        pts, measured, reference, supported = (
+            arr[span] for arr in (pts, measured, reference, supported)
+        )
+    if supported.mean() < 0.35 or np.any(align < 0.85):
+        return []
+    radial = pts[:, :2] - center
+    angles = np.unwrap(np.arctan2(radial[:, 1], radial[:, 0]))
+    if np.ptp(angles) >= 2 * np.pi:
+        return []
+    # Interpolate normals through low-contrast runs before the final smoothing.
+    columns = np.arange(len(pts))
+    good = columns[supported]
+    interpolated = np.column_stack([
+        np.interp(columns, good, axis[supported]) for axis in measured.T
+    ])
+    smoothed = unit(ndi.gaussian_filter1d(interpolated, 1.25, radius=3, axis=0, mode="nearest"))
+    smoothed = np.where(((smoothed * reference).sum(axis=1) >= 0.85)[:, None],
+                        smoothed, reference)
+    return list(zip(pts, smoothed, supported))
+
+
+def detect_seeds(field, xy, zb, z, max_seeds, *, wide=False):
     x0, y0, x1, y1 = xy
     yy, xx = np.mgrid[y0 + 12:y1 - 12:4, x0 + 12:x1 - 12:4]
     queries = np.column_stack((xx.ravel(), yy.ravel(), np.full(xx.size, z)))
@@ -73,14 +112,21 @@ def detect_seeds(field, xy, zb, z, max_seeds):
         shortlist.append(i)
     if not shortlist:
         return [], int((score > 0).sum())
+    center = None
+    if wide:
+        # Infer the cross-section center from the distribution of CT ridges
+        # in the seed plane. Quantiles exclude isolated detections.
+        edges = np.percentile(points[score > 0, :2], (5, 95), axis=0)
+        center = edges.mean(axis=0).astype(np.float32)
     chains = field.trace_anchors(
         points[shortlist], directions[shortlist],
         np.array([x0, y0, zb[0]]) + [4, 4, 0],
-        np.array([x1, y1, zb[1]]) - [4, 4, 0],
+        np.array([x1, y1, zb[1]]) - [4, 4, 0], center,
     )
     seeds = []
     trees = []
-    def verified_span(chain):
+
+    def verified_short_span(chain):
         if len(chain) < 12:
             return []
         pts = np.asarray([p[0] for p in chain], np.float32)
@@ -109,7 +155,7 @@ def detect_seeds(field, xy, zb, z, max_seeds):
             best.pop()
         return best
 
-    chains = [verified_span(c) for c in chains]
+    chains = [verified_span(c, center) if wide else verified_short_span(c) for c in chains]
     for chain in sorted(chains, key=lambda c: sum(p[2] for p in c), reverse=True):
         if len(chain) < 12:
             continue
@@ -138,6 +184,7 @@ def main():
         with SeedField(reader, cfg["xy_bounds"], cfg["z_bounds"]) as field:
             seeds, hits = detect_seeds(
                 field, cfg["xy_bounds"], cfg["z_bounds"], cfg["seed_z"], cfg["max_seeds"],
+                wide=cfg["scan"] == "PHerc0813",
             )
     finally:
         reader.close()

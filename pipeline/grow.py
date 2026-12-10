@@ -10,6 +10,7 @@ from pipeline.common import NO_PATCH_GEOMETRY, atomic_json, configuration, stage
 from pipeline.ct import open_native_ct
 from pipeline.geometry import RidgeField, in_bounds, tangent_part, unit
 from pipeline.hip import ResidentCT, TileLoader, library
+from pipeline.seed import MIN_WIDE_COLUMNS
 
 
 def limit_normal_turn(previous, measured, minimum_cosine=0.94):
@@ -89,6 +90,37 @@ def ridge_front(field, base, normal, direction, length, search, front_spacing, t
     return predicted + np.clip(correction, -0.75, 0.75)[:, None] * normal, updated, hit
 
 
+def stiff_ridge_front(field, base, normal, target_z):
+    """Transport a seed cross-section in Z with a regularized normal velocity."""
+    across = unit(np.gradient(ndi.gaussian_filter1d(base, 2.5, axis=0, mode="nearest"), axis=0))
+    horizontal = unit(np.column_stack((normal[:, :2], np.zeros(len(normal)))))
+    advance = target_z - base[:, 2]
+    slope = -normal[:, 2] / np.maximum(np.linalg.norm(normal[:, :2], axis=1), 0.60)
+    velocity = ndi.gaussian_filter1d((advance * slope)[:, None] * horizontal, 2.5,
+                                    axis=0, mode="nearest")
+    predicted = base + velocity
+    predicted[:, 2] = target_z
+    # Limit spring motion per row so redistribution along the front cannot
+    # introduce shear against the preceding row.
+    edges = np.linalg.norm(np.diff(predicted, axis=0), axis=1)
+    error = edges - 4.0
+    shift = np.clip(np.r_[error[0], error[1:] - error[:-1], -error[-1]] * 0.05, -0.06, 0.06)
+    predicted[:, :2] += shift[:, None] * across[:, :2]
+    curvature = ndi.gaussian_filter1d(predicted, 0.85, axis=0, mode="nearest") - predicted
+    curvature[[0, -1]] = 0
+    predicted += 0.12 * (curvature * horizontal).sum(axis=1, keepdims=True) * horizontal
+
+    snapped, measured, strength = field.query(predicted, normal, 2.0)
+    hit = (strength > 0) & (np.abs(measured[:, 2]) <= 0.85)
+    weight = ndi.gaussian_filter1d(hit.astype(np.float32), 2.5, mode="nearest")
+    correction = ((snapped - predicted) * horizontal).sum(axis=1) * hit
+    correction = ndi.gaussian_filter1d(correction, 2.5, mode="nearest") / np.maximum(weight, 0.35)
+    proposed = predicted + np.clip(0.4 * correction, -0.4, 0.4)[:, None] * horizontal
+    measured, _ = limit_normal_turn(normal, measured)
+    updated = normal + 0.25 * np.where(hit[:, None], measured - normal, 0)
+    return proposed, unit(ndi.gaussian_filter1d(updated, 2.5, axis=0, mode="nearest")), hit
+
+
 def grow(reader, seeds, cfg, folder):
     volume = reader.shape[::-1]
     lib = library("libhip_sheet_geometry.so")
@@ -103,6 +135,9 @@ def grow_ribbons(field, seeds, cfg, folder):
         field.trim()
         base = np.asarray(seed["xyz"], np.float32)
         normal = unit(np.asarray(seed["normals"], np.float32))
+        wide = cfg.get("scan") == "PHerc0813" and len(base) >= MIN_WIDE_COLUMNS
+        max_gap = 24 if wide else 18
+        stop_horizon = 32 if wide else 24
         base_valid = in_bounds(base, cfg)
         halves = []
         start = seed.get("seed_z", int(round(float(np.median(base[:, 2])))))
@@ -113,13 +148,17 @@ def grow_ribbons(field, seeds, cfg, folder):
             front = []
             last_supported = 0
             for z in range(start + sign, stop, sign):
-                vertical = unit(tangent_part(np.broadcast_to([0, 0, sign], n.shape), n))
-                up = unit(tangent_part(0.8 * up + 0.2 * vertical, n))
-                proposed, new_n, hit = ridge_front(
-                    field, previous, n, up, 1, 2.0, 4, target_z=(z - start) + base[:, 2]
-                )
-                new_n, turn_ok = limit_normal_turn(n, new_n)
-                hit &= turn_ok
+                target_z = (z - start) + base[:, 2]
+                if wide:
+                    proposed, new_n, hit = stiff_ridge_front(field, previous, n, target_z)
+                else:
+                    vertical = unit(tangent_part(np.broadcast_to([0, 0, sign], n.shape), n))
+                    up = unit(tangent_part(0.8 * up + 0.2 * vertical, n))
+                    proposed, new_n, hit = ridge_front(
+                        field, previous, n, up, 1, 2.0, 4, target_z=target_z,
+                    )
+                    new_n, turn_ok = limit_normal_turn(n, new_n)
+                    hit &= turn_ok
                 inside = in_bounds(proposed, cfg)
                 hit &= inside
                 gaps = np.where(hit, 0, gaps + 1)
@@ -128,9 +167,9 @@ def grow_ribbons(field, seeds, cfg, folder):
                     last_supported = len(front) + 1
                 # Keep unsupported predictions out of the valid geometry mask
                 # and stop before blind extrapolation can bridge across wraps.
-                valid = inside & (gaps <= 18)
+                valid = inside & (gaps <= max_gap)
                 front.append((proposed, new_n, valid))
-                if len(front) - last_supported >= 24:
+                if len(front) - last_supported >= stop_horizon:
                     break
                 previous, n = proposed, new_n
             halves.append(front[:last_supported])

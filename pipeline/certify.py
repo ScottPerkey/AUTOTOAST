@@ -14,13 +14,14 @@ from pipeline.common import NO_PATCH_GEOMETRY, atomic_json, configuration, stage
 from pipeline.ct import open_native_ct
 from pipeline.geometry import RidgeField, in_bounds, normals as chart_normals, triangles as chart_triangles, unit
 from pipeline.hip import Corridor, ResidentCT, TileLoader, check, library, ptr
+from pipeline.seed import MAX_WIDE_COLUMNS, MIN_WIDE_COLUMNS
 
 MIN_SEED_PIXELS = 25_000
 # Keep native triangle offsets (9 floats per triangle) and node IDs in range.
 CLEARANCE_CHUNK_TRIANGLES = 140_000_000
 CLEARANCE_QUERY_RESERVE = 1_048_576
 SINGLE_CHART_MAX_WIDTH = 5_120
-SINGLE_CHART_MAX_HEIGHT = 2_048
+SINGLE_CHART_MAX_HEIGHT = 2_560
 
 
 class SheetMetrics(C.Structure):
@@ -55,15 +56,11 @@ def chart_metrics(xyz, valid, spacing_bounds=(0.45, 1.85)):
 class Relaxer:
     def __init__(self, reader, iterations):
         self.field = RidgeField(reader)
-        # The stitch centerline lock searches twelve voxels along each normal.
-        # Give its resident HIP tiles a twenty-voxel halo for that search plus
-        # the detector's tensor and interpolation footprint.
-        self.field.halo = 20
         self.iterations = iterations
         self.loader = TileLoader(self.field, partial=reader.offline)
         self.lib = library("libhip_sheet_geometry.so")
         self.resident = self.lib.sheet_resident_cached
-        self.resident.argtypes = [C.c_void_p] * 4 + [C.c_int] * 2 + [C.c_float] + [C.c_int] * 3 + [
+        self.resident.argtypes = [C.c_void_p] * 4 + [C.c_int] * 2 + [C.c_float] + [C.c_int] * 4 + [
             C.c_void_p, C.c_void_p, C.c_void_p, C.POINTER(C.c_int),
         ]
 
@@ -96,10 +93,11 @@ class Relaxer:
         mask = np.empty(h * width, bool)
         bridged = None if welded else np.empty(h * width, bool)
         actual = C.c_int()
+        stiff = float(cfg["profile"]["voxel_um"]) >= 6.0
         with (self.ct_cache(cfg) if cache is None else nullcontext(cache)) as ct:
             self.loader.check(self.resident(
                 ct.handle, ptr(xyz), ptr(normals), ptr(valid), h, w, spacing, steps,
-                self.iterations, welded, ptr(points), ptr(mask),
+                self.iterations, welded, stiff, ptr(points), ptr(mask),
                 None if bridged is None else ptr(bridged), C.byref(actual),
             ))
         shape = h, actual.value
@@ -272,10 +270,10 @@ def geometry_metrics(xyz, valid, *, mask_reference=False, quad_rows=None,
     )
 
 
-def trim_boundary_shear(xyz, valid):
+def trim_boundary_shear(xyz, valid, *, opening_radius=7):
     """Open chart masks and peel pinched boundary quads before final audit."""
-    yy, xx = np.ogrid[-7:8, -7:8]
-    footprint = (xx * xx + yy * yy) <= 49
+    yy, xx = np.ogrid[-opening_radius:opening_radius + 1, -opening_radius:opening_radius + 1]
+    footprint = (xx * xx + yy * yy) <= opening_radius ** 2
     valid = ndi.binary_opening(valid, structure=footprint) & valid
     def largest_component():
         labels, count = ndi.label(valid)
@@ -401,13 +399,19 @@ def main():
             normal_path = prefix.with_name(name + "_normals.npy")
             normals = np.load(normal_path) if normal_path.exists() else chart_normals(xyz)
             spacing = record.get("column_spacing", 4)
+            steps = cfg["expand_steps"]
+            wide = cfg["scan"] == "PHerc0813" and MIN_WIDE_COLUMNS <= valid.shape[1] <= MAX_WIDE_COLUMNS
+            if wide:
+                # Keep the seed and its two extensions inside the same
+                # circumferential sampling budget.
+                steps = min(steps, (MAX_WIDE_COLUMNS - valid.shape[1]) * spacing // 2)
             print(f"{name}: marching and relaxing on HIP", flush=True)
             before = perf_counter()
             xyz, valid, bridged = relaxer.relax_chart(
-                xyz, normals, valid, cfg, spacing=spacing, steps=cfg["expand_steps"], cache=cache,
+                xyz, normals, valid, cfg, spacing=spacing, steps=steps, cache=cache,
             )
             resident_seconds += perf_counter() - before
-            valid = trim_boundary_shear(xyz, valid)
+            valid = trim_boundary_shear(xyz, valid, opening_radius=4 if wide else 7)
             valid &= in_bounds(xyz, cfg)
             filled_mask = valid.copy()
             filled = fill_interior_holes(xyz, filled_mask, cache, cfg, excluded=bridged)

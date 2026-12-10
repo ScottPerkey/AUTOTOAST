@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autotoast"
+version = "0.1.0"
+description = "CT sheet reconstruction and ink inference for carbonized scrolls"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "scipy",
+    "torch",
+    "tifffile",
+    "Pillow",
+    "requests",
+    "urllib3",
+    "opencv-python",
+    "transformers",
+    "safetensors",
+]
+
+[project.optional-dependencies]
+benchmarks = ["zarr"]
+
+[tool.setuptools]
+packages = ["pipeline", "profiles", "tools", "benchmarks"]
+
+[tool.setuptools.package-data]
+profiles = ["PHerc*.json"]

@@ -20,14 +20,15 @@ import cv2
 import numpy as np
 import tifffile
 
-ROOT = Path(__file__).resolve().parents[1]
+from benchmarks.presets import W074_CROP
+from pipeline.profiles import ROOT
+
 TRACE_SHA = "812ffe2b42b3293974052ebbee60a0fe939ca2bfc3f03a517a0bc2e2339e5da2"
 AHN_SHA = (
     "9a2812843924c50cafaa2b598f62c92ceca9f0d1f5d05b7bbf25764814ec7009",
     "5c2740c1f33ee5db73ca97425669607a2ffe4ae9af8b9d09d61f1c43165e60ad",
     "a294716b083769e8116d5f8d3cfa6a09378ca5c7e51c32225d04703266ad8ce7",
 )
-AUTO_CROP = (250, 415, 4648, 1521)  # x0, y0, x1, y1
 
 
 def sha256(path: Path) -> str:
@@ -46,13 +47,12 @@ def load_official_helpers():
     if not (villa_src / "vesuvius/ink_detection").is_dir():
         raise FileNotFoundError(f"Pinned Villa source missing: {villa_src}")
     sys.path.insert(0, str(villa_src))
-    sys.path.insert(0, str(ROOT / "pipeline"))
-    fast = importlib.import_module("official_fastink")
+    fast = importlib.import_module("benchmarks.official_fastink")
     # zoomlib's original `import fastink as FI` resolves to the byte-for-byte
     # upstream copy above, while its CK path is redirected to our hash-checked
     # local TRACE release file.
     sys.modules["fastink"] = fast
-    zoom = importlib.import_module("official_zoomlib")
+    zoom = importlib.import_module("benchmarks.official_zoomlib")
     zoom.CK["trace"] = str(ROOT / "checkpoints/trace_v3b.pth")
     if sha256(Path(zoom.CK["trace"])) != TRACE_SHA:
         raise ValueError("TRACE v3B checkpoint SHA-256 mismatch")
@@ -60,13 +60,15 @@ def load_official_helpers():
     model_dir = ROOT / "models/pherc0306b-ink-ahn/code/v8in_loader"
     os.environ["V8_DIR"] = str(model_dir)
     sys.path.insert(0, str(model_dir))
-    ahn = importlib.import_module("official_ink_v8")
+    ahn = importlib.import_module("benchmarks.official_ink_v8")
     return torch, fast, zoom, ahn
 
 
 def build_reference_stack(assembly: Path, mesh_dir: Path, work: Path):
     """Sample exactly the official 41 planes on the full 20-voxel UV carrier."""
-    from run_pipeline import configuration, module
+    from pipeline.common import configuration
+    from pipeline.ct import open_native_ct
+    from pipeline.geometry import sample_points
 
     mesh_dir = Path(mesh_dir)
     cached_stack = work / "surface_volume"
@@ -128,16 +130,14 @@ def build_reference_stack(assembly: Path, mesh_dir: Path, work: Path):
         normals.flush()
 
     cfg = configuration(assembly.parents[1])
-    stage = module("01_stream_and_seed")
-    reader = stage.open_native_ct(cfg)
-    geometry = module("02_grow_vertical")
+    reader = open_native_ct(cfg)
     scratch = work / ".reference_stack.tif"
     stack = tifffile.memmap(scratch, shape=(41, height, width), dtype=np.uint8,
                             bigtiff=True, photometric="minisblack")
     offsets = np.arange(-20, 21, dtype=np.float32)
     (work / "surface_volume").mkdir(exist_ok=True)
     try:
-        _, coverage = geometry.sample_points(
+        _, coverage = sample_points(
             reader, xyz, normals, valid, offsets, stack=stack, partial=reader.offline,
         )
         invalid = ~coverage
@@ -329,7 +329,7 @@ def run_official_recipe(assembly: Path, reference_mesh: Path | None = None):
     shape = tifffile.imread(stack_dir / "20.tif").shape
     result_auto = render_window(stack_dir, shape,
                                 assembly / "official_recipe_autotoast_crop.png",
-                                rect=AUTO_CROP, work=assembly / ".official_recipe_work",
+                                rect=W074_CROP, work=assembly / ".official_recipe_work",
                                 progress_name="AUTOTOAST")
     report = dict(source="SirProdigle/pherc0306b-first-letters", trace_checkpoint_sha256=TRACE_SHA,
                   ahn_checkpoint_sha256=list(AHN_SHA), reference=result_ref,

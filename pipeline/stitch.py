@@ -1,11 +1,12 @@
 """Assemble certified CT charts using local surface overlap and two-voxel UVs."""
 
 import argparse
-from collections import OrderedDict
+from collections import defaultdict, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import ctypes as C
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import product
 import json
 from multiprocessing import get_context
 from pathlib import Path
@@ -15,6 +16,8 @@ from time import perf_counter
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.optimize import least_squares
+from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import lsmr
 from scipy.spatial import cKDTree
 import tifffile
 
@@ -37,6 +40,8 @@ MAX_UV_COSINE = 0.35
 MIN_RETENTION = 0.85
 MIN_RIDGE_SUPPORT = 0.18
 MAX_ASSEMBLIES = 5
+REGISTRATION_BUCKET_VOXELS = 256
+REGISTRATION_CACHE_BYTES = 512 * 1024**2
 MERGE_RADIUS = 0.75
 SUPPORT_RADIUS = 1.0
 POLISH_RADIUS = 0.75
@@ -76,9 +81,16 @@ class Chart:
 
     @cached_property
     def samples(self):
-        y, x = np.nonzero(shared_quads(self.valid)[::4, ::4])
-        y, x = y * 4, x * 4
+        return self.sample_vertices(4)
+
+    def sample_vertices(self, stride, bounds=None):
+        y, x = np.nonzero(shared_quads(self.valid)[::stride, ::stride])
+        y, x = y * stride, x * stride
         xyz = self.xyz[y, x]
+        if bounds is not None:
+            lo, hi = bounds
+            inside = ((xyz >= lo) & (xyz <= hi)).all(axis=1)
+            y, x, xyz = y[inside], x[inside], xyz[inside]
         uv = np.column_stack((x, y))
         u = self.xyz[y, x + 1] - xyz
         v = self.xyz[y + 1, x] - xyz
@@ -120,7 +132,7 @@ class Chart:
         weights = np.column_stack((1 - np.maximum(u, v), np.minimum(u, v), np.abs(u - v)))
         return np.einsum("ij,ijk->ik", weights, np.where(weights[..., None] > 0, points, 0))
 
-def load_charts(paths):
+def certified_chart_paths(paths):
     folders = set()
     for path in paths:
         if (path / "geometry_certificate.json").is_file():
@@ -148,12 +160,66 @@ def load_charts(paths):
             continue
         certificate = json.loads(cert.read_text())
         if certificate.get("certified") is True and certificate.get("ct_only") is True:
-            valid = np.load(folder / "valid.npy")
-            xyz = np.load(folder / "xyz.npy")
-            if xyz.shape != (*valid.shape, 3) or valid.ndim != 2 or valid.dtype != bool:
-                raise ValueError(f"Invalid certified chart array shape or mask: {folder}")
-            if valid.any():
-                yield Chart(np.asarray(xyz), np.asarray(valid), str(folder))
+            yield folder
+
+
+def open_chart(folder, *, mmap_mode=None):
+    valid = np.load(folder / "valid.npy", mmap_mode=mmap_mode)
+    xyz = np.load(folder / "xyz.npy", mmap_mode=mmap_mode)
+    if xyz.shape != (*valid.shape, 3) or valid.ndim != 2 or valid.dtype != bool:
+        raise ValueError(f"Invalid certified chart array shape or mask: {folder}")
+    return Chart(xyz, valid, str(folder))
+
+
+@dataclass(frozen=True)
+class ChartSource:
+    path: Path
+    pixels: int
+    bounds: tuple
+    z_bounds: tuple | None
+
+    @property
+    def name(self):
+        return str(self.path)
+
+    def load(self):
+        chart = open_chart(self.path)
+        chart.z_bounds = self.z_bounds
+        return chart
+
+
+def load_charts(paths):
+    """Read the inventory one chart at a time and retain only metadata."""
+    windows = {}
+    for folder in certified_chart_paths(paths):
+        chart = open_chart(folder, mmap_mode="r")
+        pixels = int(chart.valid.sum())
+        if pixels:
+            window = folder.parent.parent
+            if window not in windows:
+                z_bounds = chart.z_bounds
+                windows[window] = tuple(z_bounds) if z_bounds is not None else None
+            yield ChartSource(folder, pixels, chart.world_bounds, windows[window])
+
+
+class RegistrationCharts:
+    """Keep decoded arrays and stride-four samples within one host budget."""
+
+    def __init__(self):
+        self.charts = OrderedDict()
+        self.bytes = 0
+
+    def get(self, source):
+        if source.path not in self.charts:
+            chart = source.load()
+            size = chart.xyz.nbytes + chart.valid.nbytes + sum(a.nbytes for a in chart.samples)
+            while self.charts and self.bytes + size > REGISTRATION_CACHE_BYTES:
+                _, (_, removed) = self.charts.popitem(last=False)
+                self.bytes -= removed
+            self.charts[source.path] = chart, size
+            self.bytes += size
+        self.charts.move_to_end(source.path)
+        return self.charts[source.path][0]
 
 
 class StitchHIP:
@@ -275,30 +341,32 @@ def shared_quads(valid):
     return valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
 
 
-def overlap_for_pair(a, b, hip, lo, hi):
+def overlap_for_pair(a, b, hip, lo, hi, *, stride=4):
     queries = []
     for query, target in ((a, b), (b, a)):
-        xyz, _, normal = query.samples
-        nearby = ((xyz[:, 0] >= lo[0]) & (xyz[:, 0] <= hi[0])
-                  & (xyz[:, 1] >= lo[1]) & (xyz[:, 1] <= hi[1])
-                  & (xyz[:, 2] >= lo[2]) & (xyz[:, 2] <= hi[2]))
-        queries.append((xyz, normal, nearby, target, np.count_nonzero(nearby)))
+        if stride == 4:
+            xyz, _, normal = query.samples
+            nearby = ((xyz >= lo) & (xyz <= hi)).all(axis=1)
+            xyz, normal = xyz[nearby], normal[nearby]
+        else:
+            xyz, _, normal = query.sample_vertices(stride, (lo, hi))
+        queries.append((xyz, normal, target, len(xyz)))
     if sum(query[-1] for query in queries) < MIN_OVERLAP_MATCHES:
         return None
     distances, alignments, differences, normal_pairs = [], [], [], []
     # Both directions use the closest point on the actual triangles. A bound
     # on the tangent component excludes tangential extrapolation past a rim.
-    for direction, (xyz, normal, nearby, target, count) in enumerate(queries):
+    for direction, (xyz, normal, target, count) in enumerate(queries):
         if not count:
             continue
-        result = hip.match_surface(target, np.ascontiguousarray(xyz[nearby], np.float32))
+        result = hip.match_surface(target, np.ascontiguousarray(xyz, np.float32))
         hit = (result[:, 0] <= hip.max_surface_distance) & (result[:, 1] <= 0.75)
         pairs = result[hit]
         distances.append(pairs[:, 0])
-        query_normal = normal[nearby][hit]
+        query_normal = normal[hit]
         target_normal = target.tangent_normals(pairs[:, 2:4], pairs[:, 4:7])
         alignments.append(np.clip(np.sum(query_normal * target_normal, axis=1), -1, 1))
-        delta = target.surface_points(pairs[:, 2:4]) - xyz[nearby][hit]
+        delta = target.surface_points(pairs[:, 2:4]) - xyz[hit]
         differences.append(-delta if direction else delta)
         normal_pairs.append((target_normal, query_normal) if direction else
                             (query_normal, target_normal))
@@ -808,33 +876,59 @@ def boundary_gap(a, b, rims, hip, lo, hi):
                 joins=(left[i], right[j], nl[i], nr[j]))
 
 
-def intersecting_bounds(bounds, margin):
-    """Vectorize the broad phase and preserve ordered pair traversal."""
+def registration_buckets(bounds, margin):
+    """Yield each intersecting pair in its first shared spatial bucket."""
     low, high = bounds[:, 0], bounds[:, 1]
-    for i in range(len(bounds) - 1):
-        left = np.maximum(low[i], low[i + 1:]) - margin
-        right = np.minimum(high[i], high[i + 1:]) + margin
-        for j in np.flatnonzero((left <= right).all(axis=1)):
-            yield i, i + 1 + j, left[j], right[j]
+    first = np.floor((low - margin) / REGISTRATION_BUCKET_VOXELS).astype(int)
+    last = np.floor((high + margin) / REGISTRATION_BUCKET_VOXELS).astype(int)
+    buckets = defaultdict(list)
+    for i, (start, stop) in enumerate(zip(first, last)):
+        for cell in product(*(range(a, b + 1) for a, b in zip(start, stop))):
+            buckets[cell].append(i)
+
+    for cell, indices in sorted(buckets.items()):
+        if len(indices) > 1:
+            yield cell, np.asarray(indices), first
 
 
-def connected_groups(charts, hip):
-    """Build connected components of the local surface overlap graph."""
+def bucket_pairs(bounds, margin, cell, indices, first):
+    low, high = bounds[:, 0], bounds[:, 1]
+    for position, i in enumerate(indices[:-1]):
+        others = indices[position + 1:]
+        left = np.maximum(low[i], low[others]) - margin
+        right = np.minimum(high[i], high[others]) + margin
+        owned = (np.maximum(first[i], first[others]) == cell).all(axis=1)
+        for k in np.flatnonzero(owned & (left <= right).all(axis=1)):
+            yield int(i), int(others[k]), left[k], right[k]
+
+
+def connected_groups(charts, hip, *, dense_retry=False):
+    """Build connected components without retaining all source geometry."""
     neighbors = [[] for _ in charts]
     edges = []
     if not charts:
         return [], [], [], np.empty((0, 2, 3))
-    with ThreadPoolExecutor(max_workers=4) as workers:
-        bounds = np.array(list(workers.map(lambda chart: chart.world_bounds, charts)))
-    try:
-        for i, j, lo, hi in intersecting_bounds(bounds, hip.search_radius):
-            evidence = overlap_for_pair(charts[i], charts[j], hip, lo, hi)
-            if evidence is not None:
-                neighbors[i].append(j)
-                neighbors[j].append(i)
-                edges.append((i, j, evidence))
-    finally:
-        hip.release_surfaces()
+    bounds = np.asarray([chart.bounds for chart in charts])
+    checked = 0
+    for number, bucket in enumerate(registration_buckets(bounds, hip.search_radius), 1):
+        cache = RegistrationCharts()
+        try:
+            for i, j, lo, hi in bucket_pairs(bounds, hip.search_radius, *bucket):
+                a, b = cache.get(charts[i]), cache.get(charts[j])
+                evidence = overlap_for_pair(a, b, hip, lo, hi)
+                if evidence is None and dense_retry:
+                    evidence = overlap_for_pair(a, b, hip, lo, hi, stride=1)
+                checked += 1
+                if evidence is not None:
+                    neighbors[i].append(j)
+                    neighbors[j].append(i)
+                    edges.append((i, j, evidence))
+        finally:
+            hip.release_surfaces()
+        if number % 100 == 0:
+            print(f"Registration: {number:,} buckets, {checked:,} candidate pairs, "
+                  f"{len(edges):,} overlaps", flush=True)
+
     def components():
         groups = []
         visited = set()
@@ -857,17 +951,18 @@ def connected_groups(charts, hip):
     membership = {}
     for group in overlap_groups:
         membership.update((i, group[0]) for i in group)
-    rims = {}
     gaps = []
-    try:
-        for i, j, lo, hi in intersecting_bounds(bounds, MAX_GAP):
-            if membership[i] == membership[j]:
-                continue
-            evidence = boundary_gap(charts[i], charts[j], rims, hip, lo, hi)
-            if evidence is not None:
-                gaps.append((i, j, evidence))
-    finally:
-        hip.release_surfaces()
+    for bucket in registration_buckets(bounds, MAX_GAP):
+        cache = RegistrationCharts()
+        try:
+            for i, j, lo, hi in bucket_pairs(bounds, MAX_GAP, *bucket):
+                if membership[i] != membership[j]:
+                    a, b = cache.get(charts[i]), cache.get(charts[j])
+                    evidence = boundary_gap(a, b, {}, hip, lo, hi)
+                    if evidence is not None:
+                        gaps.append((i, j, evidence))
+        finally:
+            hip.release_surfaces()
     for i, j, evidence in gaps:
         neighbors[i].append(j)
         neighbors[j].append(i)
@@ -876,18 +971,17 @@ def connected_groups(charts, hip):
     return groups, edges, overlap_groups, bounds
 
 
-def register_charts(paths, max_surface_distance, result):
+def register_charts(charts, max_surface_distance, dense_retry, result):
     with result:
-        charts = list(load_charts(paths))
-        groups, edges, overlap_groups, bounds = connected_groups(charts, StitchHIP(1.0, max_surface_distance))
-        result.send((groups, edges, overlap_groups, bounds))
+        hip = StitchHIP(1.0, max_surface_distance)
+        result.send(connected_groups(charts, hip, dense_retry=dense_retry))
 
 
-def registration_graph(charts, max_surface_distance):
+def registration_graph(charts, max_surface_distance, *, dense_retry=False):
     """Run registration in its own HIP context and return the registration evidence."""
     context = get_context("spawn")
     receive, send = context.Pipe(duplex=False)
-    worker = context.Process(target=register_charts, args=([Path(chart.name) for chart in charts], max_surface_distance, send))
+    worker = context.Process(target=register_charts, args=(charts, max_surface_distance, dense_retry, send))
     with receive, send:
         worker.start()
         send.close()
@@ -944,7 +1038,7 @@ def component_polarities(group, edges):
 def align_normal_depths(group, edges, signs):
     """Solve the joint XYZ least squares in a common normal polarity."""
     indices = {chart: index for index, chart in enumerate(group)}
-    gram = np.zeros((len(group), len(group)))
+    rows, columns, entries = [], [], []
     rhs = np.zeros(len(group))
     squared_error, matches = 0.0, 0
     for i, j, evidence in edges:
@@ -953,13 +1047,19 @@ def align_normal_depths(group, edges, signs):
         ids = [indices[i], indices[j]]
         polarity = np.array([signs[i], signs[j]])
         fit = evidence["depth_fit"]
-        gram[np.ix_(ids, ids)] += np.asarray(fit["gram"]) * np.outer(polarity, polarity)
+        rows.extend(np.repeat(ids, 2))
+        columns.extend(np.tile(ids, 2))
+        entries.extend((np.asarray(fit["gram"]) * np.outer(polarity, polarity)).ravel())
         rhs[ids] += np.asarray(fit["rhs"]) * polarity
         squared_error += fit["squared_error"]
         matches += evidence["matches"]
     # The pseudoinverse takes the minimum-norm solution for parallel normals
     # and leaves charts without overlap constraints at their original depth.
-    offsets = np.linalg.lstsq(gram, rhs, rcond=1e-10)[0]
+    gram = coo_matrix((entries, (rows, columns)), shape=(len(group), len(group))).tocsr()
+    if len(group) <= 256:
+        offsets = np.linalg.lstsq(gram.toarray(), rhs, rcond=1e-10)[0]
+    else:
+        offsets = lsmr(gram, rhs, atol=1e-10, btol=1e-10)[0]
     stats = dict(matches=matches)
     if matches:
         remaining = squared_error + offsets @ gram @ offsets - 2 * offsets @ rhs
@@ -970,25 +1070,26 @@ def align_normal_depths(group, edges, signs):
 
 def merge_component(group, charts, signs, edges, offsets, hip):
     """Keep the most interior sample in each cross-chart XYZ neighborhood."""
-    clouds, normals, clearance = [], [], []
-    for i in group:
-        chart = charts[i]
+    counts = [charts[i].pixels for i in group]
+    ends = np.cumsum(counts)
+    starts = ends[:-1]
+    xyz = np.empty((ends[-1], 3), np.float32)
+    unit_normals = np.empty_like(xyz)
+    owners = np.repeat(np.asarray(group, np.int32), counts)
+    clearance = np.empty(len(xyz), np.int32) if len(group) > 1 else None
+    for i, start, stop in zip(group, [0, *starts], ends):
+        chart = charts[i].load()
         points = chart.xyz[chart.valid]
         ids = np.flatnonzero(chart.valid).astype(np.int32)
         normal = hip.vertex_normals(chart, ids) * signs[i]
-        clouds.append(points + np.float32(offsets[i]) * normal)
-        normals.append(normal)
-        if len(group) > 1:
+        xyz[start:stop] = points + np.float32(offsets[i]) * normal
+        unit_normals[start:stop] = normal
+        if clearance is not None:
             distance = ndi.distance_transform_edt(np.pad(chart.valid, 1))[1:-1, 1:-1]
             # Squared EDT distances are integers. Preserve exact clearance ties.
-            clearance.append(np.rint(distance[chart.valid]**2).astype(np.int32))
-    counts = [len(points) for points in clouds]
-    starts = np.cumsum(counts)[:-1]
-    xyz = np.concatenate(clouds, dtype=np.float32)
-    unit_normals = np.concatenate(normals, dtype=np.float32)
-    owners = np.repeat(np.asarray(group, np.int32), counts)
-    if len(group) > 1:
-        retained = hip.deduplicate(xyz, owners, np.concatenate(clearance))
+            clearance[start:stop] = np.rint(distance[chart.valid]**2).astype(np.int32)
+    if clearance is not None:
+        retained = hip.deduplicate(xyz, owners, clearance)
         xyz, unit_normals, owners = xyz[retained], unit_normals[retained], owners[retained]
     else:
         retained = np.ones(len(xyz), bool)
@@ -1214,6 +1315,7 @@ def main():
     if args.explicit_patches and not patch_dirs:
         patch_dirs = [out / "patches"]
     charts = list(load_charts(patch_dirs))
+    print(f"Inventoried {len(charts):,} certified charts", flush=True)
     cfg = configuration(out)
     reference_dir = args.reference_uv or cfg.get("reference_uv")
     flip_reference_v = args.flip_reference_v or cfg.get("flip_reference_v", False)
@@ -1221,12 +1323,11 @@ def main():
         parser.error("--flip-reference-v requires --reference-uv")
     reference_uv = ReferenceUV(Path(reference_dir), flip_v=flip_reference_v) if reference_dir else None
     scan = cfg.get("scan", "PHerc1667")
-    for chart in charts:
-        chart_run = Path(chart.name).parent.parent
+    for chart_run in sorted({chart.path.parent.parent for chart in charts}):
         chart_scan = (configuration(chart_run).get("scan", "PHerc1667")
                       if (chart_run / "run_config.json").is_file() else "PHerc1667")
         if chart_scan != scan:
-            raise ValueError(f"Cannot weld {chart_scan} geometry into {scan}: {chart.name}")
+            raise ValueError(f"Cannot weld {chart_scan} geometry into {scan}: {chart_run}")
     support_threshold = cfg.get("min_ridge_support", MIN_RIDGE_SUPPORT)
     if not 0 <= support_threshold <= 1:
         raise ValueError("min_ridge_support must be in [0, 1]")
@@ -1234,6 +1335,9 @@ def main():
     min_retention = cfg.get("min_mask_retention", MIN_RETENTION)
     if not 0 <= min_retention <= 1:
         raise ValueError("min_mask_retention must be in [0, 1]")
+    if scan == "PHerc0813":
+        min_retention = max(min_retention, MIN_RETENTION)
+        support_threshold = max(support_threshold, 0.15)
     target_span = cfg.get("min_sheet_span_mm", FULL_SHEET_SPAN_MM)
     target_size = cfg.get("min_sheet_size_mm", (target_span, target_span))
     voxel_mm = native_pitch_um(cfg) / 1000
@@ -1249,7 +1353,11 @@ def main():
                        max_gap_voxels=MAX_GAP, min_gap_normal_dot=MIN_NORMAL_ALIGNMENT)
 
     phase_start = perf_counter()
-    groups, edges, overlap_groups, bounds = registration_graph(charts, max_surface_distance)
+    dense_retry = scan == "PHerc0813"
+    diagnostics["overlap_retry_stride"] = 1 if dense_retry else None
+    groups, edges, overlap_groups, bounds = registration_graph(
+        charts, max_surface_distance, dense_retry=dense_retry,
+    )
     registration_seconds = perf_counter() - phase_start
     hip = StitchHIP(uv_pitch, max_surface_distance)
     diagnostics["overlaps"] = [
@@ -1265,7 +1373,7 @@ def main():
           f"{len(diagnostics['gap_bridges'])} gap bridges in {len(groups)} components", flush=True)
     diagnostics["components"] = [
         dict(patches=[charts[i].name for i in group],
-             source_pixels=sum(int(charts[i].valid.sum()) for i in group))
+             source_pixels=sum(charts[i].pixels for i in group))
         for group in groups
     ]
     overlap_edges = [(i, j, data) for i, j, data in edges if "joins" not in data]
@@ -1275,10 +1383,14 @@ def main():
     for group in sorted(overlap_groups, key=len, reverse=True):
         if frozenset(group) not in combined:
             diagnostic = dict(patches=[charts[i].name for i in group], overlap_only=True,
-                              source_pixels=sum(int(charts[i].valid.sum()) for i in group))
+                              source_pixels=sum(charts[i].pixels for i in group))
             candidates.append((group, diagnostic, overlap_edges))
             diagnostics["components"].append(diagnostic)
-    candidates.sort(key=lambda item: -item[1]["source_pixels"])
+    # Give welded PHerc0813 components the export slots before single charts.
+    # Within each class, process the largest projected source support first.
+    candidates.sort(key=lambda item: (
+        scan == "PHerc0813" and len(item[0]) == 1, -item[1]["source_pixels"],
+    ))
     diagnostics["components"] = [diagnostic for _, diagnostic, _ in candidates]
     accepted_assemblies = []
     max_assemblies = 1 if is_pherc0306b(cfg) else MAX_ASSEMBLIES
@@ -1303,7 +1415,7 @@ def main():
             phase_start = perf_counter()
             signs, accepted, conflicts = component_polarities(group, component_edges)
             if reference_uv is not None:
-                polarity = reference_uv.polarity(charts[group[0]])
+                polarity = reference_uv.polarity(charts[group[0]].load())
                 signs = {index: sign * polarity for index, sign in signs.items()}
             diagnostic["dropped_polarity_edges"] = [
                 dict(base=charts[i].name, patch=charts[j].name, gap_bridge="joins" in evidence,

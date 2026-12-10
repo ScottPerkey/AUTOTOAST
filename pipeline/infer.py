@@ -648,7 +648,7 @@ def studio_hann(size):
     return np.outer(window, window).astype(np.float32)
 
 
-def infer_studio_softloss(folder, model, torch, *, suffix=""):
+def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False):
     """Infer the 16-plane Studio input with uint8 clipping and Hann blending."""
     layers, valid = load_surface_volume(folder)
     if len(layers) != SURFACE_DEPTH:
@@ -706,19 +706,23 @@ def infer_studio_softloss(folder, model, torch, *, suffix=""):
     probability_path = folder / f"studio_softloss_probability{suffix}.tif"
     tifffile.imwrite(probability_path, probability)
 
-    # Claim bounds are xyxy in the 4,900 x 1,927 synchronized view.
-    x0, y0, x1, y1 = W074_CROP
+    # The historical w074 comparison uses its synchronized claim bounds.
+    x0, y0, x1, y1 = W074_CROP if claim_crop else (0, 0, w, h)
     crop = probability[y0:y1, x0:x1]
     crop_valid = valid[y0:y1, x0:x1]
-    if crop.shape != (1106, 4398) or not crop_valid.any():
-        raise ValueError(f"Unexpected Studio claim crop {crop.shape} or no valid pixels")
+    if crop.shape != (y1 - y0, x1 - x0) or not crop_valid.any():
+        raise ValueError(f"Studio render bounds are outside the valid surface: {crop.shape}")
     low, high = np.percentile(crop[crop_valid], [50, 99.9])
     gray = np.full(crop.shape, 255, np.uint8)
     gray[crop_valid] = 255 - np.rint(
         np.clip((crop[crop_valid] - low) / max(float(high - low), 1e-12), 0, 1) * 255
     ).astype(np.uint8)
     image_folder = folder.parent if suffix == "_reference" else folder
-    image_path = image_folder / f"claim_box_studio_{'reference' if suffix == '_reference' else 'autotoast'}.png"
+    if claim_crop:
+        label = "reference" if suffix == "_reference" else "autotoast"
+        image_path = image_folder / f"claim_box_studio_{label}.png"
+    else:
+        image_path = folder / f"ink_studio_softloss{suffix}.png"
     if not cv2.imwrite(str(image_path), gray):
         raise OSError(f"Could not write Studio claim crop: {image_path}")
     return dict(
@@ -1412,10 +1416,16 @@ def main():
         if not device.gcnArchName.startswith("gfx1201") or not torch.cuda.is_bf16_supported():
             raise RuntimeError(f"Studio mode requires bf16 on gfx1201; found {device.gcnArchName}")
         checkpoint, model = load_studio_model(torch)
-        results = [infer_studio_softloss(assembly, model, torch)]
+        run_config = assembly.parents[1] / "run_config.json"
+        claim_crop = bool(args.studio_reference_mesh) or (
+            run_config.is_file()
+            and configuration(run_config.parent)["scan"] == "PHerc0306B"
+            and np.load(assembly / "valid.npy", mmap_mode="r").shape == (1927, 4900)
+        )
+        results = [infer_studio_softloss(assembly, model, torch, claim_crop=claim_crop)]
         if args.studio_reference_mesh:
             results.append(infer_studio_softloss(assembly / "studio_reference", model, torch,
-                                                 suffix="_reference"))
+                                                 suffix="_reference", claim_crop=True))
         atomic_json(assembly / "studio_softloss_report.json", dict(
             checkpoint=str(checkpoint.resolve()), checkpoint_sha256=STUDIO_CHECKPOINT_SHA256,
             model="DeepResidualUNet(deeper=False)", device=device.name,

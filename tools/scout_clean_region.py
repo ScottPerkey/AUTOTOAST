@@ -7,12 +7,20 @@ from pathlib import Path
 from time import perf_counter
 import urllib.request
 
+if __package__ in (None, ""):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import numpy as np
 from scipy import ndimage as ndi
 
-from run_pipeline import AIR_GAP_RIDGE_MAX, NATIVE_VOXEL_UM, ROOT, atomic_json, module
+from pipeline.common import AIR_GAP_RIDGE_MAX, atomic_json
+from pipeline.ct import SOURCE, NativeCT
+from pipeline.geometry import scout_profile
+from pipeline.profiles import ROOT, resolve_profile
 
-S = module("01_stream_and_seed")
+NATIVE_VOXEL_UM = resolve_profile()["voxel_um"]
 CUBE = int(np.ceil(16_000 / NATIVE_VOXEL_UM))
 COHERENCE = 0.80
 MIN_VOLUMETRIC_RIDGE_DENSITY = 0.05
@@ -25,7 +33,7 @@ TRACK_OFFSETS = [(0, 0), *[p for p in product((-12, 0, 12), repeat=2) if p != (0
 
 
 def pyramid(cache, offline):
-    remote = S.NativeCT(offline=offline)
+    remote = NativeCT(offline=offline)
     base = remote.url.rsplit("/", 1)[0]
     bundle = cache / "pyramid_metadata.json"
     if offline:
@@ -56,8 +64,8 @@ def pyramid(cache, offline):
             or array["compressor"] is not None or array["filters"] is not None
             or array["order"] != "C" or array["zarr_format"] != 2):
         raise ValueError("Unsupported PHerc1667 scouting pyramid encoding")
-    source = S.SOURCE.rsplit("/", 1)[0] + "/" + metadata["level"]
-    return S.NativeCT(offline, cache / "pyramid", source=source, metadata=array)
+    source = SOURCE.rsplit("/", 1)[0] + "/" + metadata["level"]
+    return NativeCT(offline, cache / "pyramid", source=source, metadata=array)
 
 
 def footprint(reader, z):
@@ -105,7 +113,7 @@ def probe(ct, centers, lines, normal, *, bright_only=False):
     ct = ct.astype(np.float32)
     tracks = []
     for center, line in zip(centers, lines):
-        points, normals, coherence = S.scout_profile(ct, line)
+        points, normals, coherence = scout_profile(ct, line)
         distances = (points - center) @ normal
         aligned = np.abs(normals @ normal) >= MIN_ALIGNMENT
         # Collapse duplicate detections of the same subvoxel maximum before
@@ -233,7 +241,7 @@ def main():
                         help="Require matched ridges to pass the CT brightness threshold")
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
-    reader = S.NativeCT(offline=args.offline)
+    reader = NativeCT(offline=args.offline)
     if not all(np.isfinite(mm) and mm > 0 for mm in args.size_mm):
         parser.error("--size-mm requires three positive finite extents")
     size_xyz = tuple(int(np.ceil(mm * 1000 / NATIVE_VOXEL_UM)) for mm in args.size_mm)
@@ -262,7 +270,7 @@ def main():
     elapsed = perf_counter() - start
     roi_bytes = reader.roi_bytes_read + coarse.roi_bytes_read
     atomic_json(args.output, dict(
-        source=S.SOURCE, native_voxel_um=NATIVE_VOXEL_UM,
+        source=SOURCE, native_voxel_um=NATIVE_VOXEL_UM,
         **(dict(cube_voxels=sx, cube_mm=sx * NATIVE_VOXEL_UM / 1000)
            if sx == sy == sz else {}),
         slab_voxels_xyz=size_xyz,

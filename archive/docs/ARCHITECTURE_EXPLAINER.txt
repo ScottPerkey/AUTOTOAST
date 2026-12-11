@@ -1,4 +1,7 @@
-ARCHITECTURE AND DEPENDENCY TRACE — 2026-12-01
+ARCHIVED ARCHITECTURE AND DEPENDENCY TRACE — DECEMBER 2026
+
+Historical implementation notes. For current behavior and benchmark
+provenance, see docs/ARCHITECTURE.md and docs/CONTEXT.md at the repository root.
 
 The dependency audit found the old stages were not self-contained: preparation
 opened an experiment CT NPY; growth imported Gate 2/harvest helpers and cached seed
@@ -118,7 +121,7 @@ foreign-owner exclusion, NaN rejection, continuous-triangle bound conservatism,
 all checkpoint SHA-256 hashes, and pixel-exact RAW panel mappings were checked.
 Generated validation products live outside this repository.
 
-CURRENT IMPLEMENTATION WALKTHROUGH — STAGES 01 THROUGH 05
+HISTORICAL IMPLEMENTATION WALKTHROUGH — STAGES 01 THROUGH 05
 =======================================================
 
 This walkthrough supersedes the historical stage descriptions and file counts
@@ -2035,38 +2038,3 @@ bright circular hotspots are absent from the wide A-hn renders. Small
 round features remain in the high-pass images. Scroll 1 shows broader
 bands and localized blobs. The comparison did not establish a readable
 Greek sequence.
-
-PHerc. 0306B w074 CT-only validation and Grand Prize transition — 2026-12-08
-----------------------------------------------------------------------------
-
-The hard-mode validation target is PHerc. 0306B native CT at 8.640 µm and
-116 keV. This is a crushed half-scroll, excluded from the Grand Prize
-eligibility list. It provides a demanding segmentation and ink-rendering
-benchmark; its result is not a full-scroll eligibility result.
-
-Autonomous CT-only segmentation covered the 41.46 × 17.21 mm w074 claim box
-with 95.73% valid coverage. In
-outputs/pherc0306b_w074_full/stitched/assembly_0001_smooth/, normalized seam
-smoothing at σ = 45 px was followed by a ±8-voxel CT ridge lock. The resulting
-median signed normal offset was +0.13 voxels. No manual mesh edits were made.
-
-The TRACE v3B × A-hn render reached p99.9 = 0.6463, against 0.630 on the
-human-edited reference mesh. Clear Greek letterforms `ΙΟΤΙΚ... Ω` were recovered.
-The comparison reports ink-rendering values on the same claim area; the
-reference mesh is only the baseline for that comparison.
-
-The next phase targets the $800,000 Grand Prize and its 70%+ full-scroll
-unrolling requirement. CT cleanliness ranking covers the eligible cylinders
-PHerc. 268, PHerc. 1447, PHerc. 800, PHerc. 1218, PHerc. 1203 and PHerc. 191.
-The ranking is deliberately staged:
-
-1. Screen all six with a 32× pyramid and sparse native-resolution ridge probes.
-   A probe must satisfy |n · n_CT| >= 0.90, and accepted ridges must retain at
-   least 4.5 voxels of wrap separation.
-2. For the top two candidates, evaluate five full-cross-section horizontal CT
-   slabs, proceeding from top to bottom.
-
-Stage 1 provides a broad first ranking at reduced volume cost. Stage 2 checks
-the leading candidates across complete horizontal cross-sections. PHerc. 0306B
-validates the reconstruction approach under difficult damage, while the prize
-ranking and 70%+ target apply to the six eligible cylinders.

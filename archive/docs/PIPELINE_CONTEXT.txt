@@ -1,4 +1,7 @@
-CURRENT REPOSITORY CONTEXT — 2026-12-01
+ARCHIVED REPOSITORY CONTEXT — 2026-12-01
+
+Historical snapshot. For the active pipeline and audited milestones, start
+with docs/CONTEXT.md and docs/ARCHITECTURE.md at the repository root.
 
 Purpose: reconstruct and render native PHerc1667 CT sheets with four procedural
 HIP sources, four C ABI headers, and exactly five Python files in pipeline/.
@@ -62,29 +65,3 @@ Result: 30 grown rows, 1,570 certified inference pixels, both orientation tiles 
 RAW PNG panels verified. No post-consolidation full-scroll run has been performed.
 Old data/, scripts/, CMake artifacts, native helper headers and handoff dumps were
 removed. Do not revive the old cross-experiment imports or saved-geometry defaults.
-
-CURRENT PROJECT MILESTONE — 2026-12-08
-
-PHerc. 0306B CT-only validation:
-  Native CT: 8.640 µm, 116 keV.
-  Target: the 41.46 × 17.21 mm w074 claim box.
-  Autonomous segmentation: 95.73% valid coverage.
-  Seam processing: normalized smoothing at sigma=45 px, then a ±8-voxel
-    CT ridge lock. Median signed normal offset: +0.13 voxels.
-  Geometry: outputs/pherc0306b_w074_full/stitched/assembly_0001_smooth/
-  TRACE v3B × A-hn: p99.9=0.6463; human-edited reference mesh p99.9=0.630.
-    Clear Greek letterforms ΙΟΤΙΚ... Ω; zero manual mesh edits.
-
-PHerc. 0306B is a crushed half-scroll excluded from the Grand Prize eligibility
-list. Treat it as the hard-mode validation benchmark. The active goal is the
-$800,000 Grand Prize, requiring 70%+ full-scroll unrolling.
-
-Rank the eligible cylinders PHerc. 268, PHerc. 1447, PHerc. 800, PHerc. 1218,
-PHerc. 1203 and PHerc. 191 for CT cleanliness in two stages:
-  1. 32× pyramid plus sparse native ridge probes. Require |n · n_CT| >= 0.90
-     and at least 4.5 voxels of wrap separation.
-  2. On the top two candidates, inspect five full-cross-section horizontal CT
-     slabs from top to bottom.
-
-The 0306B result does not establish full-scroll unrolling on an eligible
-cylinder. Keep the eligibility distinction explicit when reporting progress.

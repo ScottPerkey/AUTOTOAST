@@ -7,3 +7,4 @@ __pycache__/
 *.pyc
 
 /datasets/ink3d_distilled/
+/datasets/ink3d_distilled_v2/

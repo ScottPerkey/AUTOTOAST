@@ -26,11 +26,12 @@ from torch.utils.data import DataLoader, Dataset
 
 from pipeline.profiles import ROOT, native_pitch_um
 from tools.distill_3d_ink import (
-    BLOCK_CUBES, CUBE, DATASET, MANIFEST_VERSION, TEACHERS, TRAINING_ROOTS,
-    ct_factor, spatial_block, spatial_split,
+    BLOCK_CUBES, CUBE, DATASET, MANIFEST_VERSION, MAX_INK_FRACTION, MIN_INK_FRACTION,
+    STRIDES, TRAINING_ROOTS, ct_factor, cube_partition, teacher_inputs,
 )
 
-CHECKPOINTS = ROOT / "checkpoints/ink3d_distilled"
+CHECKPOINTS = ROOT / "checkpoints/ink3d_distilled_v2"
+INK_POS_WEIGHT = 12.0
 TARGETS = ("ink_target", "sheet_target")
 
 
@@ -98,6 +99,8 @@ def load_manifest(dataset):
         MANIFEST_VERSION, CUBE, BLOCK_CUBES,
     ):
         raise ValueError("Unsupported distilled dataset manifest")
+    if manifest.get("strides") != STRIDES:
+        raise ValueError("Unexpected distilled dataset strides")
     files = set()
     for row in manifest["cubes"]:
         scan = row["scan"]
@@ -106,27 +109,32 @@ def load_manifest(dataset):
         file = Path(row["file"])
         if (scan not in TRAINING_ROOTS or len(source.parts) != 4
                 or parent[0] != "outputs" or parent[1] not in TRAINING_ROOTS[scan]
-                or parent[1] not in TEACHERS
                 or source.parts[2] not in ("stitched", "surfaces") or ".." in source.parts
                 or row["source"] not in manifest["sources"] or file in files
                 or len(file.parts) != 2 or not file.parts[0].startswith("cubes-")
                 or file.suffix != ".npz" or (dataset / file).resolve() != dataset / file):
             raise ValueError(f"Unexpected dataset source or file: {row}")
-        if (row["teacher"] != (source / TEACHERS[parent[1]][0]).as_posix()
-                or manifest["sources"][row["source"]][0]["path"] != row["teacher"]):
+        pair = {teacher.as_posix(): report.as_posix() for teacher, report in teacher_inputs(source)}
+        provenance = manifest["sources"][row["source"]]
+        if (row["teacher"] not in pair or provenance[0]["path"] != row["teacher"]
+                or provenance[1]["path"] != pair[row["teacher"]]):
             raise ValueError(f"Unexpected teacher provenance: {row}")
         files.add(file)
         pitch = native_pitch_um(scan)
         factor = ct_factor(pitch)
         size = CUBE * factor
         low, high = row["low_xyz"], row["high_xyz"]
-        tile = [v // size for v in low]
-        block = spatial_block(tile)
+        stride = STRIDES[scan] * factor
         if (row["factor"] != factor or len(low) != 3 or len(high) != 3
-                or any(type(v) is not int or v < 0 or v % size for v in low)
-                or high != [v + size for v in low] or row["voxel_um"] != round(pitch * factor, 6)
-                or list(block) != row["block_xyz"] or spatial_split(block) != row["split"]):
-            raise ValueError(f"Unexpected dataset grid or split: {row}")
+                or any(type(v) is not int or v < 0 or v % stride for v in low)
+                or high != [v + size for v in low] or row["voxel_um"] != round(pitch * factor, 6)):
+            raise ValueError(f"Unexpected dataset grid: {row}")
+        block, split = cube_partition(tuple(v // factor for v in low))
+        if list(block) != row["block_xyz"] or split is None or split != row["split"]:
+            raise ValueError(f"Unexpected dataset split: {row}")
+        ink, sheet = row["ink_voxels"], row["sheet_voxels"]
+        if not (128 <= sheet <= CUBE**3 and MIN_INK_FRACTION <= ink / sheet <= MAX_INK_FRACTION):
+            raise ValueError(f"Unexpected ink density: {row}")
     return manifest["cubes"], sha256(payload).hexdigest()
 
 
@@ -160,9 +168,9 @@ class Cubes(Dataset):
         return (*[torch.from_numpy(np.ascontiguousarray(a))[None] for a in arrays], spacing)
 
 
-def masked_loss(logits, target, weight):
+def masked_loss(logits, target, weight, pos_weight=None):
     logits, target, weight = logits.float(), target.float(), weight.float()
-    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none", pos_weight=pos_weight)
     bce = (bce * weight).sum() / weight.sum().clamp_min(1)
     probability = logits.sigmoid()
     overlap = (probability * target * weight).sum()
@@ -240,7 +248,9 @@ def run(args):
         partitions = {split: smoke_rows(group, args.seed) for split, group in partitions.items()}
     model_config = {"width": args.width}
     recipe = dict(seed=args.seed, batch_size=args.batch_size, workers=args.workers,
-                  smoke=args.smoke, precision="bfloat16" if device.type == "cuda" else "float32")
+                  smoke=args.smoke, ink_pos_weight=INK_POS_WEIGHT,
+                  precision="bfloat16" if device.type == "cuda" else "float32")
+    ink_pos_weight = torch.tensor(INK_POS_WEIGHT, device=device)
     torch.manual_seed(args.seed)
     model = InkUNet3D(**model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
@@ -278,7 +288,7 @@ def run(args):
             optimizer.zero_grad(set_to_none=True)
             with mixed_precision(device):
                 outputs = model(ct, spacing)
-            loss = (masked_loss(outputs["ink_logits"], ink, weight)
+            loss = (masked_loss(outputs["ink_logits"], ink, weight, ink_pos_weight)
                     + masked_loss(outputs["sheet_logits"], sheet, weight)) / 2
             loss.backward()
             optimizer.step()

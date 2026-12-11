@@ -5,3 +5,5 @@ build/
 *.so
 __pycache__/
 *.pyc
+
+/datasets/ink3d_distilled/

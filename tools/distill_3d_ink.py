@@ -2,11 +2,12 @@
 
 import argparse
 from collections import Counter
-from functools import lru_cache
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from itertools import product
 import json
 from pathlib import Path
+from shutil import copyfile
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -18,16 +19,20 @@ import numpy as np
 import tifffile
 from PIL import Image, ImageDraw
 
-from pipeline.common import atomic_json, configuration
+from pipeline.common import atomic_json, configuration, ensure_environment
+from pipeline.infer import STUDIO_CHECKPOINT_SHA256, STAGE_CLI
 from pipeline.ct import open_native_ct
 from pipeline.profiles import ROOT, native_pitch_um, resolve_profile
 
 CUBE = 96
-STRIDES = {"PHerc0306B": 96, "PHerc1667": 32}
-DATASET = ROOT / "datasets/ink3d_distilled_v2"
+LEGACY_STRIDES = {"PHerc0306B": 96, "PHerc1667": 32}
+STRIDES = {**LEGACY_STRIDES, "PHerc0306B": 24}
+PREVIOUS_DATASET = ROOT / "datasets/ink3d_distilled_v2"
+DATASET = ROOT / "datasets/ink3d_distilled_v3"
 BLOCK_CUBES = 4
 BLOCK_SIZE = BLOCK_CUBES * CUBE
-MANIFEST_VERSION = 3
+LEGACY_MANIFEST_VERSION = 3
+MANIFEST_VERSION = 4
 MIN_INK_FRACTION, MAX_INK_FRACTION = 0.01, 0.15
 MIN_INK_SCORE = 0.45
 TRACE_SHA256 = "812ffe2b42b3293974052ebbee60a0fe939ca2bfc3f03a517a0bc2e2339e5da2"
@@ -53,9 +58,48 @@ S1_ROOTS = (
 TRAINING_ROOTS = {"PHerc0306B": tuple(TRACE_MAPS), "PHerc1667": S1_ROOTS}
 
 
-def teacher_inputs(folder):
+STUDIO_MAP = "studio_softloss_probability.tif"
+STUDIO_REPORT = "studio_softloss_report.json"
+STUDIO_CHECKPOINT = (
+    ROOT / "models/studio-softloss-20261023/studio-softloss-20261023-ema.safetensors"
+)
+STUDIO_UPSTREAM = "https://github.com/priyankaranke/vesuvius-studio-multiscroll-cpt"
+# Soft-loss keeps the same corpus as continued pretraining and inherits the scratch Studio model.
+STUDIO_PROVENANCE = {
+    "sha256": STUDIO_CHECKPOINT_SHA256,
+    "softloss_recipe": STUDIO_UPSTREAM + "/tree/main/studio-softloss-20261023",
+    "pretraining_recipe": STUDIO_UPSTREAM + "/tree/main/studio-multiscroll-cpt-20261023",
+    "scratch_recipe": STUDIO_UPSTREAM + "#base-studio-training-details",
+    "rules": "https://scrollprize.org/prizes#3d-ink-detection-prize",
+    "training_scrolls": [
+        "PHerc0814", "PHerc0841", "PHerc0009B", "PHercParis4", "PHerc0172", "PHerc0139",
+        "PHerc1667", "PHerc0500P2", "PHercMAN5", "PHerc0343P",
+    ],
+    "training_fragments": [1, 2, 3, 5, 6],
+    "held_out_evaluation_scroll": "PHerc0211",
+    "grand_prize_scrolls": [
+        "PHerc0125", "PHerc0191", "PHerc0211", "PHerc0257", "PHerc0268", "PHerc0358",
+        "PHerc0800", "PHerc0813", "PHerc0826", "PHerc1203", "PHerc1218", "PHerc1447",
+        "PHerc1545",
+    ],
+}
+
+
+def verify_studio_checkpoint():
+    if describe(STUDIO_CHECKPOINT)["sha256"] != STUDIO_CHECKPOINT_SHA256:
+        raise ValueError(f"Unexpected Studio release weights: {STUDIO_CHECKPOINT}")
+    # Expanded9 maps fragments 1–3, 5 and 6 to these physical parent scrolls.
+    fragment_parents = {"PHercParis2", "PHercParis1", "PHerc1667", "PHerc0051"}
+    training_scrolls = set(STUDIO_PROVENANCE["training_scrolls"]) | fragment_parents
+    if training_scrolls & set(STUDIO_PROVENANCE["grand_prize_scrolls"]):
+        raise ValueError("The Studio training corpus intersects the Grand Prize scroll list")
+
+
+def teacher_inputs(folder, *, legacy=False):
     root = folder.parents[1]
     if root.name in TRACE_MAPS:
+        if not legacy:
+            return [(folder / STUDIO_MAP, folder / STUDIO_REPORT)]
         name, report = TRACE_MAPS[root.name]
         return [(folder / name, folder / report)]
     if folder.parent.name == "surfaces":
@@ -80,9 +124,13 @@ def box_average(ct, factor):
     return ((total + factor**3 // 2) // factor**3).astype(np.uint8)
 
 
-def spatial_split(block):
+def validation_block(block):
     x, y, z = block
-    return "val" if (3 * x + 7 * y + 11 * z) % 5 == 0 else "train"
+    return (3 * x + 7 * y + 11 * z) % 5 == 0
+
+
+def spatial_split(block):
+    return "val" if validation_block(block) else "train"
 
 
 def cube_partition(origin):
@@ -131,27 +179,43 @@ def describe(path):
         return {"path": name, "sha256": file_digest(stream, "sha256").hexdigest()}
 
 
-def load_surface(folder, geometry, scan):
-    for teacher, report in teacher_inputs(folder):
-        if teacher.is_file() and report.is_file():
-            break
-    else:
-        print(f"Skip {local_path(folder)}: no paired teacher map", flush=True)
-        return None
+def studio_probability(folder, *, render=False):
+    teacher, report = folder / STUDIO_MAP, folder / STUDIO_REPORT
+    if render and not (teacher.is_file() and report.is_file()):
+        subprocess.run([sys.executable, str(STAGE_CLI), "--assembly", str(folder),
+                        "--studio-softloss"], check=True)
     metadata = read_report(report)
-    if scan == "PHerc0306B":
-        trace = metadata.get("trace", metadata)
-        if (trace.get("sha256") != TRACE_SHA256
-                or Path(trace.get("checkpoint", "")).name != "trace_v3b.pth"):
-            raise ValueError(f"Unexpected TRACE checkpoint: {report}")
-    elif (metadata.get("ct_only") is not True or metadata.get("checkpoint") != S1_CHECKPOINT
-          or not any(item["id"] == folder.name for item in metadata.get("sheets", ()))):
-        raise ValueError(f"Unexpected PHerc1667 teacher: {report}")
+    if (metadata.get("checkpoint_sha256") != STUDIO_CHECKPOINT_SHA256
+            or not any(item.get("polarity") == 1
+                       and item.get("checkpoint_sha256") == STUDIO_CHECKPOINT_SHA256
+                       and Path(item["probability"]).name == STUDIO_MAP
+                       for item in metadata.get("results", ()))):
+        raise ValueError(f"Unexpected Studio checkpoint or recto polarity: {report}")
+    return teacher, report
+
+
+def contrast_normalize(probability):
+    p50, p99_5 = np.percentile(probability, (50, 99.5))
+    normalized = np.clip((probability - p50) / max(p99_5 - p50, 1e-4), 0.0, 1.0)
+    cutoff = max(MIN_INK_SCORE, float(np.percentile(normalized, 95)))
+    return normalized, dict(p50=float(p50), p99_5=float(p99_5), cutoff=cutoff)
+
+
+def load_surface(folder, geometry):
+    teacher, report = studio_probability(folder, render=True)
+    trace, trace_report = teacher_inputs(folder, legacy=True)[0]
+    trace_files = []
+    if trace.is_file():
+        metadata = read_report(trace_report)
+        checkpoint = metadata.get("trace", metadata)
+        if (checkpoint.get("sha256") != TRACE_SHA256
+                or Path(checkpoint.get("checkpoint", "")).name != "trace_v3b.pth"):
+            raise ValueError(f"Unexpected TRACE checkpoint: {trace_report}")
+        trace_files = [trace, trace_report]
 
     xyz, normals, valid = (folder / f"{name}.npy" for name in ("xyz", "normals", "valid"))
-    files = [teacher, report, xyz, normals, valid, *geometry]
-    mask_name = "distill_inference_valid.npy" if teacher.name.startswith("distill_") else "inference_valid.npy"
-    mask_path = folder / mask_name
+    files = [teacher, report, *trace_files, xyz, normals, valid, *geometry]
+    mask_path = folder / "inference_valid.npy"
     if mask_path.is_file():
         files.append(mask_path)
     if not all(path.is_file() for path in files):
@@ -174,9 +238,17 @@ def load_surface(folder, geometry, scan):
     if (not np.isfinite(probability[mask]).all()
             or np.any((probability[mask] < 0) | (probability[mask] > 1))):
         raise ValueError(f"Invalid teacher probabilities: {folder}")
-    # These exports zero pixels outside teacher support. In particular the
-    # sharpened w074 map covers a smaller footprint than the saved geometry.
-    mask &= probability > 0
+    # The historical TRACE exports use zero for uncovered pixels, including
+    # outside the sharpened w074 claim footprint. Use Studio there.
+    trace_pixels = 0
+    if trace_files:
+        auxiliary = tifffile.imread(trace)
+        if (auxiliary.shape != mask.shape or not np.isfinite(auxiliary[mask]).all()
+                or np.any((auxiliary[mask] < 0) | (auxiliary[mask] > 1))):
+            raise ValueError(f"Invalid TRACE probabilities: {trace}")
+        both = mask & (auxiliary > 0)
+        trace_pixels = int(both.sum())
+        probability[both] = 0.5 * (probability[both] + auxiliary[both])
     if not mask.any():
         print(f"Skip {local_path(folder)}: empty teacher support", flush=True)
         return None
@@ -192,14 +264,10 @@ def load_surface(folder, geometry, scan):
     if invalid_geometry:
         print(f"{local_path(folder)}: excluded {invalid_geometry} invalid geometry pixels", flush=True)
         points, vectors, lengths, probability = (a[usable] for a in (points, vectors, lengths, probability))
-    p50, p99_5 = np.percentile(probability, (50, 99.5))
-    norm_prob = np.clip((probability - p50) / max(p99_5 - p50, 1e-4), 0.0, 1.0)
-    # Use a stricter assembly-wide cutoff when 0.45 includes too much papyrus.
-    # The same source voxel receives the same label in every overlapping cube.
-    cutoff = max(MIN_INK_SCORE, float(np.percentile(norm_prob, 95)))
-    contrast = dict(p50=float(p50), p99_5=float(p99_5), cutoff=cutoff,
-                    valid_pixels=len(points), invalid_geometry_pixels=invalid_geometry)
-    return points, vectors / lengths[:, None], norm_prob >= cutoff, provenance, contrast
+    normalized, contrast = contrast_normalize(probability)
+    contrast.update(valid_pixels=len(points), invalid_geometry_pixels=invalid_geometry,
+                    trace_overlap_pixels=trace_pixels)
+    return points, vectors / lengths[:, None], normalized >= contrast["cutoff"], provenance, contrast
 
 
 def project(points, normals, positive, size):
@@ -247,31 +315,6 @@ def windows_by_block(points, groups, stride, shape, factor, counts):
             continue
         blocks.setdefault(block, []).append((origin, split))
     return blocks
-
-
-def downsampled_reader(reader, factor):
-    if factor == 1:
-        return reader.read
-
-    @lru_cache(maxsize=2048)
-    def chunk(key):
-        return box_average(reader.chunk(key), factor)
-
-    def read(low, high):
-        # Both 32-voxel origins and 96-voxel widths align to native 128³ CT
-        # chunks at 4×. Cache averaged chunks for overlapping windows.
-        lo, hi = low[::-1], high[::-1]
-        if np.any(np.r_[lo, hi] % np.tile(reader.chunks, 2)):
-            return box_average(reader.read(low, high), factor)
-        ct = np.empty((CUBE,) * 3, np.uint8)
-        chunk_size = reader.chunks // factor
-        first = lo // reader.chunks
-        for key in product(*reader.chunk_ranges(lo, hi)):
-            start = (key - first) * chunk_size
-            ct[tuple(slice(a, a + n) for a, n in zip(start, chunk_size))] = chunk(key)
-        return ct
-
-    return read
 
 
 def distill_surface(reader, read_ct, folder, surface, scan, factor, destination, generation):
@@ -332,7 +375,7 @@ def write_contact_sheet(path, destination, rows):
     """Show three orthogonal views of each selected 3D pseudo-label cube."""
     samples = []
     shown = set()
-    for root in ("pherc0306b_w074_full", "pherc0306b_w074", "recto_5mm_verify",
+    for root in ("pherc0306b_w074_full", "pherc0306b_w074", "pherc0306b_25mm", "recto_5mm_verify",
                  "recto_clean_15mm", "square_5mm_test", "post_stitch_verify"):
         pool = [row for row in rows if Path(row["source"]).parts[1] == root
                 and (row["scan"], tuple(row["low_xyz"])) not in shown]
@@ -360,51 +403,127 @@ def write_contact_sheet(path, destination, rows):
     image.save(path)
 
 
+def load_manifest(dataset, *, legacy=False):
+    strides = LEGACY_STRIDES if legacy else STRIDES
+    version = LEGACY_MANIFEST_VERSION if legacy else MANIFEST_VERSION
+    payload = (dataset / "manifest.json").read_bytes()
+    manifest = json.loads(payload)
+    if (manifest["version"], manifest["cube_size"], manifest["block_cubes"]) != (
+        version, CUBE, BLOCK_CUBES,
+    ):
+        raise ValueError("Unsupported distilled dataset manifest")
+    if manifest.get("strides") != strides:
+        raise ValueError("Unexpected distilled dataset strides")
+    if not legacy and manifest.get("studio_provenance") != STUDIO_PROVENANCE:
+        raise ValueError("Missing or mismatched Studio provenance audit")
+    files = set()
+    for row in manifest["cubes"]:
+        scan = row["scan"]
+        source = Path(row["source"])
+        parent = source.parts[:2]
+        file = Path(row["file"])
+        if (scan not in TRAINING_ROOTS or len(source.parts) != 4
+                or parent[0] != "outputs" or parent[1] not in TRAINING_ROOTS[scan]
+                or source.parts[2] not in ("stitched", "surfaces") or ".." in source.parts
+                or row["source"] not in manifest["sources"] or file in files
+                or len(file.parts) != 2 or not file.parts[0].startswith("cubes-")
+                or file.suffix != ".npz" or (dataset / file).resolve() != dataset / file):
+            raise ValueError(f"Unexpected dataset source or file: {row}")
+        pair = {teacher.as_posix(): report.as_posix() for teacher, report in teacher_inputs(source, legacy=legacy)}
+        provenance = manifest["sources"][row["source"]]
+        if (row["teacher"] not in pair or provenance[0]["path"] != row["teacher"]
+                or provenance[1]["path"] != pair[row["teacher"]]):
+            raise ValueError(f"Unexpected teacher provenance: {row}")
+        if not (dataset / file).is_file():
+            raise FileNotFoundError(dataset / file)
+        if scan == "PHerc0306B" and not legacy and row.get("trace_teacher") is not None:
+            trace, report = teacher_inputs(source, legacy=True)[0]
+            if (row["trace_teacher"] != trace.as_posix()
+                    or [item["path"] for item in provenance[2:4]]
+                    != [trace.as_posix(), report.as_posix()]):
+                raise ValueError(f"Unexpected TRACE provenance: {row}")
+        files.add(file)
+        pitch = native_pitch_um(scan)
+        factor = ct_factor(pitch)
+        size = CUBE * factor
+        low, high = row["low_xyz"], row["high_xyz"]
+        stride = strides[scan] * factor
+        if (row["factor"] != factor or len(low) != 3 or len(high) != 3
+                or any(type(v) is not int or v < 0 or v % stride for v in low)
+                or high != [v + size for v in low] or row["voxel_um"] != round(pitch * factor, 6)):
+            raise ValueError(f"Unexpected dataset grid: {row}")
+        block, split = cube_partition(tuple(v // factor for v in low))
+        if list(block) != row["block_xyz"] or split is None or split != row["split"]:
+            raise ValueError(f"Unexpected dataset split: {row}")
+        ink, sheet = row["ink_voxels"], row["sheet_voxels"]
+        if not (128 <= sheet <= CUBE**3 and MIN_INK_FRACTION <= ink / sheet <= MAX_INK_FRACTION):
+            raise ValueError(f"Unexpected ink density: {row}")
+    return manifest["cubes"], sha256(payload).hexdigest()
+
+
 def main():
+    ensure_environment()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DATASET)
+    parser.add_argument("--retain-from", type=Path, default=PREVIOUS_DATASET)
     args = parser.parse_args()
+    args.retain_from = args.retain_from.resolve()
+    if args.output.resolve() == args.retain_from:
+        parser.error("The v3 output must differ from the retained v2 source")
+    verify_studio_checkpoint()
     args.output.mkdir(parents=True, exist_ok=True)
     generation = f"cubes-{uuid4().hex}"
     rows, sources, contrast = [], {}, {}
     with TemporaryDirectory(dir=args.output, prefix=".building-") as temporary:
         destination = Path(temporary) / generation
         destination.mkdir()
-        for scan, roots in TRAINING_ROOTS.items():
-            factor = ct_factor(native_pitch_um(scan))
-            reader = open_native_ct({"scan": scan, "offline": True})
-            read_ct = downsampled_reader(reader, factor)
-            try:
-                for name in roots:
-                    root = ROOT / "outputs" / name
-                    local_path(root)
-                    if not (root / "run_config.json").is_file():
-                        print(f"Skip {name}: missing run configuration", flush=True)
+        retained, digest = load_manifest(args.retain_from, legacy=True)
+        previous = json.loads((args.retain_from / "manifest.json").read_text())
+        for row in retained:
+            if row["scan"] != "PHerc1667":
+                continue
+            name = Path(row["file"]).name
+            source = row["source"]
+            copyfile(args.retain_from / row["file"], destination / name)
+            rows.append(dict(row, file=f"{generation}/{name}"))
+            sources[source] = previous["sources"][source]
+            contrast[source] = previous["contrast"][source]
+
+        scan = "PHerc0306B"
+        reader = open_native_ct({"scan": scan, "offline": True})
+        try:
+            for name in TRAINING_ROOTS[scan]:
+                root = ROOT / "outputs" / name
+                config_path = root / "run_config.json"
+                local_path(config_path)
+                cfg = configuration(root)
+                if (cfg["scan"] != scan or cfg.get("source_level", 0) != 0
+                        or cfg["profile"]["source"] != resolve_profile(scan)["source"]):
+                    raise ValueError(f"Unexpected CT identity for {root}")
+                for folder, geometry in candidate_assemblies(root):
+                    surface = load_surface(folder, geometry)
+                    if surface is None:
                         continue
-                    local_path(root / "run_config.json")
-                    cfg = configuration(root)
-                    if (cfg["scan"] != scan or cfg.get("source_level", 0) != 0
-                            or cfg["profile"]["source"] != resolve_profile(scan)["source"]):
-                        raise ValueError(f"Unexpected CT identity for {root}")
-                    for folder, geometry in candidate_assemblies(root):
-                        surface = load_surface(folder, geometry, scan)
-                        if surface is None:
-                            continue
-                        source = local_path(folder)
-                        provenance, contrast[source] = surface[-2:]
-                        sources[source] = provenance + [describe(root / "run_config.json")]
-                        rows.extend(distill_surface(reader, read_ct, folder, surface, scan, factor,
-                                                    destination, generation))
-                        del surface
-                if reader.downloaded:
-                    raise RuntimeError("Offline CT reader downloaded chunks")
-            finally:
-                reader.close()
+                    source = local_path(folder)
+                    provenance, contrast[source] = surface[-2:]
+                    sources[source] = provenance + [describe(config_path)]
+                    trace = teacher_inputs(folder, legacy=True)[0][0]
+                    trace_source = local_path(trace) if trace.is_file() else None
+                    rows.extend(dict(row, trace_teacher=trace_source) for row in distill_surface(
+                        reader, reader.read, folder, surface, scan, 1, destination, generation
+                    ))
+                    del surface
+            if reader.downloaded:
+                raise RuntimeError("Offline CT reader downloaded chunks")
+        finally:
+            reader.close()
         counts = Counter((row["scan"], row["split"]) for row in rows)
         if any(not counts[scan, split] for scan in TRAINING_ROOTS for split in ("train", "val")):
             raise RuntimeError(f"Both scrolls need cached train and validation cubes: {counts}")
-        if sum(counts["PHerc1667", split] for split in ("train", "val")) < 1000:
-            raise RuntimeError(f"Need at least 1,000 PHerc1667 cubes: {counts}")
+        for scan in TRAINING_ROOTS:
+            unique = {tuple(row["low_xyz"]) for row in rows if row["scan"] == scan}
+            if len(unique) < 1000:
+                raise RuntimeError(f"Need at least 1,000 distinct {scan} cube origins: {len(unique)}")
         contact = Path(temporary) / "gt_stroke_check.png"
         write_contact_sheet(contact, destination, rows)
         destination.rename(args.output / generation)
@@ -412,6 +531,7 @@ def main():
         atomic_json(args.output / "manifest.json", dict(
             version=MANIFEST_VERSION, cube_size=CUBE, block_cubes=BLOCK_CUBES,
             sources=sources, contrast=contrast, strides=STRIDES, cubes=rows,
+            studio_provenance=STUDIO_PROVENANCE, retained_manifest_sha256=digest,
         ))
     print(f"Wrote {len(rows)} cubes to {args.output}: {dict(counts)}", flush=True)
 

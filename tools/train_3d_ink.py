@@ -1,9 +1,9 @@
 """Train a voxel-spacing-conditioned 3D ink and sheet model on offline cubes."""
 
 import argparse
+from collections import Counter
 from contextlib import nullcontext
 import fcntl
-from hashlib import sha256
 import json
 from pathlib import Path
 import random
@@ -22,21 +22,51 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from pipeline.profiles import ROOT, native_pitch_um
-from tools.distill_3d_ink import (
-    BLOCK_CUBES, CUBE, DATASET, MANIFEST_VERSION, MAX_INK_FRACTION, MIN_INK_FRACTION,
-    STRIDES, TRAINING_ROOTS, ct_factor, cube_partition, teacher_inputs,
-)
+from pipeline.profiles import ROOT
+from tools.distill_3d_ink import CUBE, DATASET, TRAINING_ROOTS, load_manifest
 
-CHECKPOINTS = ROOT / "checkpoints/ink3d_distilled_v2"
+CHECKPOINTS = ROOT / "checkpoints/ink3d_distilled_v3"
+WEIGHT_DECAY = 1e-3
 INK_POS_WEIGHT = 12.0
 TARGETS = ("ink_target", "sheet_target")
 
 
+class SE3D(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(1, channels // 4)
+        self.gate = nn.Sequential(
+            nn.AdaptiveAvgPool3d(1), nn.Conv3d(channels, hidden, 1), nn.SiLU(),
+            nn.Conv3d(hidden, channels, 1), nn.Sigmoid(),
+        )
+
+    def forward(self, features):
+        return features * self.gate(features)
+
+
+class ASPP3D(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        self.branches = nn.ModuleList(
+            nn.Sequential(
+                nn.Conv3d(channels, channels, 3, dilation=dilation, padding=dilation, bias=False),
+                nn.GroupNorm(4, channels), nn.SiLU(),
+            )
+            for dilation in (1, 2, 4)
+        )
+        self.fuse = nn.Sequential(
+            nn.Conv3d(3 * channels, channels, 1, bias=False),
+            nn.GroupNorm(4, channels), nn.SiLU(), nn.Dropout3d(0.1),
+        )
+
+    def forward(self, features):
+        return features + self.fuse(torch.cat([branch(features) for branch in self.branches], dim=1))
+
+
 class ResidualFiLM(nn.Module):
-    def __init__(self, in_channels, channels, embedding):
+    def __init__(self, in_channels, channels, embedding, *, attention):
         super().__init__()
         self.conv1 = nn.Conv3d(in_channels, channels, 3, padding=1, bias=False)
         self.conv2 = nn.Conv3d(channels, channels, 3, padding=1, bias=False)
@@ -45,6 +75,7 @@ class ResidualFiLM(nn.Module):
         self.film = nn.Linear(embedding, 2 * channels)
         nn.init.zeros_(self.film.weight)
         nn.init.zeros_(self.film.bias)
+        self.attention = SE3D(channels) if attention else nn.Identity()
         self.skip = (nn.Identity() if in_channels == channels
                      else nn.Conv3d(in_channels, channels, 1, bias=False))
 
@@ -53,27 +84,31 @@ class ResidualFiLM(nn.Module):
         h = self.norm2(self.conv2(h))
         scale, bias = self.film(spacing).to(h.dtype).chunk(2, dim=1)
         h = h * (1 + scale[..., None, None, None]) + bias[..., None, None, None]
-        return F.silu(h + self.skip(x))
+        return F.silu(self.attention(h) + self.skip(x))
 
 
 class InkUNet3D(nn.Module):
     """Four-level residual U-Net with scale and bias modulation at each level."""
 
-    def __init__(self, width=8):
+    def __init__(self, width=8, architecture="se_aspp"):
         super().__init__()
+        if architecture not in ("residual", "se_aspp"):
+            raise ValueError(f"Unknown architecture: {architecture}")
+        attention = architecture == "se_aspp"
         embedding = 32
         self.spacing = nn.Sequential(nn.Linear(1, embedding), nn.SiLU(),
                                      nn.Linear(embedding, embedding), nn.SiLU())
         channels = [width * 2**level for level in range(4)]
         self.stem = nn.Conv3d(1, width, 3, padding=1)
-        self.encoder = nn.ModuleList(ResidualFiLM(c, c, embedding) for c in channels)
+        self.encoder = nn.ModuleList(ResidualFiLM(c, c, embedding, attention=attention) for c in channels)
         self.down = nn.ModuleList(nn.Conv3d(a, b, 2, stride=2)
                                   for a, b in zip(channels[:-1], channels[1:]))
         dec_channels = channels[::-1]
         self.up = nn.ModuleList(nn.Conv3d(a, b, 1)
                                 for a, b in zip(dec_channels[:-1], dec_channels[1:]))
-        self.decoder = nn.ModuleList(ResidualFiLM(2 * c, c, embedding)
+        self.decoder = nn.ModuleList(ResidualFiLM(2 * c, c, embedding, attention=attention)
                                      for c in dec_channels[1:])
+        self.bottleneck = ASPP3D(channels[-1]) if attention else nn.Identity()
         self.ink = nn.Conv3d(width, 1, 1)
         self.sheet = nn.Conv3d(width, 1, 1)
 
@@ -85,57 +120,11 @@ class InkUNet3D(nn.Module):
             current = block(current, spacing)
             skips.append(current)
             current = down(current)
-        current = self.encoder[-1](current, spacing)
+        current = self.bottleneck(self.encoder[-1](current, spacing))
         for up, block, skip in zip(self.up, self.decoder, reversed(skips)):
             current = F.interpolate(up(current), size=skip.shape[2:], mode="nearest")
             current = block(torch.cat((current, skip), dim=1), spacing)
         return {"ink_logits": self.ink(current), "sheet_logits": self.sheet(current)}
-
-
-def load_manifest(dataset):
-    payload = (dataset / "manifest.json").read_bytes()
-    manifest = json.loads(payload)
-    if (manifest["version"], manifest["cube_size"], manifest["block_cubes"]) != (
-        MANIFEST_VERSION, CUBE, BLOCK_CUBES,
-    ):
-        raise ValueError("Unsupported distilled dataset manifest")
-    if manifest.get("strides") != STRIDES:
-        raise ValueError("Unexpected distilled dataset strides")
-    files = set()
-    for row in manifest["cubes"]:
-        scan = row["scan"]
-        source = Path(row["source"])
-        parent = source.parts[:2]
-        file = Path(row["file"])
-        if (scan not in TRAINING_ROOTS or len(source.parts) != 4
-                or parent[0] != "outputs" or parent[1] not in TRAINING_ROOTS[scan]
-                or source.parts[2] not in ("stitched", "surfaces") or ".." in source.parts
-                or row["source"] not in manifest["sources"] or file in files
-                or len(file.parts) != 2 or not file.parts[0].startswith("cubes-")
-                or file.suffix != ".npz" or (dataset / file).resolve() != dataset / file):
-            raise ValueError(f"Unexpected dataset source or file: {row}")
-        pair = {teacher.as_posix(): report.as_posix() for teacher, report in teacher_inputs(source)}
-        provenance = manifest["sources"][row["source"]]
-        if (row["teacher"] not in pair or provenance[0]["path"] != row["teacher"]
-                or provenance[1]["path"] != pair[row["teacher"]]):
-            raise ValueError(f"Unexpected teacher provenance: {row}")
-        files.add(file)
-        pitch = native_pitch_um(scan)
-        factor = ct_factor(pitch)
-        size = CUBE * factor
-        low, high = row["low_xyz"], row["high_xyz"]
-        stride = STRIDES[scan] * factor
-        if (row["factor"] != factor or len(low) != 3 or len(high) != 3
-                or any(type(v) is not int or v < 0 or v % stride for v in low)
-                or high != [v + size for v in low] or row["voxel_um"] != round(pitch * factor, 6)):
-            raise ValueError(f"Unexpected dataset grid: {row}")
-        block, split = cube_partition(tuple(v // factor for v in low))
-        if list(block) != row["block_xyz"] or split is None or split != row["split"]:
-            raise ValueError(f"Unexpected dataset split: {row}")
-        ink, sheet = row["ink_voxels"], row["sheet_voxels"]
-        if not (128 <= sheet <= CUBE**3 and MIN_INK_FRACTION <= ink / sheet <= MAX_INK_FRACTION):
-            raise ValueError(f"Unexpected ink density: {row}")
-    return manifest["cubes"], sha256(payload).hexdigest()
 
 
 class Cubes(Dataset):
@@ -165,7 +154,7 @@ class Cubes(Dataset):
             ct = np.clip(ct ** random.uniform(0.75, 1.35) * random.uniform(0.85, 1.15)
                          + random.uniform(-0.08, 0.08), 0, 1)
         arrays[0] = ct
-        return (*[torch.from_numpy(np.ascontiguousarray(a))[None] for a in arrays], spacing)
+        return (*[torch.from_numpy(np.ascontiguousarray(a))[None] for a in arrays], spacing, row["scan"])
 
 
 def masked_loss(logits, target, weight, pos_weight=None):
@@ -233,6 +222,12 @@ def smoke_rows(rows, seed):
     return [row for group in by_scan.values() for row in sampler.sample(group, min(len(group), 4))]
 
 
+def balanced_sampler(rows, generator):
+    counts = Counter(row["scan"] for row in rows)
+    weights = [0.5 / counts[row["scan"]] for row in rows]
+    return WeightedRandomSampler(weights, num_samples=len(rows), replacement=True, generator=generator)
+
+
 def run(args):
     if args.epochs < 1 or args.width < 4 or args.width % 4 or args.batch_size < 1 or args.workers < 0:
         raise ValueError("Use positive epochs and batch size, nonnegative workers, and width divisible by 4")
@@ -242,28 +237,30 @@ def run(args):
     torch.set_num_threads(2)
     rows, digest = load_manifest(args.dataset)
     partitions = {split: [row for row in rows if row["split"] == split] for split in ("train", "val")}
-    if not all(partitions.values()):
-        raise ValueError("Training and held-out validation splits are both required")
+    for split, group in partitions.items():
+        if {row["scan"] for row in group} != set(TRAINING_ROOTS):
+            raise ValueError(f"Both scrolls must contribute to the {split} split")
     if args.smoke:
         partitions = {split: smoke_rows(group, args.seed) for split, group in partitions.items()}
-    model_config = {"width": args.width}
+    model_config = {"width": args.width, "architecture": "se_aspp"}
     recipe = dict(seed=args.seed, batch_size=args.batch_size, workers=args.workers,
                   smoke=args.smoke, ink_pos_weight=INK_POS_WEIGHT,
+                  weight_decay=WEIGHT_DECAY, scroll_sampling={scan: 0.5 for scan in TRAINING_ROOTS},
                   precision="bfloat16" if device.type == "cuda" else "float32")
     ink_pos_weight = torch.tensor(INK_POS_WEIGHT, device=device)
     torch.manual_seed(args.seed)
     model = InkUNet3D(**model_config).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=WEIGHT_DECAY)
     first_epoch, best = 1, -1.0
     last = args.output / "last.pt"
     if args.resume:
         state = torch.load(last, map_location="cpu", weights_only=True)
-        if (state["manifest_sha256"] != digest or state["model_config"] != model_config
+        if (state["version"] != 2 or state["manifest_sha256"] != digest or state["model_config"] != model_config
                 or state["recipe"] != recipe):
             raise ValueError("Checkpoint dataset, architecture or training settings differ")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
-        first_epoch, best = state["epoch"] + 1, state["best_ink_soft_dice"]
+        first_epoch, best = state["epoch"] + 1, state["best_balanced_ink_score"]
     elif last.exists() or (args.output / "metrics.jsonl").exists():
         raise FileExistsError(f"Use --resume or choose a new output directory: {args.output}")
 
@@ -274,16 +271,24 @@ def run(args):
                           first_epoch=first_epoch, planned_epochs=args.epochs,
                           counts={key: len(group) for key, group in partitions.items()})), flush=True)
     train = Cubes(args.dataset, partitions["train"], augment=True)
-    val = DataLoader(Cubes(args.dataset, partitions["val"]), batch_size=args.batch_size,
-                     num_workers=args.workers)
+    val = {
+        scan: DataLoader(Cubes(args.dataset, [r for r in partitions["val"] if r["scan"] == scan]),
+                         batch_size=args.batch_size, num_workers=args.workers)
+        for scan in TRAINING_ROOTS
+    }
     for epoch in range(first_epoch, args.epochs + 1):
         random.seed(args.seed + epoch)
         generator = torch.Generator().manual_seed(args.seed + epoch)
-        batches = DataLoader(train, batch_size=args.batch_size, shuffle=True,
-                             generator=generator, num_workers=args.workers)
+        torch.manual_seed(args.seed + epoch)
+        sampler = balanced_sampler(train.rows, generator)
+        batches = DataLoader(train, batch_size=args.batch_size, sampler=sampler,
+                             generator=torch.Generator().manual_seed(args.seed + epoch),
+                             num_workers=args.workers)
         model.train()
         train_loss = torch.zeros((), device=device)
-        for step, (ct, ink, sheet, weight, spacing) in enumerate(batches, 1):
+        sampled = Counter()
+        for step, (ct, ink, sheet, weight, spacing, scans) in enumerate(batches, 1):
+            sampled.update(scans)
             ct, ink, sheet, weight, spacing = (a.to(device) for a in (ct, ink, sheet, weight, spacing))
             optimizer.zero_grad(set_to_none=True)
             with mixed_precision(device):
@@ -296,18 +301,36 @@ def run(args):
             if step == 1 or step % 50 == 0:
                 print(f"epoch {epoch} step {step}/{len(batches)} loss={loss.item():.5f}", flush=True)
         model.eval()
-        validation = Validation()
+        overall = Validation()
+        metrics = dict(epoch=epoch, train_loss=train_loss.item() / len(batches),
+                       train_cubes_by_scroll=dict(sampled))
         with torch.inference_mode():
-            for ct, ink, sheet, weight, spacing in val:
-                with mixed_precision(device):
-                    outputs = model(ct.to(device), spacing.to(device))
-                validation.add(outputs, (ink, sheet), weight)
-        metrics = dict(epoch=epoch, train_loss=train_loss.item() / len(batches), **validation.metrics())
-        improved = metrics["ink_soft_dice"] > best
-        best = max(best, metrics["ink_soft_dice"])
-        state = dict(version=1, epoch=epoch, model=model.state_dict(), model_config=model_config,
+            for scan, loader in val.items():
+                validation = Validation()
+                for ct, ink, sheet, weight, spacing, _ in loader:
+                    with mixed_precision(device):
+                        outputs = model(ct.to(device), spacing.to(device))
+                    validation.add(outputs, (ink, sheet), weight)
+                overall.hist += validation.hist
+                overall.overlap += validation.overlap
+                overall.mass += validation.mass
+                values = validation.metrics()
+                for key in ("ink_auroc", "ink_dice"):
+                    if values[key] is None:
+                        raise ValueError(f"Undefined {key} for validation scroll {scan}")
+                    metrics[f"{scan.lower()}_{key}"] = values[key]
+        metrics.update(overall.metrics())
+        for metric in ("auroc", "dice"):
+            metrics[f"balanced_ink_{metric}"] = (
+                sum(metrics[f"{scan.lower()}_ink_{metric}"] for scan in val) / len(val)
+            )
+        score = (metrics["balanced_ink_auroc"] + metrics["balanced_ink_dice"]) / 2
+        metrics["balanced_ink_score"] = score
+        improved = score > best
+        best = max(best, score)
+        state = dict(version=2, epoch=epoch, model=model.state_dict(), model_config=model_config,
                      optimizer=optimizer.state_dict(), recipe=recipe, metrics=metrics,
-                     manifest_sha256=digest, best_ink_soft_dice=best)
+                     manifest_sha256=digest, best_balanced_ink_score=best)
         if improved:
             atomic_checkpoint(args.output / "best.pt", state)
         atomic_checkpoint(last, state)

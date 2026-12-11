@@ -648,7 +648,7 @@ def studio_hann(size):
     return np.outer(window, window).astype(np.float32)
 
 
-def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False):
+def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False, polarity=1):
     """Infer the 16-plane Studio input with uint8 clipping and Hann blending."""
     layers, valid = load_surface_volume(folder)
     if len(layers) != SURFACE_DEPTH:
@@ -657,7 +657,7 @@ def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False):
     center = SURFACE_DEPTH // 2
     # The released recipe reads planes 23 down to 8. On our centered stack this
     # is +7 through -8 along the stored +normal axis (polarity +1).
-    indices = center + np.arange(7, -9, -1)
+    indices = center + (np.arange(7, -9, -1) if polarity > 0 else np.arange(-7, 9, 1))
     if len(indices) != STUDIO_DEPTH or indices.min() < 0 or indices.max() >= SURFACE_DEPTH:
         raise ValueError("The 65-plane stack cannot provide the released Studio depth window")
     depth = np.stack([layers[i] for i in indices])
@@ -684,7 +684,8 @@ def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False):
             raise ValueError(f"Unexpected Studio checkpoint output: {tuple(logits.shape)}")
         return logits[:, 0].sigmoid().cpu().numpy()
 
-    print(f"{folder.name}: Studio soft-loss +n, layers {indices[0]}..{indices[-1]}, "
+    sign_tag = "+n" if polarity > 0 else "-n"
+    print(f"{folder.name}: Studio soft-loss {sign_tag}, layers {indices[0]}..{indices[-1]}, "
           f"{len(tiles)} tiles, 256 px Hann blend", flush=True)
     for first in range(0, len(tiles), 1):
         position = tiles[first]
@@ -728,7 +729,7 @@ def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False):
     return dict(
         checkpoint=str((ROOT / "models/studio-softloss-20261023"
                         / "studio-softloss-20261023-ema.safetensors").resolve()),
-        checkpoint_sha256=STUDIO_CHECKPOINT_SHA256, polarity=1, depth_indices=indices.tolist(),
+        checkpoint_sha256=STUDIO_CHECKPOINT_SHA256, polarity=polarity, depth_indices=indices.tolist(),
         input_normalization="clip uint8 at 200, divide by 255", tile_size=STUDIO_TILE_SIZE,
         stride=STUDIO_TILE_STRIDE, blending="pixel-centered 2-D Hann weighted probability average",
         autocast_dtype="bfloat16", tile_count=len(tiles), probability=str(probability_path.resolve()),
@@ -1388,7 +1389,7 @@ def main():
     if args.studio_softloss:
         if not args.assembly or args.sample_only or args.output_dir:
             parser.error("--studio-softloss requires --assembly and takes no --output-dir")
-        if any((args.reverse_depth, args.dual_polarity, args.compare_ink_models,
+        if any((args.reverse_depth, args.compare_ink_models,
                 args.ink_product, args.ink_product_recto, args.trace_depth_sharpen,
                 args.matched_claim_product)):
             parser.error("--studio-softloss cannot be combined with other inference modes")
@@ -1422,7 +1423,9 @@ def main():
             and configuration(run_config.parent)["scan"] == "PHerc0306B"
             and np.load(assembly / "valid.npy", mmap_mode="r").shape == (1927, 4900)
         )
-        results = [infer_studio_softloss(assembly, model, torch, claim_crop=claim_crop)]
+        results = [infer_studio_softloss(assembly, model, torch, claim_crop=claim_crop, polarity=1)]
+        if args.dual_polarity:
+            results.append(infer_studio_softloss(assembly, model, torch, suffix="_minus", claim_crop=claim_crop, polarity=-1))
         if args.studio_reference_mesh:
             results.append(infer_studio_softloss(assembly / "studio_reference", model, torch,
                                                  suffix="_reference", claim_crop=True))

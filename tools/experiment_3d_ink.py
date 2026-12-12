@@ -1,5 +1,6 @@
 """Compare reviewed ink supervision on native and pooled CT after v3 finishes."""
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import lru_cache
@@ -23,15 +24,17 @@ from scipy.ndimage import map_coordinates
 from scipy.stats import rankdata
 import tifffile
 import torch
-from torch.nn import functional as F
 from urllib3.util.retry import Retry
 
 from pipeline.common import atomic_json
 from pipeline.ct import open_native_ct
 from pipeline.profiles import native_pitch_um, resolve_profile
 from tools.distill_3d_ink import CUBE, box_average, project
-from tools.infer_3d_ink import load_checkpoint
-from tools.train_3d_ink import Validation, atomic_checkpoint, masked_loss, mixed_precision
+from tools.infer_3d_ink import load_checkpoint, predict_crop
+from tools.train_3d_ink import (
+    Validation, atomic_checkpoint, masked_loss, mixed_precision, normal_slab_logits,
+    normal_tolerant_ink_loss,
+)
 
 OUT = ROOT / "outputs/ink3d_native0139_pilot"
 V3 = ROOT / "checkpoints/ink3d_distilled_v3"
@@ -155,7 +158,22 @@ def labelled_pixels(segment, pool):
     if (masks["shape"] != labels["shape"] or masks["chunks"] != [stack, 128, 128]
             or labels["chunks"] != masks["chunks"]):
         raise ValueError(f"Unexpected published annotation grid for {segment}")
-    tiles = nonempty_mask_tiles(mask, masks, depth)
+    if factor == 4:
+        tiles = nonempty_mask_tiles(mask, masks, depth)
+    else:
+        # The native release has a supervision pyramid. Visit candidate
+        # full-resolution chunks and one surrounding chunk in each direction.
+        coarse = source_json(f"{mask}/4/.zarray")
+        full_grid = np.array([(n + 127) // 128 for n in masks["shape"][1:]])
+        coarse_grid = [range((n + 127) // 128) for n in coarse["shape"][1:]]
+        tiles = set()
+        for y, x in product(*coarse_grid):
+            coarse_yx = np.argwhere(zarr_plane_chunk(f"{mask}/4", coarse, y, x, depth))
+            tiles.update(map(tuple, (coarse_yx + [128 * y, 128 * x]) * 16 // 128))
+        tiles = sorted({
+            (y + dy, x + dx) for y, x in tiles for dy, dx in product(range(-1, 2), repeat=2)
+            if 0 <= y + dy < full_grid[0] and 0 <= x + dx < full_grid[1]
+        })
 
     def read(tile):
         y, x = tile
@@ -163,11 +181,14 @@ def labelled_pixels(segment, pool):
         if not supervised.any():
             return None
         positive = zarr_plane_chunk(f"{ink}/0", labels, y, x, depth)
-        local = np.argwhere(supervised >= 128)
+        # The aligned pack uses unit-valued masks. Native labels retain
+        # their image encoding, with reviewed supervision at 128 or above.
+        threshold = 1 if factor == 4 else 128
+        local = np.argwhere(supervised >= threshold)
         indices = tuple(local.T)
-        if not np.isin(positive[indices], (0, 255)).all():
+        if not np.isin(positive[indices], (0, 1, 255)).all():
             raise ValueError(f"Expected binary reviewed labels: {segment}")
-        return local + [y * 128, x * 128], positive[indices] == 255
+        return local + [y * 128, x * 128], positive[indices] > 0
 
     loaded = [pair for pair in pool.map(read, sorted(tiles)) if pair is not None]
     uv, positive = map(np.concatenate, zip(*loaded))
@@ -232,7 +253,7 @@ def surface(segment, pool):
 def prepared_surfaces():
     folder = OUT / "annotations"
     folder.mkdir(exist_ok=True)
-    for segments, name in ((SEGMENTS, "native_indexed_sources.json"), (POOLED_SEGMENTS, "pooled_sources.json")):
+    for segments, name in ((SEGMENTS, "sources.json"), (POOLED_SEGMENTS, "pooled_sources.json")):
         report = folder / name
         if report.is_file():
             SOURCES.update(json.loads(report.read_text()))
@@ -372,17 +393,9 @@ def load_item(row, device, width):
     return ct, targets, points, normals, labels
 
 
-def slab_sample(logits, points, normals, offsets):
-    steps = logits.new_tensor(offsets, dtype=torch.float32)
-    coords = points[None] + steps[:, None, None] * normals[None]
-    grid = (2 * coords / (logits.shape[-1] - 1) - 1)[None, :, None, :, :]
-    sampled = F.grid_sample(logits.float(), grid, padding_mode="border", align_corners=True)
-    return sampled[0, 0, :, 0, :].amax(dim=0)
-
-
 def core_logits(outputs, width):
     margin = (width - CUBE) // 2
-    region = (slice(None), slice(None), *((slice(margin, margin + CUBE),) * 3))
+    region = (slice(None), slice(None)) + (slice(margin, margin + CUBE),) * 3
     return {name: data[region] for name, data in outputs.items()}
 
 
@@ -400,7 +413,9 @@ def evaluate(model, rows, device, width, spacing):
         # whose normal offsets leave the common 96³ footprint.
         margin = (width - CUBE) // 2
         inside = ((points >= margin + 1) & (points <= margin + CUBE - 2)).all(dim=1)
-        probability = slab_sample(outputs["ink_logits"], points[inside], normals[inside], (-1, 0, 1)).sigmoid()
+        probability = normal_slab_logits(
+            outputs["ink_logits"], points[inside], normals[inside], (-1, 0, 1)
+        ).sigmoid()
         prediction.append(probability.cpu().numpy())
         truth.append(labels[inside].cpu().numpy())
     scores, labels = np.concatenate(prediction), np.concatenate(truth).astype(bool)
@@ -423,63 +438,115 @@ def evaluate(model, rows, device, width, spacing):
     )
 
 
-def train_variant(name, initial, width, dataset, device, spacing):
+def train_variant(name, initial, width, tolerance, train, test, device, spacing, provenance):
     model = deepcopy(initial).train()
     torch.manual_seed(SEED)
     rng = np.random.default_rng(SEED)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-3)
     pos_weight = torch.tensor(12.0, device=device)
+    groups = [np.array([i for i, row in enumerate(train) if row["scan"] == scan])
+              for scan in (NATIVE_SCAN, POOLED_SCAN)]
+    groups = [indices for indices in groups if len(indices)]
+    draws_per_epoch = provenance["draws_per_epoch"]
+    pitch_tensors = {pitch: torch.tensor([pitch], device=device) for pitch in (PITCH, POOLED_PITCH)}
     for epoch in range(1, PILOT_EPOCHS + 1):
         model.train()
-        groups = [np.array([i for i, row in enumerate(dataset["train"]) if row["scan"] == scan])
-                  for scan in (NATIVE_SCAN, POOLED_SCAN)]
-        groups = [indices for indices in groups if len(indices)]
         draws = rng.permutation(np.concatenate([
-            rng.choice(indices, size=len(dataset["train"]) // len(groups), replace=True)
-            for indices in groups
+            rng.choice(indices, size=draws_per_epoch // len(groups), replace=True) for indices in groups
         ]))
-        for i in draws:
-            row = dataset["train"][i]
+        for step, i in enumerate(draws, 1):
+            row = train[i]
             ct, targets, points, normals, labels = load_item(row, device, width)
             ink, sheet, weight = (target.to(device) for target in targets)
             optimizer.zero_grad(set_to_none=True)
             with mixed_precision(device):
-                outputs = model(ct, torch.tensor([row["voxel_um"]], device=device))
+                outputs = model(ct, pitch_tensors[row["voxel_um"]])
             core = core_logits(outputs, width)
             ink_loss = masked_loss(core["ink_logits"], ink, weight, pos_weight)
+            if tolerance:
+                ink_loss = normal_tolerant_ink_loss(
+                    outputs["ink_logits"], ink_loss, points, normals, labels, pos_weight,
+                    margin=(width - CUBE) // 2,
+                )
             loss = (ink_loss + masked_loss(core["sheet_logits"], sheet, weight)) / 2
             loss.backward()
             optimizer.step()
+            if step == 1 or step % 100 == 0:
+                print(f"{name} epoch {epoch}/{PILOT_EPOCHS} step {step}/{len(draws)} "
+                      f"loss={loss.item():.4f}", flush=True)
         print(f"{name} finished training epoch {epoch}/{PILOT_EPOCHS}", flush=True)
-    state = dict(model=model.state_dict(), width=width, epochs=PILOT_EPOCHS)
+    state = dict(version=2, model=model.state_dict(), window_size=width, epoch=PILOT_EPOCHS,
+                 normal_tolerance=tolerance, **provenance)
     atomic_checkpoint(OUT / f"{name}.pt", state)
-    return dict(input_width=width, **evaluate(model, dataset["test"], device, width, spacing))
+    return dict(input_width=width, **evaluate(model, test, device, width, spacing))
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepare-labels", action="store_true",
+                        help="Prepare reviewed annotations and audit the split without training")
+    args = parser.parse_args()
+    if args.prepare_labels:
+        prepared_surfaces()
+        native = source_json(f"{S3}/{CT}/.zarray")
+        pooled = source_json(f"{S3}/{POOLED_CT}/.zarray")
+        candidate_plan(np.array(native["shape"][::-1]), np.array(pooled["shape"][::-1]) // 4)
+        return
+
     wait_for_v3()
     dataset = build_cubes()
     device = torch.device("cuda")
     model, state = load_checkpoint(V3 / "best.pt", device)
     spacing = torch.tensor([PITCH], device=device)
-    report = dict(v3_epoch=state["epoch"], train_cubes=len(dataset["train"]),
-                  test_cubes=len(dataset["test"]), holdout=TEST, metrics={})
+    native_train = [row for row in dataset["train"] if row["scan"] == NATIVE_SCAN]
+    dataset_hash = sha256((OUT / "cubes" / "manifest.json").read_bytes()).hexdigest()
+    provenance = dict(
+        model_config=state["model_config"], manifest_sha256=dataset_hash, base_epoch=state["epoch"],
+        base_manifest_sha256=state["manifest_sha256"], draws_per_epoch=2 * (len(dataset["train"]) // 2),
+    )
+    report = dict(
+        v3_epoch=state["epoch"], native_train_cubes=len(native_train),
+        pooled_train_cubes=len(dataset["train"]) - len(native_train), test_cubes=len(dataset["test"]),
+        holdout=f"{NATIVE_SCAN} {TEST}", epochs_per_arm=PILOT_EPOCHS, **provenance, metrics={},
+    )
     report["metrics"]["v3"] = evaluate(model, dataset["test"], device, CUBE, spacing)
     atomic_json(OUT / "comparison.json", report)
-    report["metrics"]["reviewed_labels"] = train_variant(
-        "reviewed_labels", model, CUBE, dataset, device, spacing
-    )
+    context_width = CONTEXT
+    for name, train, context, tolerance in (
+        ("reviewed_native", native_train, False, False),
+        ("reviewed_native_and_pooled", dataset["train"], False, False),
+        ("normal_tolerance", dataset["train"], False, True),
+        ("more_context", dataset["train"], True, False),
+        ("all_upgrades", dataset["train"], True, True),
+    ):
+        width = context_width if context else CUBE
+        try:
+            metrics = train_variant(name, model, width, tolerance, train, dataset["test"],
+                                    device, spacing, provenance)
+        except torch.OutOfMemoryError:
+            if width != 160:
+                raise
+            metrics = None
+        if metrics is None:
+            torch.cuda.empty_cache()
+            context_width = 128
+            print(f"{name}: retrying context at 128³ after accelerator memory exhaustion", flush=True)
+            metrics = train_variant(name, model, context_width, tolerance, train, dataset["test"],
+                                    device, spacing, provenance)
+        report["metrics"][name] = metrics
+        atomic_json(OUT / "comparison.json", report)
+
+    # Exercise the exact same checkpoint via the raw-CT inference entry point.
+    sample = dataset["test"][0]
+    crop = OUT / "combined_holdout_inference"
+    rendered = predict_crop(sample["scan"], sample["low_xyz"], sample["high_xyz"],
+                            OUT / "all_upgrades.pt", device, crop, expected_manifest=dataset_hash)
+    if rendered["window_size"] != report["metrics"]["all_upgrades"]["input_width"]:
+        raise ValueError("Exported input window differs from the tested combined model")
+    report["raw_ct_smoke_crop"] = str(crop.relative_to(ROOT))
     atomic_json(OUT / "comparison.json", report)
-    print("Completed the reviewed-label comparison on the fixed PHerc0139 holdout", flush=True)
+    print("Completed all five comparisons on the fixed PHerc0139 holdout", flush=True)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--prepare-labels"]:
-        prepared_surfaces()
-        native = source_json(f"{S3}/{CT}/.zarray")
-        pooled = source_json(f"{S3}/{POOLED_CT}/.zarray")
-        candidate_plan(np.array(native["shape"][::-1]), np.array(pooled["shape"][::-1]) // 4)
-    elif len(sys.argv) == 1:
-        main()
-    else:
-        raise SystemExit("Usage: experiment.py [--prepare-labels]")
+    main()

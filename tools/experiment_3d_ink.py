@@ -1,0 +1,384 @@
+"""Run a bounded, raw-CT PHerc0139 label and model ablation after v3 finishes."""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import io
+from itertools import product
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import numcodecs
+import numpy as np
+import requests
+from requests.adapters import HTTPAdapter
+from scipy.ndimage import map_coordinates
+from scipy.stats import rankdata
+import tifffile
+import torch
+from torch.nn import functional as F
+from urllib3.util.retry import Retry
+
+from pipeline.common import atomic_json
+from pipeline.ct import open_native_ct
+from pipeline.profiles import native_pitch_um, resolve_profile
+from tools.distill_3d_ink import CUBE, project
+from tools.infer_3d_ink import load_checkpoint
+from tools.train_3d_ink import Validation, atomic_checkpoint, masked_loss, mixed_precision
+
+OUT = ROOT / "outputs/ink3d_native0139_pilot"
+V3 = ROOT / "checkpoints/ink3d_distilled_v3"
+S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com"
+LABELS = (
+    "https://huggingface.co/buckets/scrollprize/datasets/resolve/"
+    "ink_9um/labels/native9-scrollprizeorg-21slices"
+)
+PROFILE = resolve_profile("PHerc0139")
+CT = PROFILE["source"].split("/", 3)[3]
+SEGMENTS = {
+    "w035": "20260317000000-w035_2026031718",
+    "w039": "20260302000000-w039_2026030210",
+    "w040": "20250831000000-w040_2025083102",
+    "w041": "20260108000000-w041_2026010816",
+    "w044": "20260115000000-w044_2026011522",
+}
+PITCH = native_pitch_um("PHerc0139")
+CONTEXT = 160
+MARGIN = (CONTEXT - CUBE) // 2
+PILOT_EPOCHS = 4
+SEED = 440139
+TEST = "w044"
+SOURCES = {}
+
+SESSION = requests.Session()
+retry = Retry(total=4, backoff_factor=0.5, status_forcelist=(429, 500, 502, 503, 504))
+SESSION.mount("https://", HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry))
+
+
+def fetch(url):
+    response = SESSION.get(url, timeout=(10, 60))
+    response.raise_for_status()
+    return response.content
+
+
+def source_json(url):
+    info = json.loads(fetch(url))
+    SOURCES[url] = info
+    return info
+
+
+def wait_for_v3():
+    seen = -1
+    while True:
+        metrics = [json.loads(line) for line in (V3 / "metrics.jsonl").read_text().splitlines(keepends=True)
+                   if line.endswith("\n")]
+        epoch = metrics[-1]["epoch"]
+        active = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "autotoast-ink3d-v3.service"],
+            check=False,
+        ).returncode == 0
+        if epoch != seen:
+            print(f"v3 has completed epoch {epoch}/25", flush=True)
+            seen = epoch
+        if epoch >= 25 and not active:
+            last = torch.load(V3 / "last.pt", map_location="cpu", weights_only=True)
+            if last["epoch"] != 25 or last["metrics"] != metrics[-1]:
+                raise RuntimeError("v3 final metrics and checkpoint differ")
+            atomic_json(OUT / "v3_completed.json", dict(
+                final=metrics[-1], best=max(metrics, key=lambda x: x["balanced_ink_score"]),
+            ))
+            return
+        if not active:
+            raise RuntimeError(f"v3 service stopped at epoch {epoch}")
+        time.sleep(60)
+
+
+def zarr_plane_chunk(base, meta, y, x):
+    cc = meta["chunks"]
+    raw = fetch(f"{base}/0.{y}.{x}")
+    codec = numcodecs.get_codec(meta["compressor"])
+    return np.frombuffer(codec.decode(raw), dtype=np.dtype(meta["dtype"])).reshape(cc)[14]
+
+
+def labelled_pixels(segment, pool):
+    prefix = f"{LABELS}/{segment}/{segment}"
+    mask = f"{prefix}_supervision_mask.zarr"
+    ink = f"{prefix}_inklabels.zarr"
+    masks = source_json(f"{mask}/0/.zarray")
+    labels = source_json(f"{ink}/0/.zarray")
+    coarse = source_json(f"{mask}/4/.zarray")
+    if (masks["shape"] != labels["shape"] or masks["chunks"] != [28, 128, 128]
+            or labels["chunks"] != masks["chunks"] or coarse["chunks"] != masks["chunks"]):
+        raise ValueError(f"Unexpected published annotation grid for {segment}")
+    coarse_tiles = product(*(range((n + 127) // 128) for n in coarse["shape"][1:]))
+    tiles = set()
+    full_grid = np.array([(n + 127) // 128 for n in masks["shape"][1:]])
+    for y, x in coarse_tiles:
+        coarse_yx = np.argwhere(zarr_plane_chunk(f"{mask}/4", coarse, y, x))
+        full_yx = (coarse_yx + [128 * y, 128 * x]) * 16
+        tiles.update(map(tuple, full_yx // 128))
+    tiles = {(y + dy, x + dx) for y, x in tiles for dy, dx in product(range(-1, 2), repeat=2)
+             if 0 <= y + dy < full_grid[0] and 0 <= x + dx < full_grid[1]}
+
+    def read(tile):
+        y, x = tile
+        supervised = zarr_plane_chunk(f"{mask}/0", masks, y, x)
+        if not supervised.any():
+            return None
+        positive = zarr_plane_chunk(f"{ink}/0", labels, y, x)
+        local = np.argwhere(supervised > 0)
+        indices = tuple(local.T)
+        if not np.isin(positive[indices], (0, 255)).all():
+            raise ValueError(f"Expected binary PHerc0139 native labels: {segment}")
+        return local + [y * 128, x * 128], positive[indices] == 255
+
+    loaded = [pair for pair in pool.map(read, sorted(tiles)) if pair is not None]
+    uv, positive = map(np.concatenate, zip(*loaded))
+    if np.any(uv >= masks["shape"][1:]):
+        raise RuntimeError(f"Annotation beyond canvas: {segment}")
+    return uv, positive, masks["shape"][1:]
+
+
+def surface(segment, pool):
+    slug = SEGMENTS[segment]
+    base = f"{S3}/PHerc0139/segments/{slug}/mesh/{slug.split('-')[0]}-on-20250728140407-9.362um.tifxyz"
+    meta = source_json(f"{base}/meta.json")
+    axes = list(pool.map(lambda axis: tifffile.imread(io.BytesIO(fetch(f"{base}/{axis}.tif"))), "xyz"))
+    uv, positive, shape = labelled_pixels(segment, pool)
+    grid = np.stack(axes, axis=-1)
+    scale = np.array(meta["scale"][::-1])
+    if not np.array_equal(np.rint(np.array(grid.shape[:2]) / scale).astype(int), shape):
+        raise ValueError(f"Mesh UV size differs from annotation canvas: {segment}")
+
+    def sample(pixel_yx):
+        coords = (pixel_yx * scale).T
+        return np.stack([map_coordinates(axis, coords, order=1, prefilter=False, cval=-1)
+                         for axis in axes], axis=-1)
+
+    coords = uv * scale
+    valid = np.isfinite(grid).all(axis=-1) & (grid >= 0).all(axis=-1)
+    offsets = np.array([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
+    keep = np.ones(len(uv), dtype=bool)
+    for off in offsets:
+        keep &= map_coordinates(valid.astype(np.float32), (coords + off * scale).T,
+                                order=1, prefilter=False) >= 0.9999
+    uv, positive = uv[keep], positive[keep]
+    xyz = sample(uv)
+    dy = sample(uv + [1, 0]) - sample(uv - [1, 0])
+    dx = sample(uv + [0, 1]) - sample(uv - [0, 1])
+    normal = np.cross(dx, dy)
+    length = np.linalg.norm(normal, axis=-1)
+    keep = np.isfinite(length) & (length > 1e-5)
+    print(f"{segment} registered {int(keep.sum()):,} supervised pixels", flush=True)
+    return xyz[keep], normal[keep] / length[keep, None], positive[keep]
+
+
+def prepared_surfaces():
+    folder = OUT / "annotations"
+    folder.mkdir(exist_ok=True)
+    report = folder / "sources.json"
+    if report.is_file():
+        return json.loads(report.read_text())
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for segment in SEGMENTS:
+            points, normals, labels = surface(segment, pool)
+            np.savez_compressed(folder / f"{segment}.npz", points=points, normals=normals, labels=labels)
+    atomic_json(report, SOURCES)
+    return SOURCES
+
+
+def candidate_plan(shape):
+    rng = np.random.default_rng(SEED)
+    plan = {"train": [], "test": []}
+    holdout = []
+    for segment in (TEST, *(s for s in SEGMENTS if s != TEST)):
+        with np.load(OUT / "annotations" / f"{segment}.npz", allow_pickle=False) as cached:
+            points, normals, labels = (cached[key] for key in ("points", "normals", "labels"))
+        split = "test" if segment == TEST else "train"
+        candidates = groups(points, labels, rng, 48 if split == "test" else 96)
+        for low, indices in candidates:
+            high = low + CONTEXT
+            if np.any(low < 0) or np.any(high > shape):
+                continue
+            if split == "train" and any(
+                np.all(low < test_high) and np.all(test_low < high)
+                for test_low, test_high in holdout
+            ):
+                continue
+            if split == "test":
+                holdout.append((low, high))
+            plan[split].append((segment, low, points[indices] - low, normals[indices], labels[indices]))
+        print(f"{segment} planned {sum(item[0] == segment for item in plan[split])} {split} cubes", flush=True)
+    if len(plan["test"]) < 8 or len(plan["train"]) < 32 or len({p[0] for p in plan["train"]}) < 2:
+        raise ValueError(f"Too few disjoint annotated boxes: {dict((k, len(v)) for k, v in plan.items())}")
+    return plan
+
+
+def groups(points, positive, rng, maximum):
+    # Stride 96 makes the supervised central boxes disjoint within a segment.
+    bins = np.floor((points + 0.5) / CUBE).astype(int)
+    order = np.lexsort(bins.T)
+    boundaries = np.r_[0, 1 + np.flatnonzero(np.any(np.diff(bins[order], axis=0), axis=1)), len(order)]
+    candidates = []
+    for begin, end in zip(boundaries[:-1], boundaries[1:]):
+        ids = order[begin:end]
+        labels = positive[ids]
+        if labels.sum() < 24 or (~labels).sum() < 24:
+            continue
+        core = bins[ids[0]] * CUBE
+        candidates.append((core - MARGIN, ids))
+    return [candidates[i] for i in rng.permutation(len(candidates))[:maximum]]
+
+
+def build_cubes():
+    path = OUT / "cubes"
+    path.mkdir(exist_ok=True)
+    if (path / "manifest.json").is_file():
+        return json.loads((path / "manifest.json").read_text())
+    metadata = source_json(f"{S3}/{CT}/.zarray")
+    if metadata != PROFILE["metadata"]:
+        raise ValueError("Native PHerc0139 source changed")
+    reader = open_native_ct({"scan": "PHerc0139", "offline": False})
+    try:
+        SOURCES.update(prepared_surfaces())
+        plan = candidate_plan(reader.shape[::-1])
+        boxes = [low for split in plan.values() for _, low, *_ in split]
+        reader.prewarm((low, low + CONTEXT) for low in boxes)
+        manifest = {}
+        for split, items in plan.items():
+            manifest[split] = []
+            for index, (segment, low, points, normals, labels) in enumerate(items):
+                name = f"{split}-{segment}-{index:04d}.npz"
+                ct = reader.read(low, low + CONTEXT)
+                # Validate and supervise the 96³ center common to all three models.
+                ink, sheet, weight = project(points - MARGIN, normals, labels, np.full(3, CUBE))
+                np.savez_compressed(path / name, ct=ct, ink=ink, sheet=sheet, weight=weight,
+                                    points=points, normals=normals, labels=labels)
+                manifest[split].append(dict(file=name, segment=segment, low_xyz=low.tolist()))
+            print(f"Saved {len(items)} {split} cubes", flush=True)
+        manifest["sources"] = SOURCES
+        atomic_json(path / "manifest.json", manifest)
+        return manifest
+    finally:
+        reader.close()
+
+
+def load_item(row, device, width):
+    with np.load(OUT / "cubes" / row["file"], allow_pickle=False) as data:
+        margin = (CONTEXT - width) // 2
+        region = (slice(margin, margin + width),) * 3
+        ct = torch.from_numpy(data["ct"][region].copy()).to(device, torch.float32)[None, None] / 255
+        targets = [torch.from_numpy(data[k])[None, None] for k in ("ink", "sheet", "weight")]
+        points = torch.from_numpy(data["points"] - margin).to(device, torch.float32)
+        normals = torch.from_numpy(data["normals"]).to(device, torch.float32)
+        labels = torch.from_numpy(data["labels"]).to(device, torch.float32)
+    return ct, targets, points, normals, labels
+
+
+def slab_sample(logits, points, normals, offsets):
+    steps = logits.new_tensor(offsets, dtype=torch.float32)
+    coords = points[None] + steps[:, None, None] * normals[None]
+    grid = (2 * coords / (logits.shape[-1] - 1) - 1)[None, :, None, :, :]
+    sampled = F.grid_sample(logits.float(), grid, padding_mode="border", align_corners=True)
+    return sampled[0, 0, :, 0, :].amax(dim=0)
+
+
+def core_logits(outputs, width):
+    margin = (width - CUBE) // 2
+    region = (slice(None), slice(None), *((slice(margin, margin + CUBE),) * 3))
+    return {name: data[region] for name, data in outputs.items()}
+
+
+@torch.inference_mode()
+def evaluate(model, rows, device, width, spacing):
+    model.eval()
+    accumulator = Validation()
+    prediction, truth = [], []
+    for row in rows:
+        ct, (ink, sheet, weight), points, normals, labels = load_item(row, device, width)
+        with mixed_precision(device):
+            outputs = model(ct, spacing)
+        accumulator.add(core_logits(outputs, width), (ink, sheet), weight)
+        # Same annotated coordinates even if context differs. Drop points
+        # whose normal offsets leave the common 96³ footprint.
+        margin = (width - CUBE) // 2
+        inside = ((points >= margin + 1) & (points <= margin + CUBE - 2)).all(dim=1)
+        probability = slab_sample(outputs["ink_logits"], points[inside], normals[inside], (-1, 0, 1)).sigmoid()
+        prediction.append(probability.cpu().numpy())
+        truth.append(labels[inside].cpu().numpy())
+    scores, labels = np.concatenate(prediction), np.concatenate(truth).astype(bool)
+    selected = scores >= 0.5
+    tp = int((selected & labels).sum())
+    positives = int(labels.sum())
+    negatives = len(labels) - positives
+    if not (positives and negatives):
+        raise ValueError("The holdout needs supervised ink and background")
+    auc = (rankdata(scores)[labels].sum() - positives * (positives + 1) / 2) / (positives * negatives)
+    ranked = np.argsort(-scores, kind="stable")
+    ends = np.r_[np.flatnonzero(np.diff(scores[ranked])), len(scores) - 1]
+    found = np.cumsum(labels[ranked])[ends]
+    ap = np.sum(np.diff(np.r_[0, found]) * found / (ends + 1)) / positives
+    return dict(
+        **accumulator.metrics(), surface_pixels=len(labels), surface_prevalence=float(labels.mean()),
+        surface_auroc=float(auc), surface_ap=float(ap),
+        surface_precision_at_05=tp / int(selected.sum()) if selected.any() else 0,
+        surface_recall_at_05=tp / int(labels.sum()),
+    )
+
+
+def train_variant(name, initial, width, dataset, device, spacing):
+    model = deepcopy(initial).train()
+    torch.manual_seed(SEED)
+    rng = np.random.default_rng(SEED)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-3)
+    pos_weight = torch.tensor(12.0, device=device)
+    for epoch in range(1, PILOT_EPOCHS + 1):
+        model.train()
+        for i in rng.permutation(len(dataset["train"])):
+            ct, targets, points, normals, labels = load_item(dataset["train"][i], device, width)
+            ink, sheet, weight = (target.to(device) for target in targets)
+            optimizer.zero_grad(set_to_none=True)
+            with mixed_precision(device):
+                outputs = model(ct, spacing)
+            core = core_logits(outputs, width)
+            ink_loss = masked_loss(core["ink_logits"], ink, weight, pos_weight)
+            loss = (ink_loss + masked_loss(core["sheet_logits"], sheet, weight)) / 2
+            loss.backward()
+            optimizer.step()
+        print(f"{name} finished training epoch {epoch}/{PILOT_EPOCHS}", flush=True)
+    state = dict(model=model.state_dict(), width=width, epochs=PILOT_EPOCHS)
+    atomic_checkpoint(OUT / f"{name}.pt", state)
+    return dict(input_width=width, **evaluate(model, dataset["test"], device, width, spacing))
+
+
+def main():
+    wait_for_v3()
+    dataset = build_cubes()
+    device = torch.device("cuda")
+    model, state = load_checkpoint(V3 / "best.pt", device)
+    spacing = torch.tensor([PITCH], device=device)
+    report = dict(v3_epoch=state["epoch"], train_cubes=len(dataset["train"]),
+                  test_cubes=len(dataset["test"]), holdout=TEST, metrics={})
+    report["metrics"]["v3"] = evaluate(model, dataset["test"], device, CUBE, spacing)
+    atomic_json(OUT / "comparison.json", report)
+    report["metrics"]["reviewed_labels"] = train_variant(
+        "reviewed_labels", model, CUBE, dataset, device, spacing
+    )
+    atomic_json(OUT / "comparison.json", report)
+    print("Completed the reviewed-label comparison on the fixed PHerc0139 holdout", flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--prepare-labels"]:
+        prepared_surfaces()
+        native = source_json(f"{S3}/{CT}/.zarray")
+        candidate_plan(np.array(native["shape"][::-1]))
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        raise SystemExit("Usage: experiment.py [--prepare-labels]")

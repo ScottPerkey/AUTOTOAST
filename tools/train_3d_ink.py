@@ -167,6 +167,29 @@ def masked_loss(logits, target, weight, pos_weight=None):
     return bce + 1 - (2 * overlap + 1e-5) / (mass + 1e-5)
 
 
+def normal_slab_logits(logits, points, normals, offsets):
+    """Sample one ZYX crop at native-grid XYZ surface points and pool along normals."""
+    steps = logits.new_tensor(offsets, dtype=torch.float32)
+    coords = points[None] + steps[:, None, None] * normals[None]
+    extent = logits.new_tensor(logits.shape[-3:][::-1], dtype=torch.float32) - 1
+    grid = (2 * coords / extent - 1)[None, :, None, :, :]
+    sampled = F.grid_sample(logits.float(), grid, padding_mode="border", align_corners=True)
+    return sampled[0, 0, :, 0, :].amax(dim=0)
+
+
+def normal_tolerant_ink_loss(logits, exact_loss, points, normals, labels, pos_weight, *, margin=0):
+    """Retain exact voxel supervision while adding a ±1.5-voxel surface loss."""
+    extent = points.new_tensor(logits.shape[-3:][::-1]) - 1
+    support = ((points >= margin + 1.5) & (points <= extent - margin - 1.5)).all(dim=1)
+    if not support.any():
+        return exact_loss
+    pooled = normal_slab_logits(
+        logits, points[support], normals[support], (-1.5, -1, -0.5, 0, 0.5, 1, 1.5)
+    )
+    surface = masked_loss(pooled, labels[support], torch.ones_like(labels[support]), pos_weight)
+    return (exact_loss + surface) / 2
+
+
 class Validation:
     """Accumulate global soft Dice and 4096-bin hard Dice and AUROC."""
 

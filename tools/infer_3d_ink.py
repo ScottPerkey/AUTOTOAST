@@ -28,6 +28,7 @@ MAX_SIDE_UM = 2420
 FADE = 16
 OVERLAP = 32
 HEADS = ("ink", "sheet")
+INFERENCE_WINDOWS = (CUBE, 128, 160)
 
 
 def axis_tiles(length, width):
@@ -64,17 +65,32 @@ def tile_plan(shape, width):
         yield region, z[:, None, None] * y[None, :, None] * x[None, None, :]
 
 
+def context_window(ct, core, window_size):
+    """Read a CT halo around the trained output core, padding at crop edges."""
+    halo = (window_size - CUBE) // 2
+    context = tuple(slice(max(0, sl.start - halo), min(n, sl.stop + halo))
+                    for sl, n in zip(core, ct.shape))
+    pad, inner = [], []
+    for center, full in zip(core, context):
+        length = center.stop - center.start
+        extra_left = (CUBE - length) // 2
+        extra_right = CUBE - length - extra_left
+        pad.append((extra_left + halo - (center.start - full.start),
+                    extra_right + halo - (full.stop - center.stop)))
+        inner.append(slice(extra_left + halo, extra_left + halo + length))
+    window = ct[context]
+    if any(left or right for left, right in pad):
+        window = np.pad(window, pad, mode="edge")
+    return window, tuple(inner)
+
+
 @torch.inference_mode()
-def sliding_windows(ct, model, device, voxel_um):
+def sliding_windows(ct, model, device, voxel_um, *, window_size=CUBE):
     probabilities = [np.zeros(ct.shape, dtype=np.float32) for _ in HEADS]
     coverage = np.zeros_like(probabilities[0])
     spacing = torch.tensor([voxel_um], device=device)
     for region, weight in tile_plan(ct.shape, CUBE):
-        window = ct[region]
-        pad = tuple(((CUBE - n) // 2, (CUBE - n + 1) // 2) for n in window.shape)
-        inner = tuple(slice(left, left + n) for (left, _), n in zip(pad, window.shape))
-        if any(left or right for left, right in pad):
-            window = np.pad(window, pad, mode="edge")
+        window, inner = context_window(ct, region, window_size)
         tensor = torch.from_numpy(window).to(device=device, dtype=torch.float32)[None, None] / 255
         with mixed_precision(device):
             predictions = model(tensor, spacing)
@@ -89,10 +105,10 @@ def sliding_windows(ct, model, device, voxel_um):
     return probabilities
 
 
-def tiled_inference(reader, low, high, model, device, factor, pitch, destination):
+def tiled_inference(reader, low, high, model, device, factor, pitch, destination, *, window_size=CUBE):
     shape = tuple(((high - low + factor - 1) // factor)[::-1].tolist())
     tile_width = int(MAX_SIDE_UM // (pitch * factor))
-    if tile_width < CUBE:
+    if tile_width < window_size:
         raise ValueError("The inference window exceeds the physical tile limit")
     tiles = [axis_tiles(n, tile_width) for n in shape]
     count = int(np.prod([len(axis) for axis in tiles]))
@@ -111,7 +127,7 @@ def tiled_inference(reader, low, high, model, device, factor, pitch, destination
                 ct = np.pad(ct, pad, mode="edge")
             ct = box_average(ct, factor)
         for accumulator, prediction in zip(
-            (ink, sheet), sliding_windows(ct, model, device, pitch * factor)
+            (ink, sheet), sliding_windows(ct, model, device, pitch * factor, window_size=window_size)
         ):
             accumulator[region] += prediction * weight
         coverage[region] += weight
@@ -137,6 +153,8 @@ def load_checkpoint(checkpoint, device):
         config["architecture"] = "residual"
     elif state["version"] != 2:
         raise ValueError("Unsupported volumetric ink checkpoint")
+    if state.get("window_size", CUBE) not in INFERENCE_WINDOWS:
+        raise ValueError("Unsupported checkpoint inference window")
     model = InkUNet3D(**config).to(device)
     model.load_state_dict(state["model"])
     return model.eval(), state
@@ -154,6 +172,7 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
         raise ValueError(f"Checkpoint and evaluation dataset manifest differ: {checkpoint}")
     pitch = native_pitch_um(scan)
     factor = ct_factor(pitch)
+    window_size = state.get("window_size", CUBE)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".inference-") as temporary:
         destination = Path(temporary) / "prediction"
@@ -162,7 +181,7 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
         try:
             reader.chunk_ranges(low[::-1], high[::-1])
             ink, sheet, coverage, tiles, scratch = tiled_inference(
-                reader, low, high, model, device, factor, pitch, Path(temporary)
+                reader, low, high, model, device, factor, pitch, Path(temporary), window_size=window_size
             )
             if reader.downloaded:
                 raise RuntimeError("Offline CT reader downloaded chunks")
@@ -174,7 +193,8 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
                         checkpoint=str(checkpoint.resolve()), epoch=state["epoch"],
                         manifest_sha256=state["manifest_sha256"], offline=True,
                         max_tile_side_um=MAX_SIDE_UM, tile_ranges_zyx=tiles, overlap_voxels=OVERLAP,
-                        window_size=CUBE, hann_fade_voxels=FADE, min_tile_weight=coverage)
+                        window_size=window_size, output_core_size=CUBE,
+                        hann_fade_voxels=FADE, min_tile_weight=coverage)
         for name, volume in zip(HEADS, (ink, sheet)):
             path = destination / f"{name}_probability_3d.tif"
             mapped = tifffile.memmap(path, shape=volume.shape, dtype=np.float32,

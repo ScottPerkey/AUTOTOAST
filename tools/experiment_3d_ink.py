@@ -1,7 +1,9 @@
-"""Run a bounded, raw-CT PHerc0139 label and model ablation after v3 finishes."""
+"""Compare reviewed ink supervision on native and pooled CT after v3 finishes."""
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from functools import lru_cache
+from hashlib import sha256
 import io
 from itertools import product
 import json
@@ -27,17 +29,14 @@ from urllib3.util.retry import Retry
 from pipeline.common import atomic_json
 from pipeline.ct import open_native_ct
 from pipeline.profiles import native_pitch_um, resolve_profile
-from tools.distill_3d_ink import CUBE, project
+from tools.distill_3d_ink import CUBE, box_average, project
 from tools.infer_3d_ink import load_checkpoint
 from tools.train_3d_ink import Validation, atomic_checkpoint, masked_loss, mixed_precision
 
 OUT = ROOT / "outputs/ink3d_native0139_pilot"
 V3 = ROOT / "checkpoints/ink3d_distilled_v3"
 S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com"
-LABELS = (
-    "https://huggingface.co/buckets/scrollprize/datasets/resolve/"
-    "ink_9um/labels/native9-scrollprizeorg-21slices"
-)
+LABELS = "https://huggingface.co/buckets/scrollprize/datasets/resolve/ink_9um/labels"
 PROFILE = resolve_profile("PHerc0139")
 CT = PROFILE["source"].split("/", 3)[3]
 SEGMENTS = {
@@ -47,7 +46,15 @@ SEGMENTS = {
     "w041": "20260108000000-w041_2026010816",
     "w044": "20260115000000-w044_2026011522",
 }
-PITCH = native_pitch_um("PHerc0139")
+POOLED_SEGMENTS = {
+    "pherc1667-w028": "20251208130119-w028_20251208130119156_flatboi",
+    "pherc1667-w031": "20251223230000-w031_2025122323_flatboi",
+}
+POOLED_PROFILE = resolve_profile("PHerc1667")
+POOLED_CT = POOLED_PROFILE["source"].split("/", 3)[3]
+NATIVE_SCAN, POOLED_SCAN = "PHerc0139", "PHerc1667"
+PITCH = native_pitch_um(NATIVE_SCAN)
+POOLED_PITCH = native_pitch_um(POOLED_SCAN) * 4
 CONTEXT = 160
 MARGIN = (CONTEXT - CUBE) // 2
 PILOT_EPOCHS = 4
@@ -98,43 +105,68 @@ def wait_for_v3():
         time.sleep(60)
 
 
-def zarr_plane_chunk(base, meta, y, x):
+def zarr_plane_chunk(base, meta, y, x, depth):
     cc = meta["chunks"]
     raw = fetch(f"{base}/0.{y}.{x}")
     codec = numcodecs.get_codec(meta["compressor"])
-    return np.frombuffer(codec.decode(raw), dtype=np.dtype(meta["dtype"])).reshape(cc)[14]
+    return np.frombuffer(codec.decode(raw), dtype=np.dtype(meta["dtype"])).reshape(cc)[depth]
+
+
+def nonempty_mask_tiles(mask, metadata, depth):
+    # A bucket index gives a content hash per chunk. Skip a chunk only
+    # when its hash matches the contents of a decoded empty chunk.
+    leaf = mask.split("/resolve/", 1)[1] + "/0"
+    url = "https://huggingface.co/api/buckets/scrollprize/datasets/tree/" + leaf + "?limit=1000"
+    hashes = {}
+    while url:
+        response = SESSION.get(url, timeout=(10, 60))
+        response.raise_for_status()
+        for entry in response.json():
+            key = entry["path"].rsplit("/", 1)[-1].split(".")
+            if len(key) == 3 and key[0] == "0":
+                hashes[(int(key[1]), int(key[2]))] = entry["xetHash"]
+        url = response.links.get("next", {}).get("url")
+    grid = set(product(*(range((n + 127) // 128) for n in metadata["shape"][1:])))
+    if hashes.keys() != grid or not all(hashes.values()):
+        raise ValueError(f"Incomplete public supervision chunk index: {mask}")
+    empty = None
+    for y, x in sorted(grid)[:8]:
+        if not zarr_plane_chunk(f"{mask}/0", metadata, y, x, depth).any():
+            empty = hashes[y, x]
+            break
+    SOURCES[mask + "/0/index"] = dict(
+        chunks=len(hashes),
+        sha256=sha256(json.dumps(sorted([*k, v] for k, v in hashes.items())).encode()).hexdigest(),
+    )
+    return sorted(key for key, digest in hashes.items() if digest != empty)
 
 
 def labelled_pixels(segment, pool):
-    prefix = f"{LABELS}/{segment}/{segment}"
+    factor = 4 if segment in POOLED_SEGMENTS else 1
+    corpus, depth, stack = (
+        ("aligned-scrollprizeorg-21slices", 10, 21) if factor == 4
+        else ("native9-scrollprizeorg-21slices", 14, 28)
+    )
+    prefix = f"{LABELS}/{corpus}/{segment}/{segment}"
     mask = f"{prefix}_supervision_mask.zarr"
     ink = f"{prefix}_inklabels.zarr"
     masks = source_json(f"{mask}/0/.zarray")
     labels = source_json(f"{ink}/0/.zarray")
-    coarse = source_json(f"{mask}/4/.zarray")
-    if (masks["shape"] != labels["shape"] or masks["chunks"] != [28, 128, 128]
-            or labels["chunks"] != masks["chunks"] or coarse["chunks"] != masks["chunks"]):
+    if (masks["shape"] != labels["shape"] or masks["chunks"] != [stack, 128, 128]
+            or labels["chunks"] != masks["chunks"]):
         raise ValueError(f"Unexpected published annotation grid for {segment}")
-    coarse_tiles = product(*(range((n + 127) // 128) for n in coarse["shape"][1:]))
-    tiles = set()
-    full_grid = np.array([(n + 127) // 128 for n in masks["shape"][1:]])
-    for y, x in coarse_tiles:
-        coarse_yx = np.argwhere(zarr_plane_chunk(f"{mask}/4", coarse, y, x))
-        full_yx = (coarse_yx + [128 * y, 128 * x]) * 16
-        tiles.update(map(tuple, full_yx // 128))
-    tiles = {(y + dy, x + dx) for y, x in tiles for dy, dx in product(range(-1, 2), repeat=2)
-             if 0 <= y + dy < full_grid[0] and 0 <= x + dx < full_grid[1]}
+    tiles = nonempty_mask_tiles(mask, masks, depth)
 
     def read(tile):
         y, x = tile
-        supervised = zarr_plane_chunk(f"{mask}/0", masks, y, x)
+        supervised = zarr_plane_chunk(f"{mask}/0", masks, y, x, depth)
         if not supervised.any():
             return None
-        positive = zarr_plane_chunk(f"{ink}/0", labels, y, x)
-        local = np.argwhere(supervised > 0)
+        positive = zarr_plane_chunk(f"{ink}/0", labels, y, x, depth)
+        local = np.argwhere(supervised >= 128)
         indices = tuple(local.T)
         if not np.isin(positive[indices], (0, 255)).all():
-            raise ValueError(f"Expected binary PHerc0139 native labels: {segment}")
+            raise ValueError(f"Expected binary reviewed labels: {segment}")
         return local + [y * 128, x * 128], positive[indices] == 255
 
     loaded = [pair for pair in pool.map(read, sorted(tiles)) if pair is not None]
@@ -145,22 +177,40 @@ def labelled_pixels(segment, pool):
 
 
 def surface(segment, pool):
-    slug = SEGMENTS[segment]
-    base = f"{S3}/PHerc0139/segments/{slug}/mesh/{slug.split('-')[0]}-on-20250728140407-9.362um.tifxyz"
+    pooled = segment in POOLED_SEGMENTS
+    factor = 4 if pooled else 1
+    scan, slug, volume = (
+        (POOLED_SCAN, POOLED_SEGMENTS[segment], "20251217075048-2.399um")
+        if pooled else (NATIVE_SCAN, SEGMENTS[segment], "20250728140407-9.362um")
+    )
+    root = f"{S3}/{scan}/segments/{slug}"
+    base = f"{root}/mesh/{slug.split('-')[0]}-on-{volume}.tifxyz"
+    if pooled:
+        acquisition = volume.split("-")[0]
+        label_root = f"{LABELS}/aligned-scrollprizeorg-21slices/{segment}"
+        attrs = source_json(f"{label_root}/{segment}_inklabels.zarr/.zattrs")
+        if (not attrs["source_surface_volume"].startswith(root + "/surface-volumes/")
+                or not attrs["source_surface_volume"].endswith(f"-volume-{acquisition}.zarr")
+                or attrs["source_surface_volume_level"] != 2
+                or attrs["annotation_center_channel"] != 10
+                or not np.allclose(attrs["output_resolution_um_zyx"], POOLED_PITCH, rtol=0, atol=1e-6)):
+            raise ValueError(f"Pooled label source differs from the native CT mesh: {segment}")
     meta = source_json(f"{base}/meta.json")
     axes = list(pool.map(lambda axis: tifffile.imread(io.BytesIO(fetch(f"{base}/{axis}.tif"))), "xyz"))
     uv, positive, shape = labelled_pixels(segment, pool)
     grid = np.stack(axes, axis=-1)
-    scale = np.array(meta["scale"][::-1])
+    mesh_scale = np.array(meta["scale"][::-1])
+    scale = mesh_scale * factor
+    pixel_center = mesh_scale * (factor - 1) / 2
     if not np.array_equal(np.rint(np.array(grid.shape[:2]) / scale).astype(int), shape):
         raise ValueError(f"Mesh UV size differs from annotation canvas: {segment}")
 
     def sample(pixel_yx):
-        coords = (pixel_yx * scale).T
+        coords = (pixel_yx * scale + pixel_center).T
         return np.stack([map_coordinates(axis, coords, order=1, prefilter=False, cval=-1)
                          for axis in axes], axis=-1)
 
-    coords = uv * scale
+    coords = uv * scale + pixel_center
     valid = np.isfinite(grid).all(axis=-1) & (grid >= 0).all(axis=-1)
     offsets = np.array([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
     keep = np.ones(len(uv), dtype=bool)
@@ -175,37 +225,43 @@ def surface(segment, pool):
     length = np.linalg.norm(normal, axis=-1)
     keep = np.isfinite(length) & (length > 1e-5)
     print(f"{segment} registered {int(keep.sum()):,} supervised pixels", flush=True)
-    return xyz[keep], normal[keep] / length[keep, None], positive[keep]
+    # Match the centers of factor³ box-averaged native CT voxels.
+    return (xyz[keep] - (factor - 1) / 2) / factor, normal[keep] / length[keep, None], positive[keep]
 
 
 def prepared_surfaces():
     folder = OUT / "annotations"
     folder.mkdir(exist_ok=True)
-    report = folder / "sources.json"
-    if report.is_file():
-        return json.loads(report.read_text())
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        for segment in SEGMENTS:
-            points, normals, labels = surface(segment, pool)
-            np.savez_compressed(folder / f"{segment}.npz", points=points, normals=normals, labels=labels)
-    atomic_json(report, SOURCES)
+    for segments, name in ((SEGMENTS, "native_indexed_sources.json"), (POOLED_SEGMENTS, "pooled_sources.json")):
+        report = folder / name
+        if report.is_file():
+            SOURCES.update(json.loads(report.read_text()))
+            continue
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            for segment in segments:
+                points, normals, labels = surface(segment, pool)
+                np.savez_compressed(folder / f"{segment}.npz", points=points, normals=normals, labels=labels)
+        atomic_json(report, SOURCES)
     return SOURCES
 
 
-def candidate_plan(shape):
+def candidate_plan(shape, pooled_shape):
     rng = np.random.default_rng(SEED)
     plan = {"train": [], "test": []}
     holdout = []
-    for segment in (TEST, *(s for s in SEGMENTS if s != TEST)):
+    for segment in (TEST, *(s for s in SEGMENTS if s != TEST), *POOLED_SEGMENTS):
+        pooled = segment in POOLED_SEGMENTS
+        volume_shape = pooled_shape if pooled else shape
         with np.load(OUT / "annotations" / f"{segment}.npz", allow_pickle=False) as cached:
             points, normals, labels = (cached[key] for key in ("points", "normals", "labels"))
         split = "test" if segment == TEST else "train"
-        candidates = groups(points, labels, rng, 48 if split == "test" else 96)
+        maximum = 24 if pooled else 48 if split == "test" else 96
+        candidates = groups(points, labels, rng, maximum)
         for low, indices in candidates:
             high = low + CONTEXT
-            if np.any(low < 0) or np.any(high > shape):
+            if np.any(low < 0) or np.any(high > volume_shape):
                 continue
-            if split == "train" and any(
+            if split == "train" and not pooled and any(
                 np.all(low < test_high) and np.all(test_low < high)
                 for test_low, test_high in holdout
             ):
@@ -214,7 +270,9 @@ def candidate_plan(shape):
                 holdout.append((low, high))
             plan[split].append((segment, low, points[indices] - low, normals[indices], labels[indices]))
         print(f"{segment} planned {sum(item[0] == segment for item in plan[split])} {split} cubes", flush=True)
-    if len(plan["test"]) < 8 or len(plan["train"]) < 32 or len({p[0] for p in plan["train"]}) < 2:
+    if (len(plan["test"]) < 8 or len(plan["train"]) < 32
+            or len({p[0] for p in plan["train"]}) < 2
+            or not any(p[0] in POOLED_SEGMENTS for p in plan["train"])):
         raise ValueError(f"Too few disjoint annotated boxes: {dict((k, len(v)) for k, v in plan.items())}")
     return plan
 
@@ -235,37 +293,71 @@ def groups(points, positive, rng, maximum):
     return [candidates[i] for i in rng.permutation(len(candidates))[:maximum]]
 
 
+def pooled_reader(reader):
+    # A 32³ output block is aligned with a 128³ native chunk. Cache the
+    # pooled blocks so context cubes can share them without inflating RAM.
+    @lru_cache(maxsize=1024)
+    def pooled_chunk(zyx):
+        return box_average(reader.chunk(zyx), 4)
+
+    def read(low):
+        first = low[::-1] // 32
+        if np.any(low % 32) or CONTEXT % 32:
+            raise ValueError("Pooled cube is not aligned to the cached CT grid")
+        output = np.empty((CONTEXT,) * 3, np.uint8)
+        for offset in product(range(CONTEXT // 32), repeat=3):
+            index = tuple(first + offset)
+            region = tuple(slice(c * 32, (c + 1) * 32) for c in offset)
+            output[region] = pooled_chunk(index)
+        return output
+
+    return read
+
+
 def build_cubes():
     path = OUT / "cubes"
     path.mkdir(exist_ok=True)
     if (path / "manifest.json").is_file():
         return json.loads((path / "manifest.json").read_text())
-    metadata = source_json(f"{S3}/{CT}/.zarray")
-    if metadata != PROFILE["metadata"]:
-        raise ValueError("Native PHerc0139 source changed")
-    reader = open_native_ct({"scan": "PHerc0139", "offline": False})
+    for source, profile in ((CT, PROFILE), (POOLED_CT, POOLED_PROFILE)):
+        if source_json(f"{S3}/{source}/.zarray") != profile["metadata"]:
+            raise ValueError(f"Native CT source changed: {source}")
+    readers = {scan: open_native_ct({"scan": scan, "offline": False})
+               for scan in (NATIVE_SCAN, POOLED_SCAN)}
     try:
-        SOURCES.update(prepared_surfaces())
-        plan = candidate_plan(reader.shape[::-1])
-        boxes = [low for split in plan.values() for _, low, *_ in split]
-        reader.prewarm((low, low + CONTEXT) for low in boxes)
+        prepared_surfaces()
+        native = readers[NATIVE_SCAN]
+        pooled = readers[POOLED_SCAN]
+        plan = candidate_plan(native.shape[::-1], pooled.shape[::-1] // 4)
+        read_pooled = pooled_reader(pooled)
+        for scan, reader, factor in ((NATIVE_SCAN, native, 1), (POOLED_SCAN, pooled, 4)):
+            boxes = [(low * factor, (low + CONTEXT) * factor) for items in plan.values()
+                     for segment, low, *_ in items if (segment in POOLED_SEGMENTS) == (factor == 4)]
+            reader.prewarm(boxes)
         manifest = {}
         for split, items in plan.items():
             manifest[split] = []
             for index, (segment, low, points, normals, labels) in enumerate(items):
+                is_pooled = segment in POOLED_SEGMENTS
+                factor = 4 if is_pooled else 1
                 name = f"{split}-{segment}-{index:04d}.npz"
-                ct = reader.read(low, low + CONTEXT)
-                # Validate and supervise the 96³ center common to all three models.
+                ct = read_pooled(low) if is_pooled else native.read(low, low + CONTEXT)
+                # Supervise the 96³ center common to the full comparison.
                 ink, sheet, weight = project(points - MARGIN, normals, labels, np.full(3, CUBE))
                 np.savez_compressed(path / name, ct=ct, ink=ink, sheet=sheet, weight=weight,
                                     points=points, normals=normals, labels=labels)
-                manifest[split].append(dict(file=name, segment=segment, low_xyz=low.tolist()))
+                manifest[split].append(dict(
+                    file=name, segment=segment, scan=POOLED_SCAN if is_pooled else NATIVE_SCAN,
+                    low_xyz=(low * factor).tolist(), high_xyz=((low + CONTEXT) * factor).tolist(),
+                    factor=factor, voxel_um=POOLED_PITCH if is_pooled else PITCH,
+                ))
             print(f"Saved {len(items)} {split} cubes", flush=True)
         manifest["sources"] = SOURCES
         atomic_json(path / "manifest.json", manifest)
         return manifest
     finally:
-        reader.close()
+        for reader in readers.values():
+            reader.close()
 
 
 def load_item(row, device, width):
@@ -339,12 +431,20 @@ def train_variant(name, initial, width, dataset, device, spacing):
     pos_weight = torch.tensor(12.0, device=device)
     for epoch in range(1, PILOT_EPOCHS + 1):
         model.train()
-        for i in rng.permutation(len(dataset["train"])):
-            ct, targets, points, normals, labels = load_item(dataset["train"][i], device, width)
+        groups = [np.array([i for i, row in enumerate(dataset["train"]) if row["scan"] == scan])
+                  for scan in (NATIVE_SCAN, POOLED_SCAN)]
+        groups = [indices for indices in groups if len(indices)]
+        draws = rng.permutation(np.concatenate([
+            rng.choice(indices, size=len(dataset["train"]) // len(groups), replace=True)
+            for indices in groups
+        ]))
+        for i in draws:
+            row = dataset["train"][i]
+            ct, targets, points, normals, labels = load_item(row, device, width)
             ink, sheet, weight = (target.to(device) for target in targets)
             optimizer.zero_grad(set_to_none=True)
             with mixed_precision(device):
-                outputs = model(ct, spacing)
+                outputs = model(ct, torch.tensor([row["voxel_um"]], device=device))
             core = core_logits(outputs, width)
             ink_loss = masked_loss(core["ink_logits"], ink, weight, pos_weight)
             loss = (ink_loss + masked_loss(core["sheet_logits"], sheet, weight)) / 2
@@ -377,7 +477,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--prepare-labels"]:
         prepared_surfaces()
         native = source_json(f"{S3}/{CT}/.zarray")
-        candidate_plan(np.array(native["shape"][::-1]))
+        pooled = source_json(f"{S3}/{POOLED_CT}/.zarray")
+        candidate_plan(np.array(native["shape"][::-1]), np.array(pooled["shape"][::-1]) // 4)
     elif len(sys.argv) == 1:
         main()
     else:

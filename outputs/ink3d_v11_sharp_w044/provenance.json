@@ -1,0 +1,26 @@
+{
+  "epochs": 10,
+  "draws_per_scroll": 256,
+  "seed": 39044,
+  "train_crops": {
+    "PHerc0139": 2413,
+    "PHerc1667": 1790,
+    "PHercParis4": 2560
+  },
+  "w044_crops": 48,
+  "development_crops": 121,
+  "manifest_sha256": "4c30d6eec44dbfbaddaa1c7c56e744fcf590921e89e4d1035cedd4d6da499057",
+  "organizer_sha256": "e041ca870dd2570f8a44d1dd26db1197b3f74121f62023bc774fbc9d40e51a59",
+  "source": "checkpoints/ink3d_v10_ablation/verified/last.pt",
+  "source_sha256": "f44840095fbb94515d1dd304b44ee1e6a5964b75a758a832e530e8988bcc90be",
+  "verified_negatives_sha256": "0f484d9d62d01bc4e4159e18ca377db9a4c861812c0b984b7340cbc2183d5c0b",
+  "pos_weight": 1.377,
+  "lr": 0.0003,
+  "weight_decay": 0.001,
+  "edge_band": 1.5,
+  "gradient_weight": 1.0,
+  "laplacian_weight": 0.5,
+  "gpu": "gfx1201",
+  "torch": "2.9.1+rocm6.4",
+  "hip": "6.4.43484-123eb5128"
+}

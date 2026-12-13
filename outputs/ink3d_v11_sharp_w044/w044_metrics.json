@@ -1,0 +1,228 @@
+{
+  "calibration": {
+    "logit_shift": 0.3796708881855011,
+    "balanced_prevalence": 0.4034737562666652,
+    "positive_fraction": 0.4034736909794447,
+    "annotated_centers": {
+      "PHercParis4": 2223468,
+      "PHerc0139": 1677992,
+      "PHerc1667": 1940495
+    },
+    "crops": 768
+  },
+  "1_view": {
+    "tta_views": 1,
+    "w044": {
+      "crops": 48,
+      "hann_overlap_voxels": 24,
+      "exact_voxel": {
+        "pixels": 291658,
+        "positive_pixels": 134309,
+        "prevalence": 0.46050168347859477,
+        "auroc": 0.5868508373650321,
+        "ap": 0.5305108277536461,
+        "dice_at_05": 0.5700703933747412,
+        "precision_at_05": 0.5134991585405154,
+        "recall_at_05": 0.6406495469402647,
+        "predicted_positive_fraction_at_05": 0.5745290717209883
+      },
+      "surface_slab": {
+        "pixels": 291658,
+        "positive_pixels": 134309,
+        "prevalence": 0.46050168347859477,
+        "auroc": 0.5855999293255922,
+        "ap": 0.5294078465469116,
+        "dice_at_05": 0.5823520823679517,
+        "precision_at_05": 0.5075208143169309,
+        "recall_at_05": 0.6830666597175171,
+        "predicted_positive_fraction_at_05": 0.619784130728456
+      },
+      "spill": {
+        "offsets_voxels": [
+          -6,
+          -4,
+          4,
+          6
+        ],
+        "mean_peak_probability": 0.5699455142021179,
+        "positive_fraction_at_05": 0.7430924212078118,
+        "ink_surface_pixels": 134309
+      },
+      "spill_all": {
+        "offsets_voxels": [
+          -6,
+          -5,
+          -4,
+          4,
+          5,
+          6
+        ],
+        "mean_peak_probability": 0.57025545835495,
+        "positive_fraction_at_05": 0.7441645757171894,
+        "ink_surface_pixels": 134309
+      },
+      "normal_width_at_05": {
+        "probes": 134309,
+        "predicted_ink_fraction": 0.6830666597175171,
+        "median_voxel_samples": 13.0,
+        "fraction_reaching_probe_boundary": 0.7690697826513484
+      }
+    },
+    "PHerc0814": {
+      "crops": 121,
+      "reviewed_voxels": {
+        "pixels": 3534593,
+        "positive_pixels": 1439706,
+        "prevalence": 0.40731874928740025,
+        "auroc": 0.634257353305938,
+        "ap": 0.5542454531999416,
+        "dice_at_05": 0.5436521901695017,
+        "precision_at_05": 0.49032084447861307,
+        "recall_at_05": 0.6100009307455828,
+        "predicted_positive_fraction_at_05": 0.5067392483377859
+      }
+    }
+  },
+  "4_view": {
+    "tta_views": 4,
+    "w044": {
+      "crops": 48,
+      "hann_overlap_voxels": 24,
+      "exact_voxel": {
+        "pixels": 291658,
+        "positive_pixels": 134309,
+        "prevalence": 0.46050168347859477,
+        "auroc": 0.5706323504240255,
+        "ap": 0.5280352466357006,
+        "dice_at_05": 0.590307624418935,
+        "precision_at_05": 0.4968430264208925,
+        "recall_at_05": 0.7270845587414098,
+        "predicted_positive_fraction_at_05": 0.6739023102400757
+      },
+      "surface_slab": {
+        "pixels": 291658,
+        "positive_pixels": 134309,
+        "prevalence": 0.46050168347859477,
+        "auroc": 0.5701870280736229,
+        "ap": 0.5287578290481592,
+        "dice_at_05": 0.603542372537483,
+        "precision_at_05": 0.4941199920271078,
+        "recall_at_05": 0.7752123833845833,
+        "predicted_positive_fraction_at_05": 0.7224694676641821
+      },
+      "spill": {
+        "offsets_voxels": [
+          -6,
+          -4,
+          4,
+          6
+        ],
+        "mean_peak_probability": 0.5849148631095886,
+        "positive_fraction_at_05": 0.8411945588158649,
+        "ink_surface_pixels": 134309
+      },
+      "spill_all": {
+        "offsets_voxels": [
+          -6,
+          -5,
+          -4,
+          4,
+          5,
+          6
+        ],
+        "mean_peak_probability": 0.5851263403892517,
+        "positive_fraction_at_05": 0.841581725722029,
+        "ink_surface_pixels": 134309
+      },
+      "normal_width_at_05": {
+        "probes": 134309,
+        "predicted_ink_fraction": 0.7752123833845833,
+        "median_voxel_samples": 13.0,
+        "fraction_reaching_probe_boundary": 0.7865978985381971
+      }
+    },
+    "PHerc0814": {
+      "crops": 121,
+      "reviewed_voxels": {
+        "pixels": 3534593,
+        "positive_pixels": 1439706,
+        "prevalence": 0.40731874928740025,
+        "auroc": 0.643853318505489,
+        "ap": 0.5482390026338653,
+        "dice_at_05": 0.560325229409508,
+        "precision_at_05": 0.4919357506217707,
+        "recall_at_05": 0.650800232825313,
+        "predicted_positive_fraction_at_05": 0.5388572319358975
+      }
+    }
+  },
+  "verified_v10_baseline": {
+    "calibration": {
+      "logit_shift": 0.4892578125,
+      "balanced_prevalence": 0.4034737562666652,
+      "positive_fraction": 0.40396793963089245,
+      "annotated_centers": {
+        "PHercParis4": 2223468,
+        "PHerc0139": 1677992,
+        "PHerc1667": 1940495
+      },
+      "crops": 768
+    },
+    "w044": {
+      "crops": 48,
+      "hann_overlap_voxels": 24,
+      "exact_voxel": {
+        "pixels": 291658,
+        "positive_pixels": 134309,
+        "prevalence": 0.46050168347859477,
+        "auroc": 0.566103824484476,
+        "ap": 0.519847711732094,
+        "dice_at_05": 0.5942069512976177,
+        "precision_at_05": 0.49837084262238857,
+        "recall_at_05": 0.7356766858512832,
+        "predicted_positive_fraction_at_05": 0.6797756276186493
+      },
+      "surface_slab": {
+        "pixels": 291658,
+        "positive_pixels": 134309,
+        "prevalence": 0.46050168347859477,
+        "auroc": 0.5656462362818487,
+        "ap": 0.5218713907676932,
+        "dice_at_05": 0.6094013816471019,
+        "precision_at_05": 0.4949309484076996,
+        "recall_at_05": 0.7927540224407895,
+        "predicted_positive_fraction_at_05": 0.7376070603240782
+      },
+      "spill": {
+        "offsets_voxels": [
+          -6,
+          -4,
+          4,
+          6
+        ],
+        "mean_peak_probability": 0.5880793929100037,
+        "positive_fraction_at_05": 0.834947769695255,
+        "ink_surface_pixels": 134309
+      },
+      "spill_all": {
+        "offsets_voxels": [
+          -6,
+          -5,
+          -4,
+          4,
+          5,
+          6
+        ],
+        "mean_peak_probability": 0.5883470177650452,
+        "positive_fraction_at_05": 0.8354391738453864,
+        "ink_surface_pixels": 134309
+      },
+      "normal_width_at_05": {
+        "probes": 134309,
+        "predicted_ink_fraction": 0.7927540224407895,
+        "median_voxel_samples": 12.0,
+        "fraction_reaching_probe_boundary": 0.6652046509006894
+      }
+    }
+  }
+}

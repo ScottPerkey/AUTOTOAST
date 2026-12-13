@@ -12,7 +12,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage as ndi
 from scipy.spatial import cKDTree
 
@@ -392,21 +392,82 @@ def render(paths):
             print(f"Rendered v10 {path}", flush=True)
 
 
-def render_surface_models(paths):
-    studio, organizer = models()
+def render_surface_models(paths, *, sharp_pair=False):
+    recipes = None
     for path in paths:
         pilot = path == EXPANSION.parent
+        offsets = (1,) if sharp_pair else (-1, 0, 1) if pilot else (0,)
+        jobs = [(f"studio_minus_n_d{d:+d}", d, -1, True) for d in offsets]
+        if pilot or sharp_pair:
+            jobs.append(("ink_9um_plus_n_d0", 0, 1, False))
+        missing = [job for job in jobs if not (path / f"{job[0]}.png").exists()]
+        if not missing:
+            continue
+        if recipes is None:
+            recipes = models()
         with np.load(path / "surface_input.npz") as data:
             stack, covered, support = (data[k] for k in ("stack", "covered", "support"))
-        jobs = [(f"studio_minus_n_d{d:+d}", studio, d, -1, True) for d in ((-1, 0, 1) if pilot else (0,))]
-        if pilot:
-            jobs.append(("ink_9um_plus_n_d0", organizer, 0, 1, False))
-        for name, recipe, d, sign, is_studio in jobs:
+        for name, d, sign, is_studio in missing:
             destination = path / f"{name}.png"
-            if not destination.exists():
-                prob = predict_map(stack, covered, recipe, d, sign, studio=is_studio)
-                save_image(destination, prob, support, probability=True)
-                print(f"Rendered {destination}", flush=True)
+            prob = predict_map(stack, covered, recipes[0 if is_studio else 1], d, sign, studio=is_studio)
+            save_image(destination, prob, support, probability=True)
+            print(f"Rendered {destination}", flush=True)
+
+
+def sharp_letter_check():
+    paths = [EXPANSION.parent]
+    for z in (2500, 7370):
+        path, = (OUTPUT / "top_fullres_strips").glob(f"*_z{z}")
+        paths.append(path)
+    render_surface_models(paths, sharp_pair=True)
+
+    side = 128
+    names = ("studio_minus_n_d+1.png", "ink_9um_plus_n_d0.png")
+    left, top, step = 88, 48, side + 12
+    canvas = Image.new("RGB", (left + 2 * step, top + 3 * step), "#22252b")
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default(size=13)
+    for column, name in enumerate(("Studio -n, d = +1", "ink_9um +n, d = 0")):
+        draw.text((left + column * step, 26), name, fill="white", font=font)
+    draw.text((12, 7), "PHerc0813  |  native UV  |  9.362 um/px", fill="white", font=font)
+    metadata = []
+    for row, (z, path) in enumerate(zip((6400, 2500, 7370), paths)):
+        support = np.asarray(Image.open(path / "support.png")) > 0
+        maps = [np.asarray(Image.open(path / name), dtype=np.float32) / 65535 for name in names]
+        coverage = ndi.uniform_filter(support.astype(np.float32), side, mode="constant")
+        count = np.maximum(coverage, 1e-6)
+        contrast = np.zeros_like(coverage)
+        local_support = np.maximum(ndi.gaussian_filter(support.astype(np.float32), 3), 1e-6)
+        for probability in maps:
+            background = ndi.gaussian_filter(probability * support, 3) / local_support
+            detail = (probability - background) * support
+            second = ndi.uniform_filter(detail**2, side, mode="constant") / count
+            contrast += np.sqrt(np.maximum(second, 0))
+        half = side // 2
+        interior = np.s_[half:support.shape[0]-half+1, half:support.shape[1]-half+1]
+        score = np.where(coverage[interior] >= 0.55, contrast[interior], -np.inf)
+        if not np.isfinite(score).any():
+            raise ValueError(f"No supported {side}-pixel window at Z={z}")
+        v, u = (int(i) for i in np.unravel_index(score.argmax(), score.shape))
+        cut = np.s_[v:v+side, u:u+side]
+        valid = support[cut]
+        y = top + row * step
+        draw.text((12, y + 54), f"Z {z:,}", fill="white", font=font)
+        panels = []
+        for column, (name, image) in enumerate(zip(names, maps)):
+            probability = image[cut]
+            low, high = map(float, np.percentile(probability[valid], (2, 98)))
+            gray = np.rint(255 * np.clip((probability - low) / max(high - low, 1e-6), 0, 1)).astype(np.uint8)
+            panel = np.repeat(gray[..., None], 3, axis=-1)
+            panel[~valid] = (34, 37, 43)
+            canvas.paste(Image.fromarray(panel), (left + column * step, y))
+            panels.append(dict(source=str((path / name).relative_to(OUTPUT)), display_probability=[low, high]))
+        metadata.append(dict(z=z, crop_vu=[[v, v + side], [u, u + side]],
+                             support_fraction=float(valid.mean()), panels=panels))
+    canvas.save(OUTPUT / "studio_sharp_letter_check.png")
+    atomic_json(OUTPUT / "studio_sharp_letter_check.json", dict(
+        pixel_scale=1, pitch_um=PITCH, contrast="Sum of masked high-pass probability RMS, Gaussian sigma 3 px",
+        minimum_support_fraction=0.55, display_percentiles=[2, 98], rows=metadata))
 
 
 def verify_outputs():
@@ -461,7 +522,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     stages = ("expansion", "wide-expansion", "prepare-pilot", "infer", "sweep",
               "pilot-volumetric", "pilot-surface", "strip-volumetric", "verify")
-    parser.add_argument("stage", choices=("all", *stages), default="all", nargs="?")
+    parser.add_argument("stage", choices=("all", *stages, "sharp-letter-check"), default="all", nargs="?")
     args = parser.parse_args()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     if args.stage == "all":
@@ -473,6 +534,8 @@ def main():
         (render if args.stage.endswith("volumetric") else render_surface_models)(paths)
     elif args.stage == "strip-volumetric":
         render(sorted(p.parent for p in (OUTPUT / "top_fullres_strips").glob("*/surface_input.npz")))
+    elif args.stage == "sharp-letter-check":
+        sharp_letter_check()
     else:
         {"expansion": expansion, "wide-expansion": wide_expansion, "prepare-pilot": prepare_pilot,
          "infer": infer, "sweep": sweep, "verify": verify_outputs}[args.stage]()

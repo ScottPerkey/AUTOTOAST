@@ -1,0 +1,102 @@
+{
+  "pixel_scale": 1,
+  "pitch_um": 9.362,
+  "contrast": "Sum of masked high-pass probability RMS, Gaussian sigma 3 px",
+  "minimum_support_fraction": 0.55,
+  "display_percentiles": [
+    2,
+    98
+  ],
+  "rows": [
+    {
+      "z": 6400,
+      "crop_vu": [
+        [
+          169,
+          297
+        ],
+        [
+          384,
+          512
+        ]
+      ],
+      "support_fraction": 0.73284912109375,
+      "panels": [
+        {
+          "source": "z6400_fullres/studio_minus_n_d+1.png",
+          "display_probability": [
+            0.14246006131172181,
+            0.18522744059562682
+          ]
+        },
+        {
+          "source": "z6400_fullres/ink_9um_plus_n_d0.png",
+          "display_probability": [
+            0.2674906551837921,
+            0.6408752536773681
+          ]
+        }
+      ]
+    },
+    {
+      "z": 2500,
+      "crop_vu": [
+        [
+          40,
+          168
+        ],
+        [
+          83,
+          211
+        ]
+      ],
+      "support_fraction": 0.55023193359375,
+      "panels": [
+        {
+          "source": "top_fullres_strips/rank02_z2500/studio_minus_n_d+1.png",
+          "display_probability": [
+            0.17777614951133727,
+            0.4434363305568695
+          ]
+        },
+        {
+          "source": "top_fullres_strips/rank02_z2500/ink_9um_plus_n_d0.png",
+          "display_probability": [
+            0.24885267674922942,
+            0.696679310798645
+          ]
+        }
+      ]
+    },
+    {
+      "z": 7370,
+      "crop_vu": [
+        [
+          19,
+          147
+        ],
+        [
+          76,
+          204
+        ]
+      ],
+      "support_fraction": 0.5506591796875,
+      "panels": [
+        {
+          "source": "top_fullres_strips/rank03_z7370/studio_minus_n_d+1.png",
+          "display_probability": [
+            0.16683970630168915,
+            0.8033524274826049
+          ]
+        },
+        {
+          "source": "top_fullres_strips/rank03_z7370/ink_9um_plus_n_d0.png",
+          "display_probability": [
+            0.2596691858768463,
+            0.60988356590271
+          ]
+        }
+      ]
+    }
+  ]
+}

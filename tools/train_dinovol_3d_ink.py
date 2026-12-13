@@ -153,7 +153,7 @@ def center_scores(backbone, decoder, dataset, rows, *, development=False, predic
 
 
 @torch.inference_mode()
-def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict):
+def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict, measure_width=False):
     margin = (WINDOW - CUBE - V8_OVERLAP) // 2
     support = (slice(margin, WINDOW - margin),) * 3
     origins = np.asarray([row["low_xyz"][::-1] for row in rows])
@@ -184,6 +184,23 @@ def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict):
         for key, depth in (("spill", (-6, -4, 4, 6)), ("spill_all", offsets)):
             peaks = normal_slab_logits(logits, points[ink], normals[ink], depth)
             samples[key].append(peaks.sigmoid().cpu().numpy())
+        if measure_width:
+            xyz, normal = points[ink], normals[ink]
+            extent = xyz.new_tensor(blended.shape[::-1]) - 1
+            fits = ((xyz - 8 * normal.abs() >= 0) & (xyz + 8 * normal.abs() <= extent)).all(dim=1)
+            profile = torch.stack([
+                normal_slab_logits(logits, xyz[fits], normal[fits], (offset,)).sigmoid()
+                for offset in range(-8, 9)
+            ], dim=1)
+            # Count contiguous calls around the strongest sample in the central slab.
+            peak = profile[:, 7:10].argmax(dim=1) + 7
+            column = torch.arange(17, device=profile.device)[None]
+            below = profile < 0.5
+            low = torch.where(below & (column <= peak[:, None]), column, -1).amax(dim=1)
+            high = torch.where(below & (column >= peak[:, None]), column, 17).amin(dim=1)
+            width = (high - low - 1).clamp_min(0)
+            samples["width"].append(width.cpu().numpy())
+            samples["width_censored"].append(((low == -1) | (high == 17)).cpu().numpy())
     data = {key: np.concatenate(values) for key, values in samples.items()}
     labels = data["labels"]
     if (len(labels), int(labels.sum())) != (291658, 134309):
@@ -195,6 +212,14 @@ def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict):
         scores = data[key]
         metrics[key] = dict(offsets_voxels=depth, mean_peak_probability=float(scores.mean()),
                             positive_fraction_at_05=float((scores >= .5).mean()), ink_surface_pixels=len(scores))
+    if measure_width:
+        width = data["width"]
+        called = width > 0
+        metrics["normal_width_at_05"] = dict(
+            probes=len(width), predicted_ink_fraction=float(called.mean()),
+            median_voxel_samples=float(np.median(width[called])) if called.any() else None,
+            fraction_reaching_probe_boundary=float(data["width_censored"][called].mean()) if called.any() else None,
+        )
     return metrics, (shape, data["uv"], labels, data["exact"], data["slab"])
 
 

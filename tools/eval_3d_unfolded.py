@@ -25,7 +25,10 @@ from tools.distill_3d_ink import (
     BLOCK_SIZE, CUBE, DATASET, PREVIOUS_DATASET, contrast_normalize, load_manifest, studio_probability,
     validation_block,
 )
-from tools.infer_3d_ink import CHECKPOINTS, load_checkpoint, predict_crop, predict_window
+from tools.infer_3d_ink import (
+    CHECKPOINTS, V8_OVERLAP, axis_weights, load_checkpoint,
+    predict_crop, predict_window,
+)
 from tools.train_3d_ink import normal_slab_logits
 
 SCAN = "PHerc0306B"
@@ -140,16 +143,58 @@ def reviewed_metrics(labels, scores):
                 predicted_positive_fraction_at_05=calls / total)
 
 
+def w044_prediction(model, ct, voxel_um, device, shift, tta):
+    ct = torch.from_numpy(ct).to(device)[None, None]
+    spacing = torch.tensor([voxel_um], device=device)
+    return predict_window(ct, model, spacing, ink_logit_shift=shift, tta=tta)["ink_logits"]
+
+
+def blended_w044_predictions(volumes, origins, stride, overlap):
+    """Blend overlapping prediction supports on the native ZYX grid."""
+    size = stride + overlap
+    band = axis_weights(overlap, size + overlap, size + 2 * overlap, fade=overlap)
+    weights = band[:, None, None] * band[None, :, None] * band[None, None, :]
+    for origin in origins:
+        weighted = np.zeros_like(weights)
+        coverage = np.zeros_like(weights)
+        for source, volume in zip(origins, volumes):
+            low = np.maximum(origin, source)
+            high = np.minimum(origin + size, source + size)
+            if np.any(low >= high):
+                continue
+            dst = tuple(slice(a, b) for a, b in zip(low - origin, high - origin))
+            src = tuple(slice(a, b) for a, b in zip(low - source, high - source))
+            weighted[dst] += volume[src] * weights[src]
+            coverage[dst] += weights[src]
+        if np.any(coverage <= 0):
+            raise RuntimeError("Uncovered voxel in w044 Hann blend")
+        yield weighted / coverage
+
+
 @torch.inference_mode()
 def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, tta=False):
     """Score the fixed v4 surface footprint with both the exact voxel and the v4 slab."""
-    from tools.prepare_3d_ink_v5 import HALO
+    from tools.prepare_3d_ink_v5 import HALO, WINDOW
 
     model.eval()
+    blend = model.input_channels == 18
+    margin = 0
+    if blend:
+        margin = (WINDOW - CUBE - V8_OVERLAP) // 2
+        support = (slice(margin, WINDOW - margin),) * 3
+        origins = np.asarray([row["low_xyz"][::-1] for row in rows])
+        if np.any((origins - origins[0]) % CUBE) or any(row["factor"] != 1 for row in rows):
+            raise ValueError("Expected frozen native w044 crops on the 96-voxel grid")
+        volumes = []
+        for row in rows:
+            with np.load(dataset / row["file"], allow_pickle=False) as crop:
+                logits = w044_prediction(model, crop["ct"], row["voxel_um"], device, shift, tta)
+            volumes.append(logits[0, 0][support].sigmoid().cpu().numpy())
+        blended = blended_w044_predictions(volumes, origins + margin, CUBE, V8_OVERLAP)
+
     samples = {name: [] for name in ("labels", "exact", "v4_slab", "spill", "uv")}
     for row in rows:
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
-            ct = torch.from_numpy(crop["ct"]).to(device)[None, None]
             points = torch.from_numpy(crop["points"]).to(device)
             normals = torch.from_numpy(crop["normals"]).to(device)
             inside = ((points >= HALO + 1) & (points <= HALO + CUBE - 2)).all(dim=1)
@@ -158,9 +203,11 @@ def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, t
                 samples["uv"].append(crop["uv"][mask])
                 shape = tuple(crop["uv_shape"])
             samples["labels"].append(crop["labels"][mask])
-        points, normals = points[inside], normals[inside]
-        spacing = torch.tensor([row["voxel_um"]], device=device)
-        logits = predict_window(ct, model, spacing, ink_logit_shift=shift, tta=tta)["ink_logits"]
+            if not blend:
+                logits = w044_prediction(model, crop["ct"], row["voxel_um"], device, shift, tta)
+        points, normals = points[inside] - margin, normals[inside]
+        if blend:
+            logits = torch.from_numpy(next(blended)).to(device)[None, None].logit(eps=1e-7)
         voxel = (points + 0.5).floor().long()
         x, y, z = voxel.T
         samples["exact"].append(logits[0, 0, z, y, x].sigmoid().cpu().numpy())
@@ -177,6 +224,8 @@ def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, t
                    adjacent_wrap_proxy=dict(offsets_voxels=[-6, -4, 4, 6], ink_surface_pixels=len(spill),
                                             mean_peak_probability=float(spill.mean()),
                                             positive_fraction_at_05=float((spill >= 0.5).mean())))
+    if blend:
+        metrics["hann_overlap_voxels"] = V8_OVERLAP
     images = (shape, np.concatenate(samples["uv"]), labels, exact, slab) if collect_image else None
     return metrics, images
 
@@ -211,10 +260,12 @@ def main_w044(args):
     device = torch.device(args.device)
     model, checkpoint = load_checkpoint(args.checkpoint, device)
     version = checkpoint["version"]
-    if version not in (5, 6, 7):
+    if version not in (5, 6, 7, 8):
         raise ValueError("Expected a reviewed checkpoint for w044")
+    if version == 8 and "calibration" not in checkpoint:
+        raise ValueError("The v8 holdout requires the training-only calibrated checkpoint")
     if args.dataset is None:
-        if version == 7:
+        if version in (7, 8):
             from tools.prepare_3d_ink_v7 import DATASET as V7_DATASET
             args.dataset = V7_DATASET
         elif version == 6:

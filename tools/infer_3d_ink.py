@@ -27,16 +27,17 @@ from tools.train_3d_ink import CHECKPOINTS, InkUNet3D, ct_features, mixed_precis
 MAX_SIDE_UM = 2420
 FADE = 16
 OVERLAP = 32
+V8_OVERLAP = 24
 HEADS = ("ink", "sheet")
 INFERENCE_WINDOWS = (CUBE, 128, 160)
 
 
-def axis_tiles(length, width):
-    """Return half-open tiles with exactly 32 voxels shared by neighbors."""
-    if width <= OVERLAP:
+def axis_tiles(length, width, overlap=OVERLAP):
+    """Return half-open tiles with the requested overlap between neighbors."""
+    if width <= overlap:
         raise ValueError("Tile width must exceed the overlap")
     tiles = []
-    for start in range(0, length, width - OVERLAP):
+    for start in range(0, length, width - overlap):
         stop = min(start + width, length)
         tiles.append((start, stop))
         if stop == length:
@@ -44,37 +45,37 @@ def axis_tiles(length, width):
     return tiles
 
 
-def axis_weights(start, stop, length):
+def axis_weights(start, stop, length, fade=FADE):
     # A half-sample shift keeps every included voxel strictly positive.
-    phase = (np.arange(FADE, dtype=np.float32) + 0.5) / FADE
+    phase = (np.arange(fade, dtype=np.float32) + 0.5) / fade
     ramp = 0.5 - 0.5 * np.cos(np.pi * phase)
     weights = np.ones(stop - start, dtype=np.float32)
     if start > 0:
-        weights[:FADE] *= ramp
+        weights[:fade] *= ramp
     if stop < length:
-        weights[-FADE:] *= ramp[::-1]
+        weights[-fade:] *= ramp[::-1]
     return weights
 
 
-def tile_plan(shape, width):
-    axes = [axis_tiles(n, width) for n in shape]
+def tile_plan(shape, width, *, overlap=OVERLAP, fade=FADE):
+    axes = [axis_tiles(n, width, overlap) for n in shape]
     for bounds in product(*axes):
         region = tuple(slice(start, stop) for start, stop in bounds)
-        z, y, x = (axis_weights(start, stop, length)
+        z, y, x = (axis_weights(start, stop, length, fade)
                    for (start, stop), length in zip(bounds, shape))
         yield region, z[:, None, None] * y[None, :, None] * x[None, None, :]
 
 
-def context_window(ct, core, window_size):
+def context_window(ct, core, window_size, core_size=CUBE):
     """Read a CT halo around the trained output core, padding at crop edges."""
-    halo = (window_size - CUBE) // 2
+    halo = (window_size - core_size) // 2
     context = tuple(slice(max(0, sl.start - halo), min(n, sl.stop + halo))
                     for sl, n in zip(core, ct.shape))
     pad, inner = [], []
     for center, full in zip(core, context):
         length = center.stop - center.start
-        extra_left = (CUBE - length) // 2
-        extra_right = CUBE - length - extra_left
+        extra_left = (core_size - length) // 2
+        extra_right = core_size - length - extra_left
         pad.append((extra_left + halo - (center.start - full.start),
                     extra_right + halo - (full.stop - center.stop)))
         inner.append(slice(extra_left + halo, extra_left + halo + length))
@@ -125,9 +126,12 @@ def sliding_windows(ct, model, device, voxel_um, *, window_size=CUBE,
     spacing = torch.tensor([voxel_um], device=device)
     direct = ct_normalization == "zscore" and ct.shape == (window_size,) * 3
     whole = (slice(None),) * 3
-    plan = ((whole, 1.0),) if direct else tile_plan(ct.shape, CUBE)
+    v8 = model.input_channels == 18
+    core_size = window_size if v8 else CUBE
+    overlap, fade = (V8_OVERLAP, V8_OVERLAP) if v8 else (OVERLAP, FADE)
+    plan = ((whole, 1.0),) if direct else tile_plan(ct.shape, core_size, overlap=overlap, fade=fade)
     for region, weight in plan:
-        window, inner = (ct, whole) if direct else context_window(ct, region, window_size)
+        window, inner = (ct, whole) if direct else context_window(ct, region, window_size, core_size)
         tensor = torch.from_numpy(window).to(device)[None, None]
         predictions = predict_window(tensor, model, spacing, normalization=ct_normalization,
                                      ink_logit_shift=ink_logit_shift, tta=tta)
@@ -148,12 +152,14 @@ def tiled_inference(reader, low, high, model, device, factor, pitch, destination
     tile_width = int(MAX_SIDE_UM // (pitch * factor))
     if tile_width < window_size:
         raise ValueError("The inference window exceeds the physical tile limit")
-    tiles = [axis_tiles(n, tile_width) for n in shape]
+    overlap = V8_OVERLAP if model.input_channels == 18 else OVERLAP
+    fade = V8_OVERLAP if overlap == V8_OVERLAP else FADE
+    tiles = [axis_tiles(n, tile_width, overlap) for n in shape]
     count = int(np.prod([len(axis) for axis in tiles]))
     heads = window_config.get("heads", HEADS)
     paths = [destination / f".{name}.f32" for name in (*heads, "coverage")]
     *volumes, coverage = (np.memmap(path, dtype=np.float32, mode="w+", shape=shape) for path in paths)
-    for index, (region, weight) in enumerate(tile_plan(shape, tile_width), 1):
+    for index, (region, weight) in enumerate(tile_plan(shape, tile_width, overlap=overlap, fade=fade), 1):
         start, stop = (np.array([getattr(sl, prop) for sl in region[::-1]])
                        for prop in ("start", "stop"))
         native_low = low + start * factor
@@ -190,16 +196,23 @@ def load_checkpoint(checkpoint, device):
     config = dict(state["model_config"])
     if state["version"] == 1:
         config["architecture"] = "residual"
-    elif state["version"] not in (2, 5, 6, 7):
+    elif state["version"] not in (2, 5, 6, 7, 8):
         raise ValueError("Unsupported volumetric ink checkpoint")
     if state.get("window_size", CUBE) not in INFERENCE_WINDOWS:
         raise ValueError("Unsupported checkpoint inference window")
-    model = InkUNet3D(**config).to(device)
-    if state["version"] in (5, 6, 7):
+    if state["version"] == 8:
+        from tools.train_3d_ink_v5 import NormalProfileInkUNet3D
+
+        model = NormalProfileInkUNet3D(**config).to(device)
+    else:
+        model = InkUNet3D(**config).to(device)
+    if state["version"] in (5, 6, 7, 8):
         if state["ct_normalization"] != "zscore" or state["window_size"] != 128:
             raise ValueError("Unsupported reviewed checkpoint normalization or inference window")
         if state["version"] == 6 and model.input_channels != 3:
             raise ValueError("The v6 checkpoint must use three CT channels")
+        if state["version"] == 8 and model.input_channels != 18:
+            raise ValueError("The v8 checkpoint must use 18 normal-profile features")
         model.to(memory_format=torch.channels_last_3d)
     model.load_state_dict(state["model"])
     return model.eval(), state
@@ -235,14 +248,16 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
                 raise RuntimeError("Offline CT reader downloaded chunks")
         finally:
             reader.close()
+        v8 = state["version"] == 8
         metadata = dict(axes="ZYX", scan=scan, low_xyz=low.tolist(), high_xyz=high.tolist(),
                         first_center_xyz=(low + (factor - 1) / 2).tolist(),
                         native_grid_step=factor, voxel_um=round(pitch * factor, 6),
                         checkpoint=str(checkpoint.resolve()), epoch=state["epoch"],
                         manifest_sha256=state["manifest_sha256"], offline=True,
-                        max_tile_side_um=MAX_SIDE_UM, tile_ranges_zyx=tiles, overlap_voxels=OVERLAP,
-                        **window_config, output_core_size=CUBE,
-                        hann_fade_voxels=FADE, min_tile_weight=coverage)
+                        max_tile_side_um=MAX_SIDE_UM, tile_ranges_zyx=tiles,
+                        overlap_voxels=V8_OVERLAP if v8 else OVERLAP,
+                        **window_config, output_core_size=window_config["window_size"] if v8 else CUBE,
+                        hann_fade_voxels=V8_OVERLAP if v8 else FADE, min_tile_weight=coverage)
         for name, volume in zip(window_config["heads"], volumes):
             path = destination / f"{name}_probability_3d.tif"
             mapped = tifffile.memmap(path, shape=volume.shape, dtype=np.float32,

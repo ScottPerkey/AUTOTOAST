@@ -65,7 +65,8 @@ def gaussian_blur(ct, sigma):
 
 def ct_features(ct, input_channels, normalization="zscore"):
     ct = normalize_ct(ct, normalization)
-    if input_channels == 1:
+    # The v8 model computes its learned U-Net input from this single CT channel.
+    if input_channels in (1, 18):
         return ct
     padded = F.pad(ct, (1, 1, 1, 1, 1, 1), mode="replicate")
     dz = (padded[:, :, 2:, 1:-1, 1:-1] - padded[:, :, :-2, 1:-1, 1:-1]) * 0.5
@@ -186,14 +187,15 @@ class InkUNet3D(nn.Module):
         self.spacing = nn.Sequential(nn.Linear(1, embedding), nn.SiLU(),
                                      nn.Linear(embedding, embedding), nn.SiLU())
         channels = [width * scale for scale in ((1, 2, 3, 4) if deep else (1, 2, 4, 8))]
-        if input_stride not in ((1, 2, 4) if deep else (1, 2)):
+        if input_stride not in ((1, 2, 4) if deep or input_channels == 18 else (1, 2)):
             raise ValueError("Unsupported input stride")
-        if input_channels not in (1, 3):
-            raise ValueError("Expected single-channel CT or three-channel CT features")
+        if input_channels not in (1, 3, 18):
+            raise ValueError("Expected 1, 3 or 18 input channels")
         self.input_stride = input_stride
         self.input_channels = input_channels
-        self.stem = nn.Conv3d(input_channels * input_stride**3, width, 1 if deep else 3,
-                              padding=0 if deep else 1)
+        stem_size = 1 if deep or input_channels == 18 else 3
+        self.stem = nn.Conv3d(input_channels * input_stride**3, width, stem_size,
+                              padding=stem_size // 2)
         if deep:
             self.encoder = nn.ModuleList(BottleneckFiLM(c, c, embedding) for c in channels)
             self.encoder_refine = nn.ModuleList(BottleneckFiLM(c, c, embedding) for c in channels)
@@ -498,13 +500,14 @@ def main():
     from tools.prepare_3d_ink_v6 import DATASET as V6_DATASET
     from tools.prepare_3d_ink_v7 import DATASET as V7_DATASET
     from tools.train_3d_ink_v5 import (
-        CHECKPOINTS as V5_CHECKPOINTS, V6_CHECKPOINTS, V7_CHECKPOINTS, export_calibrated, run,
+        CHECKPOINTS as V5_CHECKPOINTS, V6_CHECKPOINTS, V7_CHECKPOINTS, V8_CHECKPOINTS, export_calibrated, run,
     )
 
     parser.add_argument("--dataset", type=Path)
     version = parser.add_mutually_exclusive_group()
     version.add_argument("--v6", action="store_true", help="Train with structural CT channels and inter-wrap negatives")
     version.add_argument("--v7", action="store_true", help="Train a deeper ResUNet on dense reviewed sheet bands")
+    version.add_argument("--v8", action="store_true", help="Train on v7 crops with structure-tensor normal profiles")
     parser.add_argument("--variant", choices=("reviewed", "reviewed+studio"), default="reviewed")
     parser.add_argument("--export-calibrated", action="store_true",
                         help="Export a completed reviewed checkpoint with the training-only operating point")
@@ -526,29 +529,29 @@ def main():
         not args.export_calibrated or not 0 < args.max_training_spill < 1
     ):
         parser.error("--max-training-spill requires --export-calibrated and a fraction between 0 and 1")
-    if (args.v6 or args.v7) and args.legacy_v3:
+    if (args.v6 or args.v7 or args.v8) and args.legacy_v3:
         parser.error("Reviewed and legacy-v3 formats are mutually exclusive")
-    default_dataset = V7_DATASET if args.v7 else V6_DATASET if args.v6 else REVIEWED_DATASET
+    default_dataset = V7_DATASET if args.v7 or args.v8 else V6_DATASET if args.v6 else REVIEWED_DATASET
     args.dataset = args.dataset or default_dataset
     args.legacy_v3 = args.legacy_v3 or args.dataset.resolve() == DATASET
     args.v6 = args.v6 or args.dataset.resolve() == V6_DATASET
-    args.v7 = args.v7 or args.dataset.resolve() == V7_DATASET
-    if (args.v6 and args.v7) or ((args.v6 or args.v7) and args.legacy_v3):
+    args.v7 = args.v7 or (not args.v8 and args.dataset.resolve() == V7_DATASET)
+    if sum((args.v6, args.v7, args.v8, args.legacy_v3)) > 1:
         parser.error("Selected dataset and training format are incompatible")
     if args.max_training_spill is not None and not args.v6:
         parser.error("--max-training-spill requires a v6 dataset")
     if args.legacy_v3 and args.dataset == REVIEWED_DATASET:
         args.dataset = DATASET
     args.dataset = args.dataset.resolve()
-    args.version = 7 if args.v7 else 6 if args.v6 else 5
-    checkpoints = {5: V5_CHECKPOINTS, 6: V6_CHECKPOINTS, 7: V7_CHECKPOINTS}[args.version]
+    args.version = 8 if args.v8 else 7 if args.v7 else 6 if args.v6 else 5
+    checkpoints = {5: V5_CHECKPOINTS, 6: V6_CHECKPOINTS, 7: V7_CHECKPOINTS, 8: V8_CHECKPOINTS}[args.version]
     if args.legacy_v3:
         checkpoints = CHECKPOINTS
     args.output = args.output or (checkpoints / "smoke" if args.smoke else checkpoints)
     if args.epochs is None:
-        args.epochs = 1 if args.smoke else {5: 15, 6: 18, 7: 20}[args.version]
+        args.epochs = 1 if args.smoke else {5: 15, 6: 18, 7: 20, 8: 20}[args.version]
     if args.width is None:
-        args.width = 48 if args.v7 else 8
+        args.width = 48 if args.v7 else 16 if args.v8 else 8
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / ".train.lock").open("a") as lock:
         try:

@@ -8,6 +8,7 @@ import random
 
 import numpy as np
 import torch
+from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
@@ -15,23 +16,127 @@ from pipeline.profiles import ROOT
 from tools.prepare_3d_ink_v5 import WINDOW, validate_rows
 from tools.train_3d_ink import (
     InkUNet3D, WEIGHT_DECAY, atomic_checkpoint, balanced_sampler, calibrated_pos_weight,
-    ct_features, masked_loss, mixed_precision, normal_slab_logits, normalize_ct,
+    ct_features, gaussian_kernel, masked_loss, mixed_precision, normal_slab_logits, normalize_ct,
 )
 
 CHECKPOINTS = ROOT / "checkpoints/ink3d_v5"
 V6_CHECKPOINTS = ROOT / "checkpoints/ink3d_v6"
 V7_CHECKPOINTS = ROOT / "checkpoints/ink3d_v7"
+V8_CHECKPOINTS = ROOT / "checkpoints/ink3d_v8"
 AUX_WEIGHT = 0.25
 NORMAL_OFFSETS = (-1.5, -1, -0.5, 0, 0.5, 1, 1.5)
+
+
+def principal_normal(tensor):
+    """Solve six symmetric 3×3 entries in XYZ order without per-voxel LAPACK calls."""
+    xx, yy, zz, xy, xz, yz = tensor.unbind(dim=1)
+    mean = (xx + yy + zz) / 3
+    a, b, c = xx - mean, yy - mean, zz - mean
+    variance = (a.square() + b.square() + c.square()
+                + 2 * (xy.square() + xz.square() + yz.square())) / 6
+    scale = variance.clamp_min(1e-30).sqrt()
+    a, b, c, d, e, f = (v / scale for v in (a, b, c, xy, xz, yz))
+    determinant = a * (b * c - f.square()) - d * (d * c - e * f) + e * (d * f - b * e)
+    cosine = 0.5 * determinant
+    angle = cosine.clamp(-1 + 1e-7, 1 - 1e-7).acos() / 3
+    top = 2 * angle.cos()
+    # Trace zero gives lambda_mid = -lambda_max - lambda_min.
+    gap = 2 * top + 2 * (angle + 2 * np.pi / 3).cos()
+    # Handle repeated roots explicitly and keep derivatives finite at the endpoints.
+    repeated_top = cosine <= -1 + 1e-7
+    repeated_bottom = cosine >= 1 - 1e-7
+    top = torch.where(repeated_top, 1.0, torch.where(repeated_bottom, 2.0, top))
+    gap = torch.where(repeated_top, 0.0, torch.where(repeated_bottom, 3.0, gap))
+    sheetness = (scale * gap / (mean + scale * top + 1e-8)).clamp(0, 1)
+    sheetness = sheetness.masked_fill(variance <= 1e-30, 0)
+
+    a, b, c = a - top, b - top, c - top
+    # Columns of the adjugate lie in the null space of T - lambda_max I.
+    u, v, w = e * f - d * c, d * f - b * e, d * e - a * f
+    candidates = torch.stack((b * c - f.square(), u, v, u, a * c - e.square(),
+                              w, v, w, a * b - d.square()), dim=-1)
+    candidates = candidates.unflatten(-1, (3, 3))
+    strongest = candidates.square().sum(dim=-1).argmax(dim=-1)
+    index = strongest[..., None, None].expand(*strongest.shape, 1, 3)
+    normal = candidates.gather(-2, index).squeeze(-2)
+    normal = F.normalize(normal, dim=-1, eps=1e-12)
+    dominant = normal.gather(-1, normal.abs().argmax(dim=-1, keepdim=True))
+    normal = torch.where(dominant < 0, -normal, normal)
+    undefined = repeated_top | (sheetness <= 1e-6)
+    axis = normal.new_tensor((1.0, 0.0, 0.0))
+    return torch.where(undefined[..., None], axis, normal), sheetness, undefined
+
+
+class StructureTensorNormalProfile3D(nn.Module):
+    """Compute scalar normal-profile channels from one z-scored CT channel."""
+
+    @staticmethod
+    def smooth(volume, sigma):
+        kernel = gaussian_kernel(sigma, volume.device)
+        radius = kernel.numel() // 2
+        # Run independent 1-D filters over the batch, tensor components and lines.
+        for axis in (-3, -2, -1):
+            lines = volume.movedim(axis, -1)
+            flat = lines.reshape(-1, 1, lines.shape[-1])
+            flat = F.conv1d(F.pad(flat, (radius, radius), mode="replicate"), kernel[None, None])
+            volume = flat.reshape(lines.shape).movedim(-1, axis)
+        return volume
+
+    def normal_and_sheetness(self, ct):
+        smooth = self.smooth(ct, 1.0)
+        padded = F.pad(smooth, (1, 1, 1, 1, 1, 1), mode="replicate")
+        x = 0.5 * (padded[:, :, 1:-1, 1:-1, 2:] - padded[:, :, 1:-1, 1:-1, :-2])
+        y = 0.5 * (padded[:, :, 1:-1, 2:, 1:-1] - padded[:, :, 1:-1, :-2, 1:-1])
+        z = 0.5 * (padded[:, :, 2:, 1:-1, 1:-1] - padded[:, :, :-2, 1:-1, 1:-1])
+        tensor = self.smooth(torch.cat((x.square(), y.square(), z.square(), x * y, x * z, y * z), dim=1), 2.0)
+        return principal_normal(tensor)
+
+    @staticmethod
+    def sample_pairs(ct, normal):
+        batch, _, depth, height, width = ct.shape
+        # align_corners=False maps integer XYZ positions to voxel centers, including singleton axes.
+        extent = ct.new_tensor((width, height, depth))
+        coords = torch.meshgrid(*(torch.arange(n, device=ct.device, dtype=ct.dtype)
+                                  for n in (depth, height, width)), indexing="ij")
+        center = (torch.stack(coords[::-1], dim=-1) + 0.5) * (2 / extent) - 1
+        direction = normal * (2 / extent)
+        symmetric, antisymmetric = [], []
+        for start in (0.5, 2.5, 4.5, 6.5):
+            offsets = ct.new_tensor((start, start + 1, -start, -start - 1))
+            grid = center + offsets[:, None, None, None, None] * direction[:, None]
+            values = F.grid_sample(ct, grid.reshape(batch, 4 * depth, height, width, 3),
+                                   mode="bilinear", padding_mode="border", align_corners=False)
+            plus, minus = values.reshape(batch, 4, depth, height, width).chunk(2, dim=1)
+            symmetric.append(0.5 * (plus + minus))
+            antisymmetric.append((plus - minus).abs())
+        return symmetric, antisymmetric
+
+    def forward(self, ct):
+        with torch.autocast(device_type=ct.device.type, enabled=False):
+            ct = ct.float()
+            normal, sheetness, undefined = self.normal_and_sheetness(ct)
+            # An isotropic tensor has no preferred line. Use the center intensity there.
+            normal = normal.masked_fill(undefined[..., None], 0)
+            symmetric, antisymmetric = self.sample_pairs(ct, normal)
+            return torch.cat((ct, sheetness[:, None], *symmetric, *antisymmetric), dim=1)
+
+
+class NormalProfileInkUNet3D(InkUNet3D):
+    def __init__(self, **config):
+        super().__init__(**config)
+        self.normal_profile = StructureTensorNormalProfile3D()
+
+    def forward(self, ct, voxel_um):
+        return super().forward(self.normal_profile(ct), voxel_um)
 
 
 def read_manifest(directory, variant, *, version=5):
     path = directory / "manifest.json"
     data = path.read_bytes()
     manifest = json.loads(data)
-    if version in (6, 7) and variant != "reviewed":
+    if version in (6, 7, 8) and variant != "reviewed":
         raise ValueError(f"The strict v{version} holdout accepts only reviewed training sources")
-    if version == 7:
+    if version in (7, 8):
         from tools.prepare_3d_ink_v7 import validate_v7
 
         validate_v7(manifest)
@@ -182,7 +287,7 @@ def export_calibrated(dataset, output, variant, device, *, version=5, max_spill=
         scan = row["scan"]
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
             ct = ct_features(torch.from_numpy(crop["ct"]).to(device)[None, None], model.input_channels)
-            if version == 7:
+            if version in (7, 8):
                 selection = crop["center_indices"]
                 positive_count = row["center_positive"]
                 annotated_count = row["centers"]
@@ -248,7 +353,7 @@ def run(args):
     device = torch.device(args.device)
     if device.type == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         raise RuntimeError("GPU training requires bfloat16 support")
-    width_multiple = 8 if version == 7 else 4
+    width_multiple = 8 if version in (7, 8) else 4
     if (args.batch_size != 1 or args.width < width_multiple or args.width % width_multiple
             or args.workers < 0 or args.epochs < 1):
         raise ValueError(f"Use batch size 1, positive epochs, width divisible by {width_multiple} "
@@ -259,11 +364,13 @@ def run(args):
     test = [row for row in rows if row["split"] == "test"]
     positives = sum(row["pos_supervised"] for row in train)
     negatives = sum(row["neg_supervised"] for row in train)
-    weight = calibrated_pos_weight(positives, negatives, maximum=3.0 if version == 7 else 4.0)
+    weight = calibrated_pos_weight(positives, negatives, maximum=3.0 if version in (7, 8) else 4.0)
     pos_weight = torch.tensor(weight, device=device)
     shift = float(np.log(weight))
     scroll_counts = Counter(row["scan"] for row in train)
-    if version == 7:
+    if version == 8:
+        default_draws = 256 * len(scroll_counts)
+    elif version == 7:
         # Enough balanced draws to visit every stored crop over the planned run.
         default_draws = len(scroll_counts) * max(256, ceil(max(scroll_counts.values()) / args.epochs))
     else:
@@ -274,24 +381,27 @@ def run(args):
     if draws < 1:
         raise ValueError("Draws per epoch must be positive")
 
-    # Packing 2³ voxels into channels preserves their values and produces one
-    # logit per native voxel while the U-Net processes a 64³ feature grid.
+    # Pack spatial blocks into channels for a coarser feature grid while
+    # keeping one output logit per native voxel.
     config = dict(width=args.width, architecture="se_aspp", input_stride=2, predict_sheet=False)
     if version == 6:
         config["input_channels"] = 3
     elif version == 7:
         config.update(architecture="deep_residual", input_stride=4)
-    aux_weight = 0.0 if version == 7 else AUX_WEIGHT
+    elif version == 8:
+        config.update(input_stride=4, input_channels=18)
+    aux_weight = 0.0 if version in (7, 8) else AUX_WEIGHT
     recipe = dict(variant=args.variant, seed=args.seed, weight_decay=WEIGHT_DECAY,
                   draws_per_epoch=draws, normal_aux_weight=aux_weight, planned_epochs=args.epochs,
                   ink_pos_weight=weight, pos_supervised=positives, neg_supervised=negatives,
                   scroll_sampling={scan: 1 / len({row["scan"] for row in train})
                                    for scan in sorted({row["scan"] for row in train})},
                   optimizer="AdamW", initial_lr=3e-4, schedule="cosine", smoke=args.smoke)
-    if version == 7:
+    if version in (7, 8):
         recipe.update(sampling="balanced_shuffled_cycles", initialization="random")
     torch.manual_seed(args.seed)
-    model = InkUNet3D(**config).to(device=device, memory_format=torch.channels_last_3d)
+    model_class = NormalProfileInkUNet3D if version == 8 else InkUNet3D
+    model = model_class(**config).to(device=device, memory_format=torch.channels_last_3d)
     optimizer = torch.optim.AdamW(model.parameters(), lr=recipe["initial_lr"], weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     path = args.output / "last.pt"
@@ -325,7 +435,7 @@ def run(args):
         seed = args.seed + epoch
         random.seed(seed)
         torch.manual_seed(seed)
-        if version == 7:
+        if version in (7, 8):
             sampler = balanced_epoch_indices(train, args.seed, epoch, draws)
         else:
             sampler = balanced_sampler(train, torch.Generator().manual_seed(seed), draws=draws)
@@ -346,6 +456,8 @@ def run(args):
             tensor = scanner_augmentation(normalize_ct(ct[None, None]))
             if version == 6:
                 tensor = ct_features(tensor, model.input_channels)
+            elif version == 8:
+                tensor = normalize_ct(tensor)
             spacing = torch.tensor([spacing], device=device)
             optimizer.zero_grad(set_to_none=True)
             with mixed_precision(device):
@@ -363,7 +475,7 @@ def run(args):
         mean, predicted = totals.tolist()
         metrics = dict(epoch=epoch, lr=lr, train_loss=mean / draws, train_cubes_by_scroll=dict(sampled),
                        train_pred_positive_fraction_at_05=predicted / count)
-        if version != 7 or args.smoke:
+        if version not in (7, 8) or args.smoke:
             holdout, _ = evaluate_w044(model, args.dataset, test if not args.smoke else test[:4], device, shift)
             metrics["holdout"] = holdout
         state = dict(version=version, epoch=epoch, model=model.state_dict(), model_config=config,
@@ -374,7 +486,6 @@ def run(args):
         with metrics_path.open("a") as stream:
             stream.write(json.dumps(metrics, allow_nan=False) + "\n")
         print(json.dumps(metrics, allow_nan=False), flush=True)
-
 
     if not args.smoke:
         export_calibrated(args.dataset, args.output, args.variant, device, version=version)

@@ -125,12 +125,12 @@ class TrainingCrops(Dataset):
 
 
 @torch.inference_mode()
-def center_scores(backbone, decoder, dataset, rows, *, development=False):
+def center_scores(backbone, decoder, dataset, rows, *, development=False, predict_crop=predict):
     by_scroll, labels = defaultdict(list), []
     positive, counts = Counter(), Counter()
     for i, row in enumerate(rows):
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
-            logits = predict(backbone, decoder, torch.from_numpy(crop["ct"]).cuda()[None, None])
+            logits = predict_crop(backbone, decoder, torch.from_numpy(crop["ct"]).cuda()[None, None])
             if development:
                 indices = crop["supervised_indices"]
                 labels.append(crop["ink_target"])
@@ -153,7 +153,7 @@ def center_scores(backbone, decoder, dataset, rows, *, development=False):
 
 
 @torch.inference_mode()
-def evaluate(backbone, decoder, dataset, rows, shift):
+def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict):
     margin = (WINDOW - CUBE - V8_OVERLAP) // 2
     support = (slice(margin, WINDOW - margin),) * 3
     origins = np.asarray([row["low_xyz"][::-1] for row in rows])
@@ -162,7 +162,7 @@ def evaluate(backbone, decoder, dataset, rows, shift):
     volumes = []
     for row in rows:
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
-            logits = predict(backbone, decoder, torch.from_numpy(crop["ct"]).cuda()[None, None])
+            logits = predict_crop(backbone, decoder, torch.from_numpy(crop["ct"]).cuda()[None, None])
             volumes.append((logits[0, 0][support] - shift).sigmoid().cpu().numpy())
     samples = defaultdict(list)
     for row, blended in zip(rows, blended_w044_predictions(volumes, origins + margin, CUBE, V8_OVERLAP)):

@@ -144,12 +144,14 @@ def nonempty_mask_tiles(mask, metadata, depth):
     return sorted(key for key, digest in hashes.items() if digest != empty)
 
 
-def labelled_pixels(segment, pool):
+def labelled_pixels(segment, pool, *, pack=None, validation=False, max_tiles=None):
     factor = 4 if segment in POOLED_SEGMENTS else 1
     corpus, depth, stack = (
         ("aligned-scrollprizeorg-21slices", 10, 21) if factor == 4
         else ("native9-scrollprizeorg-21slices", 14, 28)
     )
+    if pack is not None:
+        corpus, depth, stack = pack, 10, 21
     prefix = f"{LABELS}/{corpus}/{segment}/{segment}"
     mask = f"{prefix}_supervision_mask.zarr"
     ink = f"{prefix}_inklabels.zarr"
@@ -158,7 +160,7 @@ def labelled_pixels(segment, pool):
     if (masks["shape"] != labels["shape"] or masks["chunks"] != [stack, 128, 128]
             or labels["chunks"] != masks["chunks"]):
         raise ValueError(f"Unexpected published annotation grid for {segment}")
-    if factor == 4:
+    if factor == 4 or pack is not None:
         tiles = nonempty_mask_tiles(mask, masks, depth)
     else:
         # The native release has a supervision pyramid. Visit candidate
@@ -175,6 +177,15 @@ def labelled_pixels(segment, pool):
             if 0 <= y + dy < full_grid[0] and 0 <= x + dx < full_grid[1]
         })
 
+    veto = f"{prefix}_validation_mask.zarr/0"
+    if validation:
+        veto_metadata = source_json(f"{veto}/.zarray")
+        if veto_metadata["shape"] != masks["shape"] or veto_metadata["chunks"] != masks["chunks"]:
+            raise ValueError(f"Validation mask differs from supervision grid: {segment}")
+    if max_tiles is not None and len(tiles) > max_tiles:
+        indices = np.random.default_rng(SEED).choice(len(tiles), max_tiles, replace=False)
+        tiles = [tiles[i] for i in indices]
+
     def read(tile):
         y, x = tile
         supervised = zarr_plane_chunk(f"{mask}/0", masks, y, x, depth)
@@ -183,8 +194,11 @@ def labelled_pixels(segment, pool):
         positive = zarr_plane_chunk(f"{ink}/0", labels, y, x, depth)
         # The aligned pack uses unit-valued masks. Native labels retain
         # their image encoding, with reviewed supervision at 128 or above.
-        threshold = 1 if factor == 4 else 128
-        local = np.argwhere(supervised >= threshold)
+        threshold = 1 if factor == 4 or pack is not None else 128
+        keep = supervised >= threshold
+        if validation:
+            keep &= zarr_plane_chunk(veto, veto_metadata, y, x, depth) == 0
+        local = np.argwhere(keep)
         indices = tuple(local.T)
         if not np.isin(positive[indices], (0, 1, 255)).all():
             raise ValueError(f"Expected binary reviewed labels: {segment}")
@@ -197,7 +211,7 @@ def labelled_pixels(segment, pool):
     return uv, positive, masks["shape"][1:]
 
 
-def surface(segment, pool):
+def surface(segment, pool, *, with_uv=False):
     pooled = segment in POOLED_SEGMENTS
     factor = 4 if pooled else 1
     scan, slug, volume = (
@@ -216,14 +230,18 @@ def surface(segment, pool):
                 or attrs["annotation_center_channel"] != 10
                 or not np.allclose(attrs["output_resolution_um_zyx"], POOLED_PITCH, rtol=0, atol=1e-6)):
             raise ValueError(f"Pooled label source differs from the native CT mesh: {segment}")
+    annotations = labelled_pixels(segment, pool)
+    return register_surface(segment, pool, base, factor, annotations, with_uv=with_uv)
+
+
+def register_surface(segment, pool, base, factor, annotations, *, with_uv=False):
     meta = source_json(f"{base}/meta.json")
     axes = list(pool.map(lambda axis: tifffile.imread(io.BytesIO(fetch(f"{base}/{axis}.tif"))), "xyz"))
-    uv, positive, shape = labelled_pixels(segment, pool)
-    grid = np.stack(axes, axis=-1)
+    uv, positive, shape = annotations
     mesh_scale = np.array(meta["scale"][::-1])
     scale = mesh_scale * factor
     pixel_center = mesh_scale * (factor - 1) / 2
-    if not np.array_equal(np.rint(np.array(grid.shape[:2]) / scale).astype(int), shape):
+    if not np.array_equal(np.rint(np.array(axes[0].shape) / scale).astype(int), shape):
         raise ValueError(f"Mesh UV size differs from annotation canvas: {segment}")
 
     def sample(pixel_yx):
@@ -232,11 +250,11 @@ def surface(segment, pool):
                          for axis in axes], axis=-1)
 
     coords = uv * scale + pixel_center
-    valid = np.isfinite(grid).all(axis=-1) & (grid >= 0).all(axis=-1)
+    valid = np.logical_and.reduce([(np.isfinite(axis) & (axis >= 0)) for axis in axes]).astype(np.float32)
     offsets = np.array([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
     keep = np.ones(len(uv), dtype=bool)
     for off in offsets:
-        keep &= map_coordinates(valid.astype(np.float32), (coords + off * scale).T,
+        keep &= map_coordinates(valid, (coords + off * scale).T,
                                 order=1, prefilter=False) >= 0.9999
     uv, positive = uv[keep], positive[keep]
     xyz = sample(uv)
@@ -247,7 +265,8 @@ def surface(segment, pool):
     keep = np.isfinite(length) & (length > 1e-5)
     print(f"{segment} registered {int(keep.sum()):,} supervised pixels", flush=True)
     # Match the centers of factor³ box-averaged native CT voxels.
-    return (xyz[keep] - (factor - 1) / 2) / factor, normal[keep] / length[keep, None], positive[keep]
+    result = ((xyz[keep] - (factor - 1) / 2) / factor, normal[keep] / length[keep, None], positive[keep])
+    return (*result, uv[keep], shape) if with_uv else result
 
 
 def prepared_surfaces():

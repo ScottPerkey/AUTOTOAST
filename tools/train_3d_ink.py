@@ -29,8 +29,35 @@ from tools.distill_3d_ink import CUBE, DATASET, TRAINING_ROOTS, load_manifest
 
 CHECKPOINTS = ROOT / "checkpoints/ink3d_distilled_v3"
 WEIGHT_DECAY = 1e-3
-INK_POS_WEIGHT = 12.0
 TARGETS = ("ink_target", "sheet_target")
+
+
+def normalize_ct(ct, mode="zscore"):
+    ct = ct.float()
+    if mode == "unit":
+        return ct / 255.0
+    if mode != "zscore":
+        raise ValueError(f"Unknown CT normalization: {mode}")
+    std, mean = torch.std_mean(ct, dim=(-3, -2, -1), correction=0, keepdim=True)
+    return (ct - mean) / std.clamp_min(1e-3)
+
+
+def calibrated_pos_weight(positive, negative):
+    if positive <= 0 or negative <= 0:
+        raise ValueError("Calibration needs both positive and negative supervised voxels")
+    return float(np.clip(negative / positive, 1.0, 4.0))
+
+
+def legacy_class_counts(dataset, rows):
+    positive = negative = 0
+    for row in rows:
+        with np.load(dataset / row["file"], allow_pickle=False) as cube:
+            mask = cube["loss_weight"] > 0
+            ink = cube["ink_target"][mask] >= 0.5
+            count = int(np.count_nonzero(ink))
+            positive += count
+            negative += len(ink) - count
+    return positive, negative
 
 
 class SE3D(nn.Module):
@@ -90,7 +117,7 @@ class ResidualFiLM(nn.Module):
 class InkUNet3D(nn.Module):
     """Four-level residual U-Net with scale and bias modulation at each level."""
 
-    def __init__(self, width=8, architecture="se_aspp"):
+    def __init__(self, width=8, architecture="se_aspp", input_stride=1, predict_sheet=True):
         super().__init__()
         if architecture not in ("residual", "se_aspp"):
             raise ValueError(f"Unknown architecture: {architecture}")
@@ -99,7 +126,10 @@ class InkUNet3D(nn.Module):
         self.spacing = nn.Sequential(nn.Linear(1, embedding), nn.SiLU(),
                                      nn.Linear(embedding, embedding), nn.SiLU())
         channels = [width * 2**level for level in range(4)]
-        self.stem = nn.Conv3d(1, width, 3, padding=1)
+        if input_stride not in (1, 2):
+            raise ValueError("Expected an input stride of one or two")
+        self.input_stride = input_stride
+        self.stem = nn.Conv3d(input_stride**3, width, 3, padding=1)
         self.encoder = nn.ModuleList(ResidualFiLM(c, c, embedding, attention=attention) for c in channels)
         self.down = nn.ModuleList(nn.Conv3d(a, b, 2, stride=2)
                                   for a, b in zip(channels[:-1], channels[1:]))
@@ -109,11 +139,27 @@ class InkUNet3D(nn.Module):
         self.decoder = nn.ModuleList(ResidualFiLM(2 * c, c, embedding, attention=attention)
                                      for c in dec_channels[1:])
         self.bottleneck = ASPP3D(channels[-1]) if attention else nn.Identity()
-        self.ink = nn.Conv3d(width, 1, 1)
-        self.sheet = nn.Conv3d(width, 1, 1)
+        self.ink = nn.Conv3d(width, input_stride**3, 1)
+        self.sheet = nn.Conv3d(width, input_stride**3, 1) if predict_sheet else None
+
+    def pack_voxels(self, ct):
+        stride = self.input_stride
+        batch, _, z, y, x = ct.shape
+        grid = ct.reshape(batch, z // stride, stride, y // stride, stride, x // stride, stride)
+        return grid.permute(0, 2, 4, 6, 1, 3, 5).reshape(
+            batch, stride**3, z // stride, y // stride, x // stride
+        )
+
+    def unpack_voxels(self, values):
+        stride = self.input_stride
+        batch, _, z, y, x = values.shape
+        grid = values.reshape(batch, stride, stride, stride, z, y, x)
+        return grid.permute(0, 4, 1, 5, 2, 6, 3).reshape(batch, 1, z * stride, y * stride, x * stride)
 
     def forward(self, ct, voxel_um):
         spacing = self.spacing(torch.log2(voxel_um.reshape(-1, 1) / 9.0))
+        if self.input_stride > 1:
+            ct = self.pack_voxels(ct).contiguous(memory_format=torch.channels_last_3d)
         current = self.stem(ct)
         skips = []
         for down, block in zip(self.down, self.encoder[:-1]):
@@ -124,7 +170,12 @@ class InkUNet3D(nn.Module):
         for up, block, skip in zip(self.up, self.decoder, reversed(skips)):
             current = F.interpolate(up(current), size=skip.shape[2:], mode="nearest")
             current = block(torch.cat((current, skip), dim=1), spacing)
-        return {"ink_logits": self.ink(current), "sheet_logits": self.sheet(current)}
+        output = {"ink_logits": self.ink(current)}
+        if self.sheet is not None:
+            output["sheet_logits"] = self.sheet(current)
+        if self.input_stride > 1:
+            output = {name: self.unpack_voxels(values) for name, values in output.items()}
+        return output
 
 
 class Cubes(Dataset):
@@ -245,13 +296,14 @@ def smoke_rows(rows, seed):
     return [row for group in by_scan.values() for row in sampler.sample(group, min(len(group), 4))]
 
 
-def balanced_sampler(rows, generator):
+def balanced_sampler(rows, generator, *, draws=None):
     counts = Counter(row["scan"] for row in rows)
-    weights = [0.5 / counts[row["scan"]] for row in rows]
-    return WeightedRandomSampler(weights, num_samples=len(rows), replacement=True, generator=generator)
+    weights = [1 / counts[row["scan"]] for row in rows]
+    return WeightedRandomSampler(weights, num_samples=len(rows) if draws is None else draws,
+                                 replacement=True, generator=generator)
 
 
-def run(args):
+def run_legacy(args):
     if args.epochs < 1 or args.width < 4 or args.width % 4 or args.batch_size < 1 or args.workers < 0:
         raise ValueError("Use positive epochs and batch size, nonnegative workers, and width divisible by 4")
     device = torch.device(args.device)
@@ -266,18 +318,20 @@ def run(args):
     if args.smoke:
         partitions = {split: smoke_rows(group, args.seed) for split, group in partitions.items()}
     model_config = {"width": args.width, "architecture": "se_aspp"}
+    last = args.output / "last.pt"
+    state = torch.load(last, map_location="cpu", weights_only=True) if args.resume else None
+    weight = (state["recipe"]["ink_pos_weight"] if state is not None
+              else calibrated_pos_weight(*legacy_class_counts(args.dataset, partitions["train"])))
     recipe = dict(seed=args.seed, batch_size=args.batch_size, workers=args.workers,
-                  smoke=args.smoke, ink_pos_weight=INK_POS_WEIGHT,
+                  smoke=args.smoke, ink_pos_weight=weight,
                   weight_decay=WEIGHT_DECAY, scroll_sampling={scan: 0.5 for scan in TRAINING_ROOTS},
                   precision="bfloat16" if device.type == "cuda" else "float32")
-    ink_pos_weight = torch.tensor(INK_POS_WEIGHT, device=device)
+    ink_pos_weight = torch.tensor(weight, device=device)
     torch.manual_seed(args.seed)
     model = InkUNet3D(**model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=WEIGHT_DECAY)
     first_epoch, best = 1, -1.0
-    last = args.output / "last.pt"
-    if args.resume:
-        state = torch.load(last, map_location="cpu", weights_only=True)
+    if state is not None:
         if (state["version"] != 2 or state["manifest_sha256"] != digest or state["model_config"] != model_config
                 or state["recipe"] != recipe):
             raise ValueError("Checkpoint dataset, architecture or training settings differ")
@@ -364,7 +418,15 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, default=DATASET)
+    from tools.prepare_3d_ink_v5 import DATASET as REVIEWED_DATASET
+    from tools.train_3d_ink_v5 import CHECKPOINTS as V5_CHECKPOINTS, export_calibrated, run
+
+    parser.add_argument("--dataset", type=Path, default=REVIEWED_DATASET)
+    parser.add_argument("--variant", choices=("reviewed", "reviewed+studio"), default="reviewed")
+    parser.add_argument("--export-calibrated", action="store_true",
+                        help="Export a completed v5 checkpoint with the training-only operating point")
+    parser.add_argument("--draws-per-epoch", type=int)
+    parser.add_argument("--legacy-v3", action="store_true", help="Use the distilled v3 training format")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--width", type=int, default=8)
@@ -375,16 +437,25 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="Use up to four cubes per scan and split")
     parser.add_argument("--resume", action="store_true", help="Continue from last.pt")
     args = parser.parse_args()
+    args.legacy_v3 = args.legacy_v3 or args.dataset.resolve() == DATASET
+    if args.legacy_v3 and args.dataset == REVIEWED_DATASET:
+        args.dataset = DATASET
     args.dataset = args.dataset.resolve()
-    args.output = args.output or (CHECKPOINTS / "smoke" if args.smoke else CHECKPOINTS)
-    args.epochs = args.epochs if args.epochs is not None else (1 if args.smoke else 20)
+    checkpoints = CHECKPOINTS if args.legacy_v3 else V5_CHECKPOINTS
+    args.output = args.output or (checkpoints / "smoke" if args.smoke else checkpoints)
+    args.epochs = args.epochs if args.epochs is not None else (1 if args.smoke else 15)
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / ".train.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error(f"Training already holds the output directory: {args.output}")
-        run(args)
+        if args.export_calibrated:
+            if args.legacy_v3:
+                parser.error("Calibration export requires a v5 dataset")
+            export_calibrated(args.dataset, args.output, args.variant, torch.device(args.device))
+        else:
+            (run_legacy if args.legacy_v3 else run)(args)
 
 
 if __name__ == "__main__":

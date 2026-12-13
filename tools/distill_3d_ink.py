@@ -201,11 +201,11 @@ def contrast_normalize(probability):
     return normalized, dict(p50=float(p50), p99_5=float(p99_5), cutoff=cutoff)
 
 
-def load_surface(folder, geometry):
+def load_surface(folder, geometry, *, studio_only=False):
     teacher, report = studio_probability(folder, render=True)
     trace, trace_report = teacher_inputs(folder, legacy=True)[0]
     trace_files = []
-    if trace.is_file():
+    if not studio_only and trace.is_file():
         metadata = read_report(trace_report)
         checkpoint = metadata.get("trace", metadata)
         if (checkpoint.get("sha256") != TRACE_SHA256
@@ -267,7 +267,8 @@ def load_surface(folder, geometry):
     normalized, contrast = contrast_normalize(probability)
     contrast.update(valid_pixels=len(points), invalid_geometry_pixels=invalid_geometry,
                     trace_overlap_pixels=trace_pixels)
-    return points, vectors / lengths[:, None], normalized >= contrast["cutoff"], provenance, contrast
+    targets = normalized if studio_only else normalized >= contrast["cutoff"]
+    return points, vectors / lengths[:, None], targets, provenance, contrast
 
 
 def project(points, normals, positive, size):

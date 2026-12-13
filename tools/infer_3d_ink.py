@@ -22,7 +22,7 @@ import torch
 from pipeline.ct import open_native_ct
 from pipeline.profiles import available_scans, native_pitch_um
 from tools.distill_3d_ink import CUBE, box_average, ct_factor
-from tools.train_3d_ink import CHECKPOINTS, InkUNet3D, mixed_precision
+from tools.train_3d_ink import CHECKPOINTS, InkUNet3D, mixed_precision, normalize_ct
 
 MAX_SIDE_UM = 2420
 FADE = 16
@@ -85,17 +85,23 @@ def context_window(ct, core, window_size):
 
 
 @torch.inference_mode()
-def sliding_windows(ct, model, device, voxel_um, *, window_size=CUBE):
-    probabilities = [np.zeros(ct.shape, dtype=np.float32) for _ in HEADS]
+def sliding_windows(ct, model, device, voxel_um, *, window_size=CUBE,
+                    ct_normalization="unit", ink_logit_shift=0.0, heads=HEADS):
+    probabilities = [np.zeros(ct.shape, dtype=np.float32) for _ in heads]
     coverage = np.zeros_like(probabilities[0])
     spacing = torch.tensor([voxel_um], device=device)
-    for region, weight in tile_plan(ct.shape, CUBE):
-        window, inner = context_window(ct, region, window_size)
-        tensor = torch.from_numpy(window).to(device=device, dtype=torch.float32)[None, None] / 255
+    direct = ct_normalization == "zscore" and ct.shape == (window_size,) * 3
+    whole = (slice(None),) * 3
+    plan = ((whole, 1.0),) if direct else tile_plan(ct.shape, CUBE)
+    for region, weight in plan:
+        window, inner = (ct, whole) if direct else context_window(ct, region, window_size)
+        tensor = normalize_ct(torch.from_numpy(window).to(device)[None, None], ct_normalization)
         with mixed_precision(device):
             predictions = model(tensor, spacing)
-        for head, volume in zip(HEADS, probabilities):
-            prob = predictions[f"{head}_logits"][0, 0][inner].float().sigmoid().cpu().numpy()
+        for head, volume in zip(heads, probabilities):
+            logits = predictions[f"{head}_logits"][0, 0][inner].float()
+            shift = ink_logit_shift if head == "ink" else 0.0
+            prob = (logits - shift).sigmoid().cpu().numpy()
             volume[region] += prob * weight
         coverage[region] += weight
     if coverage.min() <= 0:
@@ -105,15 +111,17 @@ def sliding_windows(ct, model, device, voxel_um, *, window_size=CUBE):
     return probabilities
 
 
-def tiled_inference(reader, low, high, model, device, factor, pitch, destination, *, window_size=CUBE):
+def tiled_inference(reader, low, high, model, device, factor, pitch, destination, **window_config):
+    window_size = window_config.get("window_size", CUBE)
     shape = tuple(((high - low + factor - 1) // factor)[::-1].tolist())
     tile_width = int(MAX_SIDE_UM // (pitch * factor))
     if tile_width < window_size:
         raise ValueError("The inference window exceeds the physical tile limit")
     tiles = [axis_tiles(n, tile_width) for n in shape]
     count = int(np.prod([len(axis) for axis in tiles]))
-    paths = [destination / f".{name}.f32" for name in (*HEADS, "coverage")]
-    ink, sheet, coverage = (np.memmap(path, dtype=np.float32, mode="w+", shape=shape) for path in paths)
+    heads = window_config.get("heads", HEADS)
+    paths = [destination / f".{name}.f32" for name in (*heads, "coverage")]
+    *volumes, coverage = (np.memmap(path, dtype=np.float32, mode="w+", shape=shape) for path in paths)
     for index, (region, weight) in enumerate(tile_plan(shape, tile_width), 1):
         start, stop = (np.array([getattr(sl, prop) for sl in region[::-1]])
                        for prop in ("start", "stop"))
@@ -127,7 +135,7 @@ def tiled_inference(reader, low, high, model, device, factor, pitch, destination
                 ct = np.pad(ct, pad, mode="edge")
             ct = box_average(ct, factor)
         for accumulator, prediction in zip(
-            (ink, sheet), sliding_windows(ct, model, device, pitch * factor, window_size=window_size)
+            volumes, sliding_windows(ct, model, device, pitch * factor, **window_config)
         ):
             accumulator[region] += prediction * weight
         coverage[region] += weight
@@ -138,9 +146,9 @@ def tiled_inference(reader, low, high, model, device, factor, pitch, destination
         minimum = min(minimum, float(coverage[z].min()))
         if minimum <= 0:
             raise RuntimeError("Uncovered voxel in Hann tile blend")
-        ink[z] /= coverage[z]
-        sheet[z] /= coverage[z]
-    return ink, sheet, minimum, tiles, paths
+        for volume in volumes:
+            volume[z] /= coverage[z]
+    return volumes, minimum, tiles, paths
 
 
 def load_checkpoint(checkpoint, device):
@@ -151,11 +159,15 @@ def load_checkpoint(checkpoint, device):
     config = dict(state["model_config"])
     if state["version"] == 1:
         config["architecture"] = "residual"
-    elif state["version"] != 2:
+    elif state["version"] not in (2, 5):
         raise ValueError("Unsupported volumetric ink checkpoint")
     if state.get("window_size", CUBE) not in INFERENCE_WINDOWS:
         raise ValueError("Unsupported checkpoint inference window")
     model = InkUNet3D(**config).to(device)
+    if state["version"] == 5:
+        if state["ct_normalization"] != "zscore" or state["window_size"] != 128:
+            raise ValueError("Unsupported v5 normalization or inference window")
+        model.to(memory_format=torch.channels_last_3d)
     model.load_state_dict(state["model"])
     return model.eval(), state
 
@@ -172,7 +184,10 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
         raise ValueError(f"Checkpoint and evaluation dataset manifest differ: {checkpoint}")
     pitch = native_pitch_um(scan)
     factor = ct_factor(pitch)
-    window_size = state.get("window_size", CUBE)
+    window_config = dict(window_size=state.get("window_size", CUBE),
+                         ct_normalization=state.get("ct_normalization", "unit"),
+                         ink_logit_shift=state.get("ink_logit_shift", 0.0),
+                         heads=HEADS if model.sheet is not None else ("ink",))
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".inference-") as temporary:
         destination = Path(temporary) / "prediction"
@@ -180,8 +195,8 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
         reader = open_native_ct({"scan": scan, "offline": True})
         try:
             reader.chunk_ranges(low[::-1], high[::-1])
-            ink, sheet, coverage, tiles, scratch = tiled_inference(
-                reader, low, high, model, device, factor, pitch, Path(temporary), window_size=window_size
+            volumes, coverage, tiles, scratch = tiled_inference(
+                reader, low, high, model, device, factor, pitch, Path(temporary), **window_config
             )
             if reader.downloaded:
                 raise RuntimeError("Offline CT reader downloaded chunks")
@@ -193,9 +208,9 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
                         checkpoint=str(checkpoint.resolve()), epoch=state["epoch"],
                         manifest_sha256=state["manifest_sha256"], offline=True,
                         max_tile_side_um=MAX_SIDE_UM, tile_ranges_zyx=tiles, overlap_voxels=OVERLAP,
-                        window_size=window_size, output_core_size=CUBE,
+                        **window_config, output_core_size=CUBE,
                         hann_fade_voxels=FADE, min_tile_weight=coverage)
-        for name, volume in zip(HEADS, (ink, sheet)):
+        for name, volume in zip(window_config["heads"], volumes):
             path = destination / f"{name}_probability_3d.tif"
             mapped = tifffile.memmap(path, shape=volume.shape, dtype=np.float32,
                                      bigtiff=volume.nbytes >= 2**32 - 2**25,
@@ -204,11 +219,11 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
                 mapped[z] = volume[z]
             mapped.flush()
             del mapped
-        Image.fromarray(np.rint(255 * ink.max(axis=0)).astype(np.uint8)).save(
+        Image.fromarray(np.rint(255 * volumes[0].max(axis=0)).astype(np.uint8)).save(
             destination / "ink_max_projection.png")
         atomic_json(destination / "crop.json", metadata)
-        shape = ink.shape
-        del ink, sheet, volume
+        shape = volumes[0].shape
+        del volumes, volume
         for path in scratch:
             path.unlink()
         destination.rename(output)
@@ -221,7 +236,9 @@ def main():
     parser.add_argument("--scan", required=True, choices=available_scans())
     parser.add_argument("--low-xyz", nargs=3, type=int, required=True)
     parser.add_argument("--high-xyz", nargs=3, type=int, required=True, help="Exclusive bounds")
-    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINTS / "best.pt")
+    from tools.train_3d_ink_v5 import CHECKPOINTS as V5_CHECKPOINTS
+
+    parser.add_argument("--checkpoint", type=Path, default=V5_CHECKPOINTS / "calibrated.pt")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args()

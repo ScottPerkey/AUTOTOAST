@@ -1,6 +1,7 @@
 """Compare raw-CT 3D ink against recto Studio on the w074 validation surface."""
 
 import argparse
+import json
 from pathlib import Path
 import sys
 
@@ -13,7 +14,7 @@ if __name__ == "__main__":
     ensure_environment()
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import map_coordinates
 from scipy.stats import rankdata
 import tifffile
@@ -21,10 +22,11 @@ import torch
 
 from pipeline.profiles import ROOT
 from tools.distill_3d_ink import (
-    BLOCK_SIZE, DATASET, PREVIOUS_DATASET, contrast_normalize, load_manifest, studio_probability,
+    BLOCK_SIZE, CUBE, DATASET, PREVIOUS_DATASET, contrast_normalize, load_manifest, studio_probability,
     validation_block,
 )
-from tools.infer_3d_ink import CHECKPOINTS, predict_crop
+from tools.infer_3d_ink import CHECKPOINTS, load_checkpoint, predict_crop
+from tools.train_3d_ink import mixed_precision, normal_slab_logits, normalize_ct
 
 SCAN = "PHerc0306B"
 ASSEMBLY = ROOT / "outputs/pherc0306b_w074_full/stitched/assembly_0001"
@@ -116,16 +118,139 @@ def comparison_png(path, shape, uv, values):
     canvas.save(path)
 
 
+def reviewed_metrics(labels, scores):
+    labels = labels.astype(bool)
+    positives, total = int(labels.sum()), len(labels)
+    selected = scores >= 0.5
+    found = int((selected & labels).sum())
+    calls = int(selected.sum())
+    auroc = None
+    if 0 < positives < total:
+        auroc = float((rankdata(scores)[labels].sum(dtype=np.float64) - positives * (positives + 1) / 2)
+                      / (positives * (total - positives)))
+    ranked = np.argsort(-scores, kind="stable")
+    boundaries = np.r_[np.flatnonzero(np.diff(scores[ranked])), total - 1]
+    cumulative = np.cumsum(labels[ranked])[boundaries]
+    ap = (float(np.sum(np.diff(np.r_[0, cumulative]) * cumulative / (boundaries + 1)) / positives)
+          if positives else None)
+    return dict(pixels=total, positive_pixels=positives, prevalence=positives / total, auroc=auroc, ap=ap,
+                dice_at_05=2 * found / (positives + calls) if positives + calls else 0.0,
+                precision_at_05=found / calls if calls else 0.0,
+                recall_at_05=found / positives if positives else 0.0,
+                predicted_positive_fraction_at_05=calls / total)
+
+
+@torch.inference_mode()
+def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False):
+    """Score the fixed v4 surface footprint with both the exact voxel and the v4 slab."""
+    from tools.prepare_3d_ink_v5 import HALO
+
+    model.eval()
+    samples = {name: [] for name in ("labels", "exact", "v4_slab", "spill", "uv")}
+    for row in rows:
+        with np.load(dataset / row["file"], allow_pickle=False) as crop:
+            ct = torch.from_numpy(crop["ct"]).to(device)[None, None]
+            points = torch.from_numpy(crop["points"]).to(device)
+            normals = torch.from_numpy(crop["normals"]).to(device)
+            inside = ((points >= HALO + 1) & (points <= HALO + CUBE - 2)).all(dim=1)
+            mask = inside.cpu().numpy()
+            if collect_image:
+                samples["uv"].append(crop["uv"][mask])
+                shape = tuple(crop["uv_shape"])
+            samples["labels"].append(crop["labels"][mask])
+        points, normals = points[inside], normals[inside]
+        spacing = torch.tensor([row["voxel_um"]], device=device)
+        with mixed_precision(device):
+            output = model(normalize_ct(ct), spacing)
+        logits = output["ink_logits"].float() - shift
+        voxel = (points + 0.5).floor().long()
+        x, y, z = voxel.T
+        samples["exact"].append(logits[0, 0, z, y, x].sigmoid().cpu().numpy())
+        samples["v4_slab"].append(normal_slab_logits(logits, points, normals, (-1, 0, 1)).sigmoid().cpu().numpy())
+        ink = torch.from_numpy(samples["labels"][-1] > 0.5).to(device)
+        probes = normal_slab_logits(logits, points[ink], normals[ink], (-6, -4, 4, 6))
+        samples["spill"].append(probes.sigmoid().cpu().numpy())
+
+    labels, exact, slab, spill = (np.concatenate(samples[k]) for k in ("labels", "exact", "v4_slab", "spill"))
+    if len(rows) == 48 and (len(labels), int(labels.sum())) != (291658, 134309):
+        raise ValueError(f"v4 held-out surface footprint changed: {len(labels)} pixels, {labels.sum()} ink")
+    metrics = dict(crops=len(rows), exact_voxel=reviewed_metrics(labels, exact),
+                   v4_surface_slab=reviewed_metrics(labels, slab),
+                   adjacent_wrap_proxy=dict(offsets_voxels=[-6, -4, 4, 6], ink_surface_pixels=len(spill),
+                                            mean_peak_probability=float(spill.mean()),
+                                            positive_fraction_at_05=float((spill >= 0.5).mean())))
+    images = (shape, np.concatenate(samples["uv"]), labels, exact, slab) if collect_image else None
+    return metrics, images
+
+
+def w044_comparison(path, images, *, stretch=False):
+    _, uv, labels, _, slab = images
+    y, x = (uv - uv.min(axis=0)).T
+    height, width = int(y.max()) + 1, int(x.max()) + 1
+    canvas = Image.new("RGB", (2 * width + 36, height + 104), "#22252b")
+    draw = ImageDraw.Draw(canvas)
+    title_font = ImageFont.load_default(size=30)
+    note_font = ImageFont.load_default(size=23)
+    low, high = np.percentile(slab, (5, 95)) if stretch else (0.0, 1.0)
+    display = np.clip((slab - low) / max(high - low, 1e-6), 0, 1)
+    for i, (name, values) in enumerate((
+        ("w044 reviewed ground truth", labels), ("v5 unfolded ink prediction", display),
+    )):
+        panel = np.full((height, width, 3), (34, 37, 43), dtype=np.uint8)
+        panel[y, x] = np.rint(255 * values[:, None]).astype(np.uint8)
+        left = 12 + i * (width + 12)
+        draw.text((left, 8), name, font=title_font, fill="white")
+        canvas.paste(Image.fromarray(panel), (left, 51))
+    scale = f"prediction scale: black {low:.3f}, white {high:.3f}"
+    draw.text((12, height + 62), f"48 fixed crops | gray canvas = unscored | {scale}",
+              font=note_font, fill="white")
+    canvas.save(path)
+
+
+def main_w044(args):
+    from tools.train_3d_ink_v5 import read_manifest
+
+    rows, digest = read_manifest(args.dataset, args.variant)
+    device = torch.device(args.device)
+    model, checkpoint = load_checkpoint(args.checkpoint, device)
+    if checkpoint["version"] != 5 or checkpoint["manifest_sha256"] != digest:
+        raise ValueError("Expected a v5 checkpoint for this exact dataset and arm")
+    test = [row for row in rows if row["split"] == "test"]
+    metrics, images = evaluate_w044(model, args.dataset, test, device, checkpoint["ink_logit_shift"],
+                                    collect_image=True)
+    args.output.mkdir(parents=True, exist_ok=True)
+    image = args.output / "w044_gt_vs_v5_pred.png"
+    contrast_image = args.output / "w044_gt_vs_v5_pred_contrast.png"
+    w044_comparison(image, images)
+    w044_comparison(contrast_image, images, stretch=True)
+    metrics.update(checkpoint=str(args.checkpoint.resolve()), epoch=checkpoint["epoch"], variant=args.variant,
+                   manifest_sha256=digest, image=str(image.resolve()),
+                   contrast_image=str(contrast_image.resolve()), calibration=checkpoint.get("calibration"))
+    atomic_json(args.output / "w044_metrics.json", metrics)
+    print(json.dumps(metrics, allow_nan=False), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINTS / "best.pt")
-    parser.add_argument("--dataset", type=Path, default=DATASET, help="Dataset used by the checkpoint")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--dataset", type=Path, help="Dataset used by the checkpoint")
+    parser.add_argument("--w044", action="store_true", help="Score the fixed reviewed w044 holdout")
+    parser.add_argument("--variant", choices=("reviewed", "reviewed+studio"), default="reviewed")
     parser.add_argument("--legacy-dataset", action="store_true", help="Use the v2 distillation manifest")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--low-xyz", nargs=3, type=int, default=LOW_XYZ)
     parser.add_argument("--high-xyz", nargs=3, type=int, default=HIGH_XYZ)
     args = parser.parse_args()
+    if args.w044:
+        from tools.prepare_3d_ink_v5 import DATASET as REVIEWED_DATASET
+        from tools.train_3d_ink_v5 import CHECKPOINTS as V5_CHECKPOINTS
+        calibrated = V5_CHECKPOINTS / "calibrated.pt"
+        args.checkpoint = args.checkpoint or (calibrated if calibrated.is_file() else V5_CHECKPOINTS / "last.pt")
+        args.dataset = args.dataset or REVIEWED_DATASET
+        return main_w044(args)
+    args.dataset = args.dataset or DATASET
+    args.checkpoint = args.checkpoint or CHECKPOINTS / "best.pt"
     dataset = PREVIOUS_DATASET if args.legacy_dataset and args.dataset == DATASET else args.dataset
     _, manifest_digest = load_manifest(dataset.resolve(), legacy=args.legacy_dataset)
     low, high = np.array(args.low_xyz), np.array(args.high_xyz)

@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
+from math import ceil
 import random
 
 import numpy as np
@@ -19,6 +20,7 @@ from tools.train_3d_ink import (
 
 CHECKPOINTS = ROOT / "checkpoints/ink3d_v5"
 V6_CHECKPOINTS = ROOT / "checkpoints/ink3d_v6"
+V7_CHECKPOINTS = ROOT / "checkpoints/ink3d_v7"
 AUX_WEIGHT = 0.25
 NORMAL_OFFSETS = (-1.5, -1, -0.5, 0, 0.5, 1, 1.5)
 
@@ -27,12 +29,16 @@ def read_manifest(directory, variant, *, version=5):
     path = directory / "manifest.json"
     data = path.read_bytes()
     manifest = json.loads(data)
-    if version == 6:
+    if version in (6, 7) and variant != "reviewed":
+        raise ValueError(f"The strict v{version} holdout accepts only reviewed training sources")
+    if version == 7:
+        from tools.prepare_3d_ink_v7 import validate_v7
+
+        validate_v7(manifest)
+    elif version == 6:
         from tools.prepare_3d_ink_v6 import validate_v6
 
         validate_v6(manifest)
-        if variant != "reviewed":
-            raise ValueError("The strict v6 holdout accepts only reviewed training sources")
     else:
         validate_rows(manifest)
     if variant == "reviewed+studio":
@@ -58,6 +64,28 @@ def augment_geometry(ct, xyz):
     return ct, xyz[:, point_axes] * signs + shift, point_axes, signs, shift
 
 
+def balanced_epoch_indices(rows, seed, epoch, draws):
+    """Draw equal quotas from reproducible per-scroll shuffled cycles."""
+    groups = defaultdict(list)
+    for index, row in enumerate(rows):
+        groups[row["scan"]].append(index)
+    quota, remainder = divmod(draws, len(groups))
+    if remainder or quota < 1:
+        raise ValueError("Draws must be a positive multiple of the number of scrolls")
+    indices = []
+    for group, scan in enumerate(sorted(groups)):
+        samples = np.asarray(groups[scan])
+        position = (epoch - 1) * quota
+        stop = epoch * quota
+        while position < stop:
+            cycle, offset = divmod(position, len(samples))
+            shuffled = np.random.default_rng([seed, group, cycle]).permutation(samples)
+            length = min(len(samples) - offset, stop - position)
+            indices.extend(shuffled[offset:offset + length].tolist())
+            position += length
+    return np.random.default_rng([seed, epoch]).permutation(indices).tolist()
+
+
 class ReviewedCrops(Dataset):
     def __init__(self, directory, rows):
         self.directory = directory
@@ -70,13 +98,19 @@ class ReviewedCrops(Dataset):
         row = self.rows[index]
         with np.load(self.directory / row["file"], allow_pickle=False) as crop:
             ct = crop["ct"]
-            weight = crop["loss_weight"]
-            zyx = np.nonzero(weight)
-            weights = weight[zyx].astype(np.float32)
-            targets = crop["ink_target"][zyx].astype(np.float32)
+            if "supervised_indices" in crop:
+                targets = crop["ink_target"].astype(np.float32)
+                weights = np.ones_like(targets)
+                zyx = np.unravel_index(crop["supervised_indices"], (WINDOW,) * 3)
+                points, normals, labels = (crop[key] for key in ("points", "normals", "labels"))
+            else:
+                weight = crop["loss_weight"]
+                zyx = np.nonzero(weight)
+                weights = weight[zyx].astype(np.float32)
+                targets = crop["ink_target"][zyx].astype(np.float32)
+                support = crop["aux_keep"]
+                points, normals, labels = (crop[key][support] for key in ("points", "normals", "labels"))
             xyz = np.stack(zyx[::-1], axis=1)
-            support = crop["aux_keep"]
-            points, normals, labels = (crop[key][support] for key in ("points", "normals", "labels"))
         ct, xyz, axes, signs, shift = augment_geometry(ct, xyz)
         xyz = xyz.astype(np.int64)
         indices = np.ravel_multi_index(xyz[:, ::-1].T, (WINDOW,) * 3)
@@ -102,7 +136,8 @@ def scanner_augmentation(ct):
             + torch.randn_like(ct) * random.uniform(0, 0.035))
 
 
-def loss_and_counts(outputs, indices, targets, weights, points, normals, labels, pos_weight, shift):
+def loss_and_counts(outputs, indices, targets, weights, points, normals, labels, pos_weight, shift,
+                    *, aux_weight=AUX_WEIGHT):
     logits = outputs["ink_logits"]
     exact = logits.flatten()[indices].float()
     shifted = exact - shift
@@ -112,9 +147,11 @@ def loss_and_counts(outputs, indices, targets, weights, points, normals, labels,
     bce = (bce * weights).sum() / weights.sum()
     prob = shifted.sigmoid()
     dice = 1 - (2 * (prob * targets * weights).sum() + 1e-5) / (((prob + targets) * weights).sum() + 1e-5)
-    pooled = normal_slab_logits(logits, points, normals, NORMAL_OFFSETS)
-    surface = masked_loss(pooled - shift, labels, torch.ones_like(labels))
-    return bce + dice + AUX_WEIGHT * surface, ((shifted.detach() >= 0) & (weights == 1)).sum()
+    loss = bce + dice
+    if aux_weight:
+        pooled = normal_slab_logits(logits, points, normals, NORMAL_OFFSETS)
+        loss += aux_weight * masked_loss(pooled - shift, labels, torch.ones_like(labels))
+    return loss, ((shifted.detach() >= 0) & (weights == 1)).sum()
 
 
 def balanced_tail(by_scroll):
@@ -145,7 +182,14 @@ def export_calibrated(dataset, output, variant, device, *, version=5, max_spill=
         scan = row["scan"]
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
             ct = ct_features(torch.from_numpy(crop["ct"]).to(device)[None, None], model.input_channels)
-            mask = crop["loss_weight"] == 1
+            if version == 7:
+                selection = crop["center_indices"]
+                positive_count = row["center_positive"]
+                annotated_count = row["centers"]
+            else:
+                selection = np.flatnonzero(crop["loss_weight"] == 1)
+                positive_count = row["pos_supervised"]
+                annotated_count = len(selection)
             if max_spill is not None:
                 positive = (crop["labels"] == 1) & crop["aux_keep"]
                 points, normals = (torch.from_numpy(crop[key][positive]).to(device)
@@ -153,12 +197,13 @@ def export_calibrated(dataset, output, variant, device, *, version=5, max_spill=
         spacing = torch.tensor([row["voxel_um"]], device=device)
         with mixed_precision(device):
             logits = model(ct, spacing)["ink_logits"][0, 0]
-        by_scroll[scan].append(logits.float().cpu().numpy()[mask])
+        selected = logits.flatten()[torch.from_numpy(selection).to(device)]
+        by_scroll[scan].append(selected.float().cpu().numpy())
         if max_spill is not None:
             peaks = normal_slab_logits(logits[None, None], points, normals, (-6, -4, 4, 6))
             spill_by_scroll[scan].append(peaks.cpu().numpy())
-        positives[scan] += row["pos_supervised"]
-        annotated[scan] += int(mask.sum())
+        positives[scan] += positive_count
+        annotated[scan] += annotated_count
 
     thresholds, fraction = balanced_tail(by_scroll)
     if len(thresholds) < 2 or not np.isfinite(thresholds).all():
@@ -199,22 +244,31 @@ def export_calibrated(dataset, output, variant, device, *, version=5, max_spill=
 def run(args):
     from tools.eval_3d_unfolded import evaluate_w044
 
+    version = args.version
     device = torch.device(args.device)
     if device.type == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         raise RuntimeError("GPU training requires bfloat16 support")
-    if args.batch_size != 1 or args.width < 4 or args.width % 4 or args.workers < 0 or args.epochs < 1:
-        raise ValueError("Use batch size 1, positive epochs, width divisible by 4 and nonnegative workers")
+    width_multiple = 8 if version == 7 else 4
+    if (args.batch_size != 1 or args.width < width_multiple or args.width % width_multiple
+            or args.workers < 0 or args.epochs < 1):
+        raise ValueError(f"Use batch size 1, positive epochs, width divisible by {width_multiple} "
+                         "and nonnegative workers")
     torch.set_num_threads(2)
-    version = 6 if args.v6 else 5
     rows, digest = read_manifest(args.dataset, args.variant, version=version)
     train = [row for row in rows if row["split"] == "train"]
     test = [row for row in rows if row["split"] == "test"]
     positives = sum(row["pos_supervised"] for row in train)
     negatives = sum(row["neg_supervised"] for row in train)
-    weight = calibrated_pos_weight(positives, negatives)
+    weight = calibrated_pos_weight(positives, negatives, maximum=3.0 if version == 7 else 4.0)
     pos_weight = torch.tensor(weight, device=device)
     shift = float(np.log(weight))
-    draws = len(train) if args.draws_per_epoch is None else args.draws_per_epoch
+    scroll_counts = Counter(row["scan"] for row in train)
+    if version == 7:
+        # Enough balanced draws to visit every stored crop over the planned run.
+        default_draws = len(scroll_counts) * max(256, ceil(max(scroll_counts.values()) / args.epochs))
+    else:
+        default_draws = len(train)
+    draws = default_draws if args.draws_per_epoch is None else args.draws_per_epoch
     if args.smoke:
         draws = min(4, draws)
     if draws < 1:
@@ -225,12 +279,17 @@ def run(args):
     config = dict(width=args.width, architecture="se_aspp", input_stride=2, predict_sheet=False)
     if version == 6:
         config["input_channels"] = 3
+    elif version == 7:
+        config.update(architecture="deep_residual", input_stride=4)
+    aux_weight = 0.0 if version == 7 else AUX_WEIGHT
     recipe = dict(variant=args.variant, seed=args.seed, weight_decay=WEIGHT_DECAY,
-                  draws_per_epoch=draws, normal_aux_weight=AUX_WEIGHT, planned_epochs=args.epochs,
+                  draws_per_epoch=draws, normal_aux_weight=aux_weight, planned_epochs=args.epochs,
                   ink_pos_weight=weight, pos_supervised=positives, neg_supervised=negatives,
                   scroll_sampling={scan: 1 / len({row["scan"] for row in train})
                                    for scan in sorted({row["scan"] for row in train})},
                   optimizer="AdamW", initial_lr=3e-4, schedule="cosine", smoke=args.smoke)
+    if version == 7:
+        recipe.update(sampling="balanced_shuffled_cycles", initialization="random")
     torch.manual_seed(args.seed)
     model = InkUNet3D(**config).to(device=device, memory_format=torch.channels_last_3d)
     optimizer = torch.optim.AdamW(model.parameters(), lr=recipe["initial_lr"], weight_decay=WEIGHT_DECAY)
@@ -266,7 +325,10 @@ def run(args):
         seed = args.seed + epoch
         random.seed(seed)
         torch.manual_seed(seed)
-        sampler = balanced_sampler(train, torch.Generator().manual_seed(seed), draws=draws)
+        if version == 7:
+            sampler = balanced_epoch_indices(train, args.seed, epoch, draws)
+        else:
+            sampler = balanced_sampler(train, torch.Generator().manual_seed(seed), draws=draws)
         loader = DataLoader(ReviewedCrops(args.dataset, train), batch_size=None, sampler=sampler,
                             num_workers=args.workers, generator=torch.Generator().manual_seed(seed))
         model.train()
@@ -290,6 +352,7 @@ def run(args):
                 outputs = model(tensor, spacing)
             loss, predicted_positive = loss_and_counts(
                 outputs, indices, targets, weights, points, normals, labels, pos_weight, shift,
+                aux_weight=aux_weight,
             )
             loss.backward()
             optimizer.step()
@@ -298,9 +361,11 @@ def run(args):
                 print(f"epoch {epoch} step {step}/{len(loader)} loss={loss.item():.5f}", flush=True)
         scheduler.step()
         mean, predicted = totals.tolist()
-        holdout, _ = evaluate_w044(model, args.dataset, test if not args.smoke else test[:4], device, shift)
         metrics = dict(epoch=epoch, lr=lr, train_loss=mean / draws, train_cubes_by_scroll=dict(sampled),
-                       train_pred_positive_fraction_at_05=predicted / count, holdout=holdout)
+                       train_pred_positive_fraction_at_05=predicted / count)
+        if version != 7 or args.smoke:
+            holdout, _ = evaluate_w044(model, args.dataset, test if not args.smoke else test[:4], device, shift)
+            metrics["holdout"] = holdout
         state = dict(version=version, epoch=epoch, model=model.state_dict(), model_config=config,
                      window_size=WINDOW, ct_normalization="zscore", ink_logit_shift=shift,
                      recipe=recipe, optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),

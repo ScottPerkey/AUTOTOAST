@@ -190,12 +190,12 @@ def load_checkpoint(checkpoint, device):
     config = dict(state["model_config"])
     if state["version"] == 1:
         config["architecture"] = "residual"
-    elif state["version"] not in (2, 5, 6):
+    elif state["version"] not in (2, 5, 6, 7):
         raise ValueError("Unsupported volumetric ink checkpoint")
     if state.get("window_size", CUBE) not in INFERENCE_WINDOWS:
         raise ValueError("Unsupported checkpoint inference window")
     model = InkUNet3D(**config).to(device)
-    if state["version"] in (5, 6):
+    if state["version"] in (5, 6, 7):
         if state["ct_normalization"] != "zscore" or state["window_size"] != 128:
             raise ValueError("Unsupported reviewed checkpoint normalization or inference window")
         if state["version"] == 6 and model.input_channels != 3:

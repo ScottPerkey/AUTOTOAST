@@ -211,10 +211,13 @@ def main_w044(args):
     device = torch.device(args.device)
     model, checkpoint = load_checkpoint(args.checkpoint, device)
     version = checkpoint["version"]
-    if version not in (5, 6):
+    if version not in (5, 6, 7):
         raise ValueError("Expected a reviewed checkpoint for w044")
     if args.dataset is None:
-        if version == 6:
+        if version == 7:
+            from tools.prepare_3d_ink_v7 import DATASET as V7_DATASET
+            args.dataset = V7_DATASET
+        elif version == 6:
             from tools.prepare_3d_ink_v6 import DATASET as V6_DATASET
             args.dataset = V6_DATASET
         else:

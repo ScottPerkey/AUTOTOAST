@@ -155,13 +155,13 @@ def pilot_crops(output, source, pool):
                             data["normals"], data["labels"], **extra)
 
 
-def aligned_key(scan):
-    time, _, pitch = VOLUMES[scan]
+def aligned_key(scan, volumes=VOLUMES):
+    time, _, pitch = volumes[scan]
     return f"{scan}/volumes/{time}-{pitch}um-0.2m-78keV-masked.zarr"
 
 
-def aligned_source(scan):
-    key = aligned_key(scan)
+def aligned_source(scan, volumes=VOLUMES):
+    key = aligned_key(scan, volumes)
     source = f"s3://vesuvius-challenge-open-data/{key}/2"
     metadata = pilot.source_json(f"{pilot.S3}/{key}/2/.zarray")
     if (metadata["dtype"], metadata["compressor"], metadata["dimension_separator"]) != ("|u1", None, "/"):
@@ -244,14 +244,8 @@ def distilled_crops(output, reader):
                 yield dict(row, teacher=provenance, normalization=contrast)
 
 
-def validate_rows(manifest):
-    rows, audit = manifest["rows"], manifest["audit"]
-    if (manifest["version"] != 5 or manifest["window_size"] != WINDOW
-            or audit["pilot_sha256"] != PILOT_DIGEST or set(audit["excluded_scrolls"]) != EXCLUDED
-            or len({row["file"] for row in rows}) != len(rows)):
-        raise ValueError("Invalid v5 provenance or duplicate crops")
+def validate_holdout(test):
     original = fixed_rows()
-    test = [row for row in rows if row["split"] == "test"]
     if len(test) != 48:
         raise ValueError("The holdout must contain exactly 48 crops")
     for row, old in zip(test, original["test"]):
@@ -260,8 +254,18 @@ def validate_rows(manifest):
                 or row["low_xyz"] != (np.asarray(old["low_xyz"]) + margin).tolist()
                 or row["high_xyz"] != (np.asarray(old["high_xyz"]) - margin).tolist()):
             raise ValueError(f"Changed holdout crop: {row}")
-    test_lo = np.array([row["low_xyz"] for row in original["test"]])
-    test_hi = np.array([row["high_xyz"] for row in original["test"]])
+    return original["test"]
+
+
+def validate_rows(manifest):
+    rows, audit = manifest["rows"], manifest["audit"]
+    if (manifest["version"] != 5 or manifest["window_size"] != WINDOW
+            or audit["pilot_sha256"] != PILOT_DIGEST or set(audit["excluded_scrolls"]) != EXCLUDED
+            or len({row["file"] for row in rows}) != len(rows)):
+        raise ValueError("Invalid v5 provenance or duplicate crops")
+    original_test = validate_holdout([row for row in rows if row["split"] == "test"])
+    test_lo = np.array([row["low_xyz"] for row in original_test])
+    test_hi = np.array([row["high_xyz"] for row in original_test])
     training = [row for row in rows if row["split"] == "train"]
     if {row["scan"] for row in training if row["kind"] == "reviewed"} != REVIEWED:
         raise ValueError("Every reviewed scroll must be represented")

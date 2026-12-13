@@ -76,10 +76,10 @@ def ct_features(ct, input_channels, normalization="zscore"):
     return torch.cat((ct, normalize_ct(gradient), normalize_ct(ridge)), dim=1)
 
 
-def calibrated_pos_weight(positive, negative):
+def calibrated_pos_weight(positive, negative, *, maximum=4.0):
     if positive <= 0 or negative <= 0:
         raise ValueError("Calibration needs both positive and negative supervised voxels")
-    return float(np.clip(negative / positive, 1.0, 4.0))
+    return float(np.clip(negative / positive, 1.0, maximum))
 
 
 def legacy_class_counts(dataset, rows):
@@ -148,34 +148,68 @@ class ResidualFiLM(nn.Module):
         return F.silu(self.attention(h) + self.skip(x))
 
 
+class BottleneckFiLM(nn.Module):
+    """A 3D residual bottleneck with voxel-spacing conditioning."""
+
+    def __init__(self, in_channels, channels, embedding):
+        super().__init__()
+        inner = channels // 2
+        self.body = nn.Sequential(
+            nn.Conv3d(in_channels, inner, 1, bias=False), nn.GroupNorm(4, inner), nn.SiLU(),
+            nn.Conv3d(inner, inner, 3, padding=1, bias=False), nn.GroupNorm(4, inner), nn.SiLU(),
+            nn.Conv3d(inner, channels, 1, bias=False), nn.GroupNorm(4, channels),
+        )
+        self.film = nn.Linear(embedding, 2 * channels)
+        nn.init.zeros_(self.film.weight)
+        nn.init.zeros_(self.film.bias)
+        self.skip = (nn.Identity() if in_channels == channels
+                     else nn.Conv3d(in_channels, channels, 1, bias=False))
+
+    def forward(self, x, spacing):
+        residual = self.body(x)
+        scale, bias = self.film(spacing).to(residual.dtype).chunk(2, dim=1)
+        residual = residual * (1 + scale[..., None, None, None]) + bias[..., None, None, None]
+        return F.silu(self.skip(x) + residual)
+
+
 class InkUNet3D(nn.Module):
     """Four-level residual U-Net with scale and bias modulation at each level."""
 
     def __init__(self, width=8, architecture="se_aspp", input_stride=1, predict_sheet=True,
                  input_channels=1):
         super().__init__()
-        if architecture not in ("residual", "se_aspp"):
+        if architecture not in ("residual", "se_aspp", "deep_residual"):
             raise ValueError(f"Unknown architecture: {architecture}")
         attention = architecture == "se_aspp"
+        deep = architecture == "deep_residual"
         embedding = 32
         self.spacing = nn.Sequential(nn.Linear(1, embedding), nn.SiLU(),
                                      nn.Linear(embedding, embedding), nn.SiLU())
-        channels = [width * 2**level for level in range(4)]
-        if input_stride not in (1, 2):
-            raise ValueError("Expected an input stride of one or two")
+        channels = [width * scale for scale in ((1, 2, 3, 4) if deep else (1, 2, 4, 8))]
+        if input_stride not in ((1, 2, 4) if deep else (1, 2)):
+            raise ValueError("Unsupported input stride")
         if input_channels not in (1, 3):
             raise ValueError("Expected single-channel CT or three-channel CT features")
         self.input_stride = input_stride
         self.input_channels = input_channels
-        self.stem = nn.Conv3d(input_channels * input_stride**3, width, 3, padding=1)
-        self.encoder = nn.ModuleList(ResidualFiLM(c, c, embedding, attention=attention) for c in channels)
+        self.stem = nn.Conv3d(input_channels * input_stride**3, width, 1 if deep else 3,
+                              padding=0 if deep else 1)
+        if deep:
+            self.encoder = nn.ModuleList(BottleneckFiLM(c, c, embedding) for c in channels)
+            self.encoder_refine = nn.ModuleList(BottleneckFiLM(c, c, embedding) for c in channels)
+        else:
+            self.encoder = nn.ModuleList(ResidualFiLM(c, c, embedding, attention=attention) for c in channels)
+            self.encoder_refine = None
         self.down = nn.ModuleList(nn.Conv3d(a, b, 2, stride=2)
                                   for a, b in zip(channels[:-1], channels[1:]))
         dec_channels = channels[::-1]
         self.up = nn.ModuleList(nn.Conv3d(a, b, 1)
                                 for a, b in zip(dec_channels[:-1], dec_channels[1:]))
-        self.decoder = nn.ModuleList(ResidualFiLM(2 * c, c, embedding, attention=attention)
-                                     for c in dec_channels[1:])
+        if deep:
+            self.decoder = nn.ModuleList(BottleneckFiLM(2 * c, c, embedding) for c in dec_channels[1:])
+        else:
+            self.decoder = nn.ModuleList(ResidualFiLM(2 * c, c, embedding, attention=attention)
+                                         for c in dec_channels[1:])
         self.bottleneck = ASPP3D(channels[-1]) if attention else nn.Identity()
         self.ink = nn.Conv3d(width, input_stride**3, 1)
         self.sheet = nn.Conv3d(width, input_stride**3, 1) if predict_sheet else None
@@ -200,11 +234,15 @@ class InkUNet3D(nn.Module):
             ct = self.pack_voxels(ct).contiguous(memory_format=torch.channels_last_3d)
         current = self.stem(ct)
         skips = []
-        for down, block in zip(self.down, self.encoder[:-1]):
+        for level, (down, block) in enumerate(zip(self.down, self.encoder[:-1])):
             current = block(current, spacing)
+            if self.encoder_refine is not None:
+                current = self.encoder_refine[level](current, spacing)
             skips.append(current)
             current = down(current)
         current = self.bottleneck(self.encoder[-1](current, spacing))
+        if self.encoder_refine is not None:
+            current = self.encoder_refine[-1](current, spacing)
         for up, block, skip in zip(self.up, self.decoder, reversed(skips)):
             current = F.interpolate(up(current), size=skip.shape[2:], mode="nearest")
             current = block(torch.cat((current, skip), dim=1), spacing)
@@ -458,10 +496,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     from tools.prepare_3d_ink_v5 import DATASET as REVIEWED_DATASET
     from tools.prepare_3d_ink_v6 import DATASET as V6_DATASET
-    from tools.train_3d_ink_v5 import CHECKPOINTS as V5_CHECKPOINTS, V6_CHECKPOINTS, export_calibrated, run
+    from tools.prepare_3d_ink_v7 import DATASET as V7_DATASET
+    from tools.train_3d_ink_v5 import (
+        CHECKPOINTS as V5_CHECKPOINTS, V6_CHECKPOINTS, V7_CHECKPOINTS, export_calibrated, run,
+    )
 
     parser.add_argument("--dataset", type=Path)
-    parser.add_argument("--v6", action="store_true", help="Train with structural CT channels and inter-wrap negatives")
+    version = parser.add_mutually_exclusive_group()
+    version.add_argument("--v6", action="store_true", help="Train with structural CT channels and inter-wrap negatives")
+    version.add_argument("--v7", action="store_true", help="Train a deeper ResUNet on dense reviewed sheet bands")
     parser.add_argument("--variant", choices=("reviewed", "reviewed+studio"), default="reviewed")
     parser.add_argument("--export-calibrated", action="store_true",
                         help="Export a completed reviewed checkpoint with the training-only operating point")
@@ -471,7 +514,7 @@ def main():
     parser.add_argument("--legacy-v3", action="store_true", help="Use the distilled v3 training format")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--epochs", type=int)
-    parser.add_argument("--width", type=int, default=8)
+    parser.add_argument("--width", type=int)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=3403)
@@ -483,24 +526,29 @@ def main():
         not args.export_calibrated or not 0 < args.max_training_spill < 1
     ):
         parser.error("--max-training-spill requires --export-calibrated and a fraction between 0 and 1")
-    if args.v6 and args.legacy_v3:
-        parser.error("--v6 and --legacy-v3 select different training formats")
-    args.dataset = args.dataset or (V6_DATASET if args.v6 else REVIEWED_DATASET)
+    if (args.v6 or args.v7) and args.legacy_v3:
+        parser.error("Reviewed and legacy-v3 formats are mutually exclusive")
+    default_dataset = V7_DATASET if args.v7 else V6_DATASET if args.v6 else REVIEWED_DATASET
+    args.dataset = args.dataset or default_dataset
     args.legacy_v3 = args.legacy_v3 or args.dataset.resolve() == DATASET
     args.v6 = args.v6 or args.dataset.resolve() == V6_DATASET
-    if args.v6 and args.legacy_v3:
-        parser.error("The distilled v3 dataset is incompatible with --v6")
+    args.v7 = args.v7 or args.dataset.resolve() == V7_DATASET
+    if (args.v6 and args.v7) or ((args.v6 or args.v7) and args.legacy_v3):
+        parser.error("Selected dataset and training format are incompatible")
     if args.max_training_spill is not None and not args.v6:
         parser.error("--max-training-spill requires a v6 dataset")
     if args.legacy_v3 and args.dataset == REVIEWED_DATASET:
         args.dataset = DATASET
     args.dataset = args.dataset.resolve()
-    checkpoints = V6_CHECKPOINTS if args.v6 else V5_CHECKPOINTS
+    args.version = 7 if args.v7 else 6 if args.v6 else 5
+    checkpoints = {5: V5_CHECKPOINTS, 6: V6_CHECKPOINTS, 7: V7_CHECKPOINTS}[args.version]
     if args.legacy_v3:
         checkpoints = CHECKPOINTS
     args.output = args.output or (checkpoints / "smoke" if args.smoke else checkpoints)
     if args.epochs is None:
-        args.epochs = 1 if args.smoke else (18 if args.v6 else 15)
+        args.epochs = 1 if args.smoke else {5: 15, 6: 18, 7: 20}[args.version]
+    if args.width is None:
+        args.width = 48 if args.v7 else 8
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / ".train.lock").open("a") as lock:
         try:
@@ -511,7 +559,7 @@ def main():
             if args.legacy_v3:
                 parser.error("Calibration export requires a reviewed dataset")
             export_calibrated(args.dataset, args.output, args.variant, torch.device(args.device),
-                              version=6 if args.v6 else 5, max_spill=args.max_training_spill)
+                              version=args.version, max_spill=args.max_training_spill)
         else:
             (run_legacy if args.legacy_v3 else run)(args)
 

@@ -108,9 +108,9 @@ def wait_for_v3():
         time.sleep(60)
 
 
-def zarr_plane_chunk(base, meta, y, x, depth):
+def zarr_plane_chunk(base, meta, y, x, depth, *, read=fetch):
     cc = meta["chunks"]
-    raw = fetch(f"{base}/0.{y}.{x}")
+    raw = read(f"{base}/0.{y}.{x}")
     codec = numcodecs.get_codec(meta["compressor"])
     return np.frombuffer(codec.decode(raw), dtype=np.dtype(meta["dtype"])).reshape(cc)[depth]
 
@@ -144,7 +144,7 @@ def nonempty_mask_tiles(mask, metadata, depth):
     return sorted(key for key, digest in hashes.items() if digest != empty)
 
 
-def labelled_pixels(segment, pool, *, pack=None, validation=False, max_tiles=None):
+def labelled_pixels(segment, pool, *, pack=None, validation=False, max_tiles=None, local_aligned=None):
     factor = 4 if segment in POOLED_SEGMENTS else 1
     corpus, depth, stack = (
         ("aligned-scrollprizeorg-21slices", 10, 21) if factor == 4
@@ -155,12 +155,33 @@ def labelled_pixels(segment, pool, *, pack=None, validation=False, max_tiles=Non
     prefix = f"{LABELS}/{corpus}/{segment}/{segment}"
     mask = f"{prefix}_supervision_mask.zarr"
     ink = f"{prefix}_inklabels.zarr"
-    masks = source_json(f"{mask}/0/.zarray")
-    labels = source_json(f"{ink}/0/.zarray")
+    read_bytes, metadata = fetch, source_json
+    if local_aligned is not None:
+        if corpus != "aligned-scrollprizeorg-21slices":
+            raise ValueError("A local aligned-label cache requires the aligned pack")
+        root = f"{LABELS}/{corpus}/"
+
+        def read_bytes(url):
+            return (local_aligned / url.removeprefix(root)).read_bytes()
+
+        def metadata(url):
+            return json.loads(read_bytes(url))
+
+    masks = metadata(f"{mask}/0/.zarray")
+    labels = metadata(f"{ink}/0/.zarray")
     if (masks["shape"] != labels["shape"] or masks["chunks"] != [stack, 128, 128]
             or labels["chunks"] != masks["chunks"]):
         raise ValueError(f"Unexpected published annotation grid for {segment}")
-    if factor == 4 or pack is not None:
+    if local_aligned is not None:
+        grid = set(product(*(range((n + 127) // 128) for n in masks["shape"][1:])))
+        index = local_aligned / segment / "tiles.json"
+        if index.exists():
+            tiles = [tuple(point) for point in json.loads(index.read_text())]
+            if not tiles or len(set(tiles)) != len(tiles) or not set(tiles) <= grid:
+                raise ValueError(f"Invalid local label tile index: {index}")
+        else:
+            tiles = sorted(grid)
+    elif factor == 4 or pack is not None:
         tiles = nonempty_mask_tiles(mask, masks, depth)
     else:
         # The native release has a supervision pyramid. Visit candidate
@@ -179,7 +200,7 @@ def labelled_pixels(segment, pool, *, pack=None, validation=False, max_tiles=Non
 
     veto = f"{prefix}_validation_mask.zarr/0"
     if validation:
-        veto_metadata = source_json(f"{veto}/.zarray")
+        veto_metadata = metadata(f"{veto}/.zarray")
         if veto_metadata["shape"] != masks["shape"] or veto_metadata["chunks"] != masks["chunks"]:
             raise ValueError(f"Validation mask differs from supervision grid: {segment}")
     if max_tiles is not None and len(tiles) > max_tiles:
@@ -188,16 +209,16 @@ def labelled_pixels(segment, pool, *, pack=None, validation=False, max_tiles=Non
 
     def read(tile):
         y, x = tile
-        supervised = zarr_plane_chunk(f"{mask}/0", masks, y, x, depth)
+        supervised = zarr_plane_chunk(f"{mask}/0", masks, y, x, depth, read=read_bytes)
         if not supervised.any():
             return None
-        positive = zarr_plane_chunk(f"{ink}/0", labels, y, x, depth)
+        positive = zarr_plane_chunk(f"{ink}/0", labels, y, x, depth, read=read_bytes)
         # The aligned pack uses unit-valued masks. Native labels retain
         # their image encoding, with reviewed supervision at 128 or above.
         threshold = 1 if factor == 4 or pack is not None else 128
         keep = supervised >= threshold
         if validation:
-            keep &= zarr_plane_chunk(veto, veto_metadata, y, x, depth) == 0
+            keep &= zarr_plane_chunk(veto, veto_metadata, y, x, depth, read=read_bytes) == 0
         local = np.argwhere(keep)
         indices = tuple(local.T)
         if not np.isin(positive[indices], (0, 1, 255)).all():

@@ -1,0 +1,22 @@
+{
+  "assembly_0001": {
+    "supported_pixels": 2434008,
+    "largest_fully_supported_square_px": 80,
+    "largest_fully_supported_square_mm": 0.7489600000000001
+  },
+  "assembly_0002": {
+    "supported_pixels": 2220475,
+    "largest_fully_supported_square_px": 64,
+    "largest_fully_supported_square_mm": 0.599168
+  },
+  "assembly_0003": {
+    "supported_pixels": 1981796,
+    "largest_fully_supported_square_px": 64,
+    "largest_fully_supported_square_mm": 0.599168
+  },
+  "assembly_0004": {
+    "supported_pixels": 1781504,
+    "largest_fully_supported_square_px": 56,
+    "largest_fully_supported_square_mm": 0.5242720000000001
+  }
+}

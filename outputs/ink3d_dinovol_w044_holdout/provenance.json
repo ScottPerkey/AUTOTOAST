@@ -1,0 +1,24 @@
+{
+  "source": "scrollprize/dinovol_v2_ps8_with_paris4_352500@6a8cccbafef191a966da815e22ff5c6eae075aae",
+  "sha256": "e041ca870dd2570f8a44d1dd26db1197b3f74121f62023bc774fbc9d40e51a59",
+  "villa_revision": "4ea26d9cbfc1778c68e0875c21c1f670922deba1",
+  "manifest_sha256": "4c30d6eec44dbfbaddaa1c7c56e744fcf590921e89e4d1035cedd4d6da499057",
+  "gpu": "gfx1201",
+  "torch": "2.9.1+rocm6.4",
+  "hip": "6.4.43484-123eb5128",
+  "bf16_autocast": true,
+  "frozen_backbone_parameters": 215859168,
+  "decoder_parameters": 171112,
+  "training": {
+    "PHerc0139": 2413,
+    "PHerc1667": 1790,
+    "PHercParis4": 2560
+  },
+  "development": "PHerc0814",
+  "dev_crops": 121,
+  "w044_crops": 48,
+  "pos_weight": 1.377,
+  "draws_per_scroll": 256,
+  "seed": 39044,
+  "probe_seconds": 0.5437718430184759
+}

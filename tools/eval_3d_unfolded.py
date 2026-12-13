@@ -172,7 +172,8 @@ def blended_w044_predictions(volumes, origins, stride, overlap):
 
 
 @torch.inference_mode()
-def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, tta=False):
+def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, tta=False,
+                  spill_offsets=(-6, -4, 4, 6)):
     """Score the fixed v4 surface footprint with both the exact voxel and the v4 slab."""
     from tools.prepare_3d_ink_v5 import HALO, WINDOW
 
@@ -213,7 +214,7 @@ def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, t
         samples["exact"].append(logits[0, 0, z, y, x].sigmoid().cpu().numpy())
         samples["v4_slab"].append(normal_slab_logits(logits, points, normals, (-1, 0, 1)).sigmoid().cpu().numpy())
         ink = torch.from_numpy(samples["labels"][-1] > 0.5).to(device)
-        probes = normal_slab_logits(logits, points[ink], normals[ink], (-6, -4, 4, 6))
+        probes = normal_slab_logits(logits, points[ink], normals[ink], spill_offsets)
         samples["spill"].append(probes.sigmoid().cpu().numpy())
 
     labels, exact, slab, spill = (np.concatenate(samples[k]) for k in ("labels", "exact", "v4_slab", "spill"))
@@ -221,7 +222,7 @@ def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, t
         raise ValueError(f"v4 held-out surface footprint changed: {len(labels)} pixels, {labels.sum()} ink")
     metrics = dict(crops=len(rows), exact_voxel=reviewed_metrics(labels, exact),
                    v4_surface_slab=reviewed_metrics(labels, slab),
-                   adjacent_wrap_proxy=dict(offsets_voxels=[-6, -4, 4, 6], ink_surface_pixels=len(spill),
+                   adjacent_wrap_proxy=dict(offsets_voxels=list(spill_offsets), ink_surface_pixels=len(spill),
                                             mean_peak_probability=float(spill.mean()),
                                             positive_fraction_at_05=float((spill >= 0.5).mean())))
     if blend:
@@ -230,7 +231,7 @@ def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, t
     return metrics, images
 
 
-def w044_comparison(path, images, *, version, stretch=False):
+def w044_comparison(path, images, *, version, stretch=False, prediction_title=None):
     _, uv, labels, _, slab = images
     y, x = (uv - uv.min(axis=0)).T
     height, width = int(y.max()) + 1, int(x.max()) + 1
@@ -241,7 +242,7 @@ def w044_comparison(path, images, *, version, stretch=False):
     low, high = np.percentile(slab, (5, 95)) if stretch else (0.0, 1.0)
     display = np.clip((slab - low) / max(high - low, 1e-6), 0, 1)
     for i, (name, values) in enumerate((
-        ("w044 reviewed ground truth", labels), (f"v{version} unfolded ink prediction", display),
+        ("w044 reviewed ground truth", labels), (prediction_title or f"v{version} unfolded ink prediction", display),
     )):
         panel = np.full((height, width, 3), (34, 37, 43), dtype=np.uint8)
         panel[y, x] = np.rint(255 * values[:, None]).astype(np.uint8)
@@ -279,7 +280,7 @@ def main_w044(args):
         raise ValueError("Expected a checkpoint for this exact dataset and arm")
     test = [row for row in rows if row["split"] == "test"]
     metrics, images = evaluate_w044(model, args.dataset, test, device, checkpoint["ink_logit_shift"],
-                                    collect_image=True, tta=args.tta)
+                                    collect_image=True, tta=args.tta, spill_offsets=args.spill_offsets)
     args.output.mkdir(parents=True, exist_ok=True)
     image = args.output / f"w044_gt_vs_v{version}_pred.png"
     contrast_image = args.output / f"w044_gt_vs_v{version}_pred_contrast.png"
@@ -299,6 +300,8 @@ def main():
     parser.add_argument("--dataset", type=Path, help="Dataset used by the checkpoint")
     parser.add_argument("--w044", action="store_true", help="Score the fixed reviewed w044 holdout")
     parser.add_argument("--tta", action="store_true", help="Average four XY rotation and flip views")
+    parser.add_argument("--spill-offsets", nargs="+", type=int, default=(-6, -4, 4, 6),
+                        help="Normal offsets in voxels for the w044 adjacent-wrap proxy")
     parser.add_argument("--variant", choices=("reviewed", "reviewed+studio"), default="reviewed")
     parser.add_argument("--legacy-dataset", action="store_true", help="Use the v2 distillation manifest")
     parser.add_argument("--output", type=Path, required=True)

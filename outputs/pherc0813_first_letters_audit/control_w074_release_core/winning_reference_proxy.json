@@ -1,0 +1,126 @@
+{
+  "dark_pixels": 177481,
+  "bright_pixels": 609408,
+  "conditions": {
+    "ink_9um_+1_+0": {
+      "ink_mean": 0.3903998136520386,
+      "background_mean": 0.33481231331825256,
+      "contrast": 0.05558750033378601,
+      "reference_proxy_auc": 0.6700515310217935
+    },
+    "ink_9um_+1_+1": {
+      "ink_mean": 0.39536142349243164,
+      "background_mean": 0.3350231647491455,
+      "contrast": 0.06033825874328613,
+      "reference_proxy_auc": 0.665485781803546
+    },
+    "ink_9um_+1_+2": {
+      "ink_mean": 0.3963874578475952,
+      "background_mean": 0.3362700343132019,
+      "contrast": 0.06011742353439331,
+      "reference_proxy_auc": 0.6542501713274795
+    },
+    "ink_9um_+1_-1": {
+      "ink_mean": 0.3846573829650879,
+      "background_mean": 0.33444640040397644,
+      "contrast": 0.05021098256111145,
+      "reference_proxy_auc": 0.6565488332996517
+    },
+    "ink_9um_+1_-2": {
+      "ink_mean": 0.3727298080921173,
+      "background_mean": 0.3328680396080017,
+      "contrast": 0.0398617684841156,
+      "reference_proxy_auc": 0.6319321719651823
+    },
+    "ink_9um_-1_+0": {
+      "ink_mean": 0.3076116144657135,
+      "background_mean": 0.3089181184768677,
+      "contrast": -0.0013065040111541748,
+      "reference_proxy_auc": 0.5157226878378319
+    },
+    "ink_9um_-1_+1": {
+      "ink_mean": 0.3072134852409363,
+      "background_mean": 0.3119606375694275,
+      "contrast": -0.004747152328491211,
+      "reference_proxy_auc": 0.49053374777491854
+    },
+    "ink_9um_-1_+2": {
+      "ink_mean": 0.31553757190704346,
+      "background_mean": 0.31979575753211975,
+      "contrast": -0.004258185625076294,
+      "reference_proxy_auc": 0.45251527144611264
+    },
+    "ink_9um_-1_-1": {
+      "ink_mean": 0.30916765332221985,
+      "background_mean": 0.31120848655700684,
+      "contrast": -0.0020408332347869873,
+      "reference_proxy_auc": 0.5099827038538275
+    },
+    "ink_9um_-1_-2": {
+      "ink_mean": 0.3114128112792969,
+      "background_mean": 0.31541475653648376,
+      "contrast": -0.00400194525718689,
+      "reference_proxy_auc": 0.49427681509944155
+    },
+    "studio_+1_+0": {
+      "ink_mean": 0.20546142756938934,
+      "background_mean": 0.211078479886055,
+      "contrast": -0.005617052316665649,
+      "reference_proxy_auc": 0.49639005616677556
+    },
+    "studio_+1_+1": {
+      "ink_mean": 0.21443870663642883,
+      "background_mean": 0.21107393503189087,
+      "contrast": 0.003364771604537964,
+      "reference_proxy_auc": 0.5382312717936256
+    },
+    "studio_+1_+2": {
+      "ink_mean": 0.21720701456069946,
+      "background_mean": 0.20788392424583435,
+      "contrast": 0.009323090314865112,
+      "reference_proxy_auc": 0.58270324318297
+    },
+    "studio_+1_-1": {
+      "ink_mean": 0.20297011733055115,
+      "background_mean": 0.20725372433662415,
+      "contrast": -0.004283607006072998,
+      "reference_proxy_auc": 0.5045261332445689
+    },
+    "studio_+1_-2": {
+      "ink_mean": 0.20093640685081482,
+      "background_mean": 0.19941343367099762,
+      "contrast": 0.0015229731798171997,
+      "reference_proxy_auc": 0.5209016303265634
+    },
+    "studio_-1_+0": {
+      "ink_mean": 0.6680903434753418,
+      "background_mean": 0.22812031209468842,
+      "contrast": 0.4399700164794922,
+      "reference_proxy_auc": 0.9461918537918811
+    },
+    "studio_-1_+1": {
+      "ink_mean": 0.6667076945304871,
+      "background_mean": 0.2215084731578827,
+      "contrast": 0.44519922137260437,
+      "reference_proxy_auc": 0.9503483289450012
+    },
+    "studio_-1_+2": {
+      "ink_mean": 0.634014904499054,
+      "background_mean": 0.2127096801996231,
+      "contrast": 0.42130523920059204,
+      "reference_proxy_auc": 0.9456069758826041
+    },
+    "studio_-1_-1": {
+      "ink_mean": 0.6630087494850159,
+      "background_mean": 0.23289009928703308,
+      "contrast": 0.4301186501979828,
+      "reference_proxy_auc": 0.941406621043967
+    },
+    "studio_-1_-2": {
+      "ink_mean": 0.6307063102722168,
+      "background_mean": 0.23434953391551971,
+      "contrast": 0.3963567614555359,
+      "reference_proxy_auc": 0.9293639648560968
+    }
+  }
+}

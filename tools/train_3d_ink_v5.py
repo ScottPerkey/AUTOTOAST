@@ -1,4 +1,4 @@
-"""Training loop for the audited v5 volumetric ink dataset."""
+"""Training loop for the audited reviewed volumetric ink datasets."""
 
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -14,19 +14,27 @@ from pipeline.profiles import ROOT
 from tools.prepare_3d_ink_v5 import WINDOW, validate_rows
 from tools.train_3d_ink import (
     InkUNet3D, WEIGHT_DECAY, atomic_checkpoint, balanced_sampler, calibrated_pos_weight,
-    masked_loss, mixed_precision, normal_slab_logits, normalize_ct,
+    ct_features, masked_loss, mixed_precision, normal_slab_logits, normalize_ct,
 )
 
 CHECKPOINTS = ROOT / "checkpoints/ink3d_v5"
+V6_CHECKPOINTS = ROOT / "checkpoints/ink3d_v6"
 AUX_WEIGHT = 0.25
 NORMAL_OFFSETS = (-1.5, -1, -0.5, 0, 0.5, 1, 1.5)
 
 
-def read_manifest(directory, variant):
+def read_manifest(directory, variant, *, version=5):
     path = directory / "manifest.json"
     data = path.read_bytes()
     manifest = json.loads(data)
-    validate_rows(manifest)
+    if version == 6:
+        from tools.prepare_3d_ink_v6 import validate_v6
+
+        validate_v6(manifest)
+        if variant != "reviewed":
+            raise ValueError("The strict v6 holdout accepts only reviewed training sources")
+    else:
+        validate_rows(manifest)
     if variant == "reviewed+studio":
         if manifest["audit"]["studio_holdout_rows"] or not manifest["audit"]["studio_eligible_for_w044"]:
             raise ValueError("Studio Soft-loss inherited w044 training rows. This arm fails the holdout exclusion audit.")
@@ -62,7 +70,9 @@ class ReviewedCrops(Dataset):
         row = self.rows[index]
         with np.load(self.directory / row["file"], allow_pickle=False) as crop:
             ct = crop["ct"]
-            zyx = np.nonzero(crop["loss_weight"])
+            weight = crop["loss_weight"]
+            zyx = np.nonzero(weight)
+            weights = weight[zyx].astype(np.float32)
             targets = crop["ink_target"][zyx].astype(np.float32)
             xyz = np.stack(zyx[::-1], axis=1)
             support = crop["aux_keep"]
@@ -70,14 +80,19 @@ class ReviewedCrops(Dataset):
         ct, xyz, axes, signs, shift = augment_geometry(ct, xyz)
         xyz = xyz.astype(np.int64)
         indices = np.ravel_multi_index(xyz[:, ::-1].T, (WINDOW,) * 3)
-        if (len(targets) != row["pos_supervised"] + row["neg_supervised"]
-                or int(np.count_nonzero(targets >= 0.5)) != row["pos_supervised"]):
+        reviewed = weights == 1
+        gap = weights == 0.5
+        if (not np.all(reviewed | gap) or np.any(targets[gap])
+                or int(gap.sum()) != row.get("gap_supervised", 0)
+                or int(reviewed.sum()) != row["pos_supervised"] + row["neg_supervised"]
+                or int(np.count_nonzero(targets[reviewed] >= 0.5)) != row["pos_supervised"]):
             raise ValueError(f"Wrong supervised voxel counts: {row['file']}")
         points = (points[:, axes] * signs + shift).astype(np.float32)
         normals = (normals[:, axes] * signs).astype(np.float32)
         return (torch.from_numpy(np.ascontiguousarray(ct)), torch.from_numpy(indices),
-                torch.from_numpy(targets), torch.from_numpy(points), torch.from_numpy(normals),
-                torch.from_numpy(labels), row["voxel_um"], row["scan"])
+                torch.from_numpy(targets), torch.from_numpy(weights), torch.from_numpy(points),
+                torch.from_numpy(normals), torch.from_numpy(labels), row["voxel_um"], row["scan"],
+                row["pos_supervised"] + row["neg_supervised"])
 
 
 def scanner_augmentation(ct):
@@ -87,54 +102,67 @@ def scanner_augmentation(ct):
             + torch.randn_like(ct) * random.uniform(0, 0.035))
 
 
-def loss_and_counts(outputs, indices, targets, points, normals, labels, pos_weight, shift):
+def loss_and_counts(outputs, indices, targets, weights, points, normals, labels, pos_weight, shift):
     logits = outputs["ink_logits"]
     exact = logits.flatten()[indices].float()
     shifted = exact - shift
     # The weighted BCE estimates shifted log odds. Apply the same correction
     # in Dice, epoch diagnostics and raw-CT inference.
-    bce = F.binary_cross_entropy_with_logits(exact, targets, pos_weight=pos_weight)
+    bce = F.binary_cross_entropy_with_logits(exact, targets, pos_weight=pos_weight, reduction="none")
+    bce = (bce * weights).sum() / weights.sum()
     prob = shifted.sigmoid()
-    dice = 1 - (2 * (prob * targets).sum() + 1e-5) / (prob.sum() + targets.sum() + 1e-5)
+    dice = 1 - (2 * (prob * targets * weights).sum() + 1e-5) / (((prob + targets) * weights).sum() + 1e-5)
     pooled = normal_slab_logits(logits, points, normals, NORMAL_OFFSETS)
     surface = masked_loss(pooled - shift, labels, torch.ones_like(labels))
-    return bce + dice + AUX_WEIGHT * surface, (shifted.detach() >= 0).sum()
+    return bce + dice + AUX_WEIGHT * surface, ((shifted.detach() >= 0) & (weights == 1)).sum()
+
+
+def balanced_tail(by_scroll):
+    distributions = [np.unique(np.concatenate(group), return_counts=True) for group in by_scroll.values()]
+    thresholds, indices = np.unique(np.concatenate([v for v, _ in distributions]), return_inverse=True)
+    weights = np.concatenate([counts / counts.sum() for _, counts in distributions]) / len(distributions)
+    mass = np.bincount(indices, weights=weights)
+    return thresholds, np.cumsum(mass[::-1])[::-1]
 
 
 @torch.inference_mode()
-def export_calibrated(dataset, output, variant, device):
+def export_calibrated(dataset, output, variant, device, *, version=5, max_spill=None):
     """Fit the global 0.5 operating point using only supervised training voxels."""
     from tools.infer_3d_ink import load_checkpoint
 
-    rows, digest = read_manifest(dataset, variant)
+    rows, digest = read_manifest(dataset, variant, version=version)
     model, state = load_checkpoint(output / "last.pt", device)
-    if state["version"] != 5 or state["manifest_sha256"] != digest or state["recipe"]["smoke"]:
-        raise ValueError("Calibration requires a matching full v5 checkpoint")
+    if state["version"] != version or state["manifest_sha256"] != digest or state["recipe"]["smoke"]:
+        raise ValueError("Calibration requires a matching full reviewed checkpoint")
     if state["epoch"] != state["recipe"]["planned_epochs"]:
         raise ValueError("Calibration requires the final epoch")
     by_scroll = defaultdict(list)
+    spill_by_scroll = defaultdict(list)
     positives, annotated = Counter(), Counter()
     for row in rows:
         if row["split"] != "train":
             continue
         scan = row["scan"]
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
-            ct = normalize_ct(torch.from_numpy(crop["ct"]).to(device)[None, None])
-            mask = crop["loss_weight"] > 0
+            ct = ct_features(torch.from_numpy(crop["ct"]).to(device)[None, None], model.input_channels)
+            mask = crop["loss_weight"] == 1
+            if max_spill is not None:
+                positive = (crop["labels"] == 1) & crop["aux_keep"]
+                points, normals = (torch.from_numpy(crop[key][positive]).to(device)
+                                   for key in ("points", "normals"))
         spacing = torch.tensor([row["voxel_um"]], device=device)
         with mixed_precision(device):
             logits = model(ct, spacing)["ink_logits"][0, 0]
         by_scroll[scan].append(logits.float().cpu().numpy()[mask])
+        if max_spill is not None:
+            peaks = normal_slab_logits(logits[None, None], points, normals, (-6, -4, 4, 6))
+            spill_by_scroll[scan].append(peaks.cpu().numpy())
         positives[scan] += row["pos_supervised"]
         annotated[scan] += int(mask.sum())
 
-    distributions = [np.unique(np.concatenate(group), return_counts=True) for group in by_scroll.values()]
-    thresholds, indices = np.unique(np.concatenate([v for v, _ in distributions]), return_inverse=True)
+    thresholds, fraction = balanced_tail(by_scroll)
     if len(thresholds) < 2 or not np.isfinite(thresholds).all():
         raise ValueError("A constant or nonfinite model cannot calibrate its operating point")
-    weights = np.concatenate([counts / counts.sum() for _, counts in distributions]) / len(distributions)
-    mass = np.bincount(indices, weights=weights)
-    fraction = np.cumsum(mass[::-1])[::-1]
     prevalence = float(np.mean([positives[s] / annotated[s] for s in annotated]))
     operating = int(np.argmin(np.abs(fraction - prevalence)))
     shift = float(thresholds[operating])
@@ -145,9 +173,26 @@ def export_calibrated(dataset, output, variant, device):
                        class_weight_only_logit_shift=state["ink_logit_shift"],
                        balanced_prevalence=prevalence, balanced_positive_fraction=float(fraction[operating]),
                        annotated_voxels=dict(annotated))
+    filename = "calibrated.pt"
+    if max_spill is not None:
+        peaks, tail = balanced_tail(spill_by_scroll)
+        if not np.isfinite(peaks).all():
+            raise ValueError("Training spill scores are nonfinite")
+        # Move the threshold only as far as the training spill constraint requires.
+        boundary = int(np.count_nonzero(tail > max_spill))
+        if boundary:
+            upper = float(peaks[boundary]) if boundary < len(peaks) else float(peaks[-1]) + 1e-4
+            shift = max(shift, (float(peaks[boundary - 1]) + upper) / 2)
+        exact_index = int(np.searchsorted(thresholds, shift))
+        spill_index = int(np.searchsorted(peaks, shift))
+        calibration.update(method="match_training_prevalence_with_training_spill_cap",
+                           logit_shift=shift, max_training_spill=max_spill,
+                           balanced_positive_fraction=float(fraction[exact_index]) if exact_index < len(fraction) else 0.0,
+                           balanced_spill_fraction=float(tail[spill_index]) if spill_index < len(tail) else 0.0)
+        filename = "spill_calibrated.pt"
     state.update(ink_logit_shift=shift, calibration=calibration)
     del state["optimizer"], state["scheduler"]
-    atomic_checkpoint(output / "calibrated.pt", state)
+    atomic_checkpoint(output / filename, state)
     print(json.dumps(calibration, allow_nan=False), flush=True)
 
 
@@ -160,7 +205,8 @@ def run(args):
     if args.batch_size != 1 or args.width < 4 or args.width % 4 or args.workers < 0 or args.epochs < 1:
         raise ValueError("Use batch size 1, positive epochs, width divisible by 4 and nonnegative workers")
     torch.set_num_threads(2)
-    rows, digest = read_manifest(args.dataset, args.variant)
+    version = 6 if args.v6 else 5
+    rows, digest = read_manifest(args.dataset, args.variant, version=version)
     train = [row for row in rows if row["split"] == "train"]
     test = [row for row in rows if row["split"] == "test"]
     positives = sum(row["pos_supervised"] for row in train)
@@ -177,6 +223,8 @@ def run(args):
     # Packing 2³ voxels into channels preserves their values and produces one
     # logit per native voxel while the U-Net processes a 64³ feature grid.
     config = dict(width=args.width, architecture="se_aspp", input_stride=2, predict_sheet=False)
+    if version == 6:
+        config["input_channels"] = 3
     recipe = dict(variant=args.variant, seed=args.seed, weight_decay=WEIGHT_DECAY,
                   draws_per_epoch=draws, normal_aux_weight=AUX_WEIGHT, planned_epochs=args.epochs,
                   ink_pos_weight=weight, pos_supervised=positives, neg_supervised=negatives,
@@ -192,7 +240,7 @@ def run(args):
     start = 1
     if args.resume:
         state = torch.load(path, map_location="cpu", weights_only=True)
-        if (state["version"] != 5 or state["manifest_sha256"] != digest
+        if (state["version"] != version or state["manifest_sha256"] != digest
                 or state["model_config"] != config or state["recipe"] != recipe):
             raise ValueError("Resume requires the same data, schedule and model settings")
         model.load_state_dict(state["model"])
@@ -226,19 +274,22 @@ def run(args):
         count = 0
         sampled = Counter()
         lr = optimizer.param_groups[0]["lr"]
-        for step, (ct, indices, targets, points, normals, labels, spacing, scan) in enumerate(loader, 1):
+        for step, sample in enumerate(loader, 1):
+            ct, indices, targets, weights, points, normals, labels, spacing, scan, reviewed = sample
             sampled[scan] += 1
-            count += len(targets)
-            ct, indices, targets, points, normals, labels = (
-                a.to(device) for a in (ct, indices, targets, points, normals, labels)
+            count += reviewed
+            ct, indices, targets, weights, points, normals, labels = (
+                a.to(device) for a in (ct, indices, targets, weights, points, normals, labels)
             )
             tensor = scanner_augmentation(normalize_ct(ct[None, None]))
+            if version == 6:
+                tensor = ct_features(tensor, model.input_channels)
             spacing = torch.tensor([spacing], device=device)
             optimizer.zero_grad(set_to_none=True)
             with mixed_precision(device):
                 outputs = model(tensor, spacing)
             loss, predicted_positive = loss_and_counts(
-                outputs, indices, targets, points, normals, labels, pos_weight, shift,
+                outputs, indices, targets, weights, points, normals, labels, pos_weight, shift,
             )
             loss.backward()
             optimizer.step()
@@ -250,7 +301,7 @@ def run(args):
         holdout, _ = evaluate_w044(model, args.dataset, test if not args.smoke else test[:4], device, shift)
         metrics = dict(epoch=epoch, lr=lr, train_loss=mean / draws, train_cubes_by_scroll=dict(sampled),
                        train_pred_positive_fraction_at_05=predicted / count, holdout=holdout)
-        state = dict(version=5, epoch=epoch, model=model.state_dict(), model_config=config,
+        state = dict(version=version, epoch=epoch, model=model.state_dict(), model_config=config,
                      window_size=WINDOW, ct_normalization="zscore", ink_logit_shift=shift,
                      recipe=recipe, optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
                      manifest_sha256=digest, metrics=metrics)
@@ -261,4 +312,4 @@ def run(args):
 
 
     if not args.smoke:
-        export_calibrated(args.dataset, args.output, args.variant, device)
+        export_calibrated(args.dataset, args.output, args.variant, device, version=version)

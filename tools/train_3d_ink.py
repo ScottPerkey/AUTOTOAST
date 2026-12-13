@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from contextlib import nullcontext
 import fcntl
+from functools import lru_cache
 import json
 from pathlib import Path
 import random
@@ -40,6 +41,39 @@ def normalize_ct(ct, mode="zscore"):
         raise ValueError(f"Unknown CT normalization: {mode}")
     std, mean = torch.std_mean(ct, dim=(-3, -2, -1), correction=0, keepdim=True)
     return (ct - mean) / std.clamp_min(1e-3)
+
+
+@lru_cache(maxsize=8)
+def gaussian_kernel(sigma, device):
+    radius = int(4 * sigma)
+    offsets = torch.arange(-radius, radius + 1, device=device, dtype=torch.float32)
+    kernel = torch.exp(-0.5 * (offsets / sigma).square())
+    return kernel / kernel.sum()
+
+
+def gaussian_blur(ct, sigma):
+    kernel = gaussian_kernel(sigma, ct.device)
+    radius = len(kernel) // 2
+    for axis in range(3):
+        shape = [1, 1, 1, 1, 1]
+        shape[4 - axis] = len(kernel)
+        pad = [0] * 6
+        pad[2 * axis:2 * axis + 2] = [radius, radius]
+        ct = F.conv3d(F.pad(ct, pad, mode="replicate"), kernel.reshape(shape))
+    return ct
+
+
+def ct_features(ct, input_channels, normalization="zscore"):
+    ct = normalize_ct(ct, normalization)
+    if input_channels == 1:
+        return ct
+    padded = F.pad(ct, (1, 1, 1, 1, 1, 1), mode="replicate")
+    dz = (padded[:, :, 2:, 1:-1, 1:-1] - padded[:, :, :-2, 1:-1, 1:-1]) * 0.5
+    dy = (padded[:, :, 1:-1, 2:, 1:-1] - padded[:, :, 1:-1, :-2, 1:-1]) * 0.5
+    dx = (padded[:, :, 1:-1, 1:-1, 2:] - padded[:, :, 1:-1, 1:-1, :-2]) * 0.5
+    gradient = (dx.square() + dy.square() + dz.square()).sqrt()
+    ridge = gaussian_blur(ct, 1.0) - gaussian_blur(ct, 2.5)
+    return torch.cat((ct, normalize_ct(gradient), normalize_ct(ridge)), dim=1)
 
 
 def calibrated_pos_weight(positive, negative):
@@ -117,7 +151,8 @@ class ResidualFiLM(nn.Module):
 class InkUNet3D(nn.Module):
     """Four-level residual U-Net with scale and bias modulation at each level."""
 
-    def __init__(self, width=8, architecture="se_aspp", input_stride=1, predict_sheet=True):
+    def __init__(self, width=8, architecture="se_aspp", input_stride=1, predict_sheet=True,
+                 input_channels=1):
         super().__init__()
         if architecture not in ("residual", "se_aspp"):
             raise ValueError(f"Unknown architecture: {architecture}")
@@ -128,8 +163,11 @@ class InkUNet3D(nn.Module):
         channels = [width * 2**level for level in range(4)]
         if input_stride not in (1, 2):
             raise ValueError("Expected an input stride of one or two")
+        if input_channels not in (1, 3):
+            raise ValueError("Expected single-channel CT or three-channel CT features")
         self.input_stride = input_stride
-        self.stem = nn.Conv3d(input_stride**3, width, 3, padding=1)
+        self.input_channels = input_channels
+        self.stem = nn.Conv3d(input_channels * input_stride**3, width, 3, padding=1)
         self.encoder = nn.ModuleList(ResidualFiLM(c, c, embedding, attention=attention) for c in channels)
         self.down = nn.ModuleList(nn.Conv3d(a, b, 2, stride=2)
                                   for a, b in zip(channels[:-1], channels[1:]))
@@ -144,10 +182,10 @@ class InkUNet3D(nn.Module):
 
     def pack_voxels(self, ct):
         stride = self.input_stride
-        batch, _, z, y, x = ct.shape
-        grid = ct.reshape(batch, z // stride, stride, y // stride, stride, x // stride, stride)
-        return grid.permute(0, 2, 4, 6, 1, 3, 5).reshape(
-            batch, stride**3, z // stride, y // stride, x // stride
+        batch, channels, z, y, x = ct.shape
+        grid = ct.reshape(batch, channels, z // stride, stride, y // stride, stride, x // stride, stride)
+        return grid.permute(0, 1, 3, 5, 7, 2, 4, 6).reshape(
+            batch, channels * stride**3, z // stride, y // stride, x // stride
         )
 
     def unpack_voxels(self, values):
@@ -419,12 +457,16 @@ def run_legacy(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     from tools.prepare_3d_ink_v5 import DATASET as REVIEWED_DATASET
-    from tools.train_3d_ink_v5 import CHECKPOINTS as V5_CHECKPOINTS, export_calibrated, run
+    from tools.prepare_3d_ink_v6 import DATASET as V6_DATASET
+    from tools.train_3d_ink_v5 import CHECKPOINTS as V5_CHECKPOINTS, V6_CHECKPOINTS, export_calibrated, run
 
-    parser.add_argument("--dataset", type=Path, default=REVIEWED_DATASET)
+    parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--v6", action="store_true", help="Train with structural CT channels and inter-wrap negatives")
     parser.add_argument("--variant", choices=("reviewed", "reviewed+studio"), default="reviewed")
     parser.add_argument("--export-calibrated", action="store_true",
-                        help="Export a completed v5 checkpoint with the training-only operating point")
+                        help="Export a completed reviewed checkpoint with the training-only operating point")
+    parser.add_argument("--max-training-spill", type=float,
+                        help="Export a v6 operating point that also caps the training spill proxy")
     parser.add_argument("--draws-per-epoch", type=int)
     parser.add_argument("--legacy-v3", action="store_true", help="Use the distilled v3 training format")
     parser.add_argument("--output", type=Path)
@@ -437,13 +479,28 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="Use up to four cubes per scan and split")
     parser.add_argument("--resume", action="store_true", help="Continue from last.pt")
     args = parser.parse_args()
+    if args.max_training_spill is not None and (
+        not args.export_calibrated or not 0 < args.max_training_spill < 1
+    ):
+        parser.error("--max-training-spill requires --export-calibrated and a fraction between 0 and 1")
+    if args.v6 and args.legacy_v3:
+        parser.error("--v6 and --legacy-v3 select different training formats")
+    args.dataset = args.dataset or (V6_DATASET if args.v6 else REVIEWED_DATASET)
     args.legacy_v3 = args.legacy_v3 or args.dataset.resolve() == DATASET
+    args.v6 = args.v6 or args.dataset.resolve() == V6_DATASET
+    if args.v6 and args.legacy_v3:
+        parser.error("The distilled v3 dataset is incompatible with --v6")
+    if args.max_training_spill is not None and not args.v6:
+        parser.error("--max-training-spill requires a v6 dataset")
     if args.legacy_v3 and args.dataset == REVIEWED_DATASET:
         args.dataset = DATASET
     args.dataset = args.dataset.resolve()
-    checkpoints = CHECKPOINTS if args.legacy_v3 else V5_CHECKPOINTS
+    checkpoints = V6_CHECKPOINTS if args.v6 else V5_CHECKPOINTS
+    if args.legacy_v3:
+        checkpoints = CHECKPOINTS
     args.output = args.output or (checkpoints / "smoke" if args.smoke else checkpoints)
-    args.epochs = args.epochs if args.epochs is not None else (1 if args.smoke else 15)
+    if args.epochs is None:
+        args.epochs = 1 if args.smoke else (18 if args.v6 else 15)
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / ".train.lock").open("a") as lock:
         try:
@@ -452,8 +509,9 @@ def main():
             parser.error(f"Training already holds the output directory: {args.output}")
         if args.export_calibrated:
             if args.legacy_v3:
-                parser.error("Calibration export requires a v5 dataset")
-            export_calibrated(args.dataset, args.output, args.variant, torch.device(args.device))
+                parser.error("Calibration export requires a reviewed dataset")
+            export_calibrated(args.dataset, args.output, args.variant, torch.device(args.device),
+                              version=6 if args.v6 else 5, max_spill=args.max_training_spill)
         else:
             (run_legacy if args.legacy_v3 else run)(args)
 

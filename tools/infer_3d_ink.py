@@ -22,7 +22,7 @@ import torch
 from pipeline.ct import open_native_ct
 from pipeline.profiles import available_scans, native_pitch_um
 from tools.distill_3d_ink import CUBE, box_average, ct_factor
-from tools.train_3d_ink import CHECKPOINTS, InkUNet3D, mixed_precision, normalize_ct
+from tools.train_3d_ink import CHECKPOINTS, InkUNet3D, ct_features, mixed_precision
 
 MAX_SIDE_UM = 2420
 FADE = 16
@@ -85,8 +85,41 @@ def context_window(ct, core, window_size):
 
 
 @torch.inference_mode()
+def predict_window(ct, model, spacing, *, normalization="zscore", ink_logit_shift=0.0, tta=False):
+    """Return calibrated logits, averaging aligned probabilities for four XY views."""
+    features = ct_features(ct, model.input_channels, normalization)
+    views = ((0, ()), (1, ()), (0, (-1,)), (0, (-2,))) if tta else ((0, ()),)
+    total = {}
+    for turns, flips in views:
+        view = features.rot90(turns, (-2, -1)) if turns else features
+        if flips:
+            view = view.flip(flips)
+        with mixed_precision(ct.device):
+            outputs = model(view, spacing)
+        for head, values in outputs.items():
+            logits = values.float()
+            if head == "ink_logits":
+                logits = logits - ink_logit_shift
+            if not tta:
+                total[head] = logits
+                continue
+            if flips:
+                logits = logits.flip(flips)
+            if turns:
+                logits = logits.rot90(-turns, (-2, -1))
+            probability = logits.sigmoid()
+            if head in total:
+                total[head] += probability
+            else:
+                total[head] = probability
+    if tta:
+        return {head: (probability / len(views)).logit(eps=1e-7) for head, probability in total.items()}
+    return total
+
+
+@torch.inference_mode()
 def sliding_windows(ct, model, device, voxel_um, *, window_size=CUBE,
-                    ct_normalization="unit", ink_logit_shift=0.0, heads=HEADS):
+                    ct_normalization="unit", ink_logit_shift=0.0, heads=HEADS, tta=False):
     probabilities = [np.zeros(ct.shape, dtype=np.float32) for _ in heads]
     coverage = np.zeros_like(probabilities[0])
     spacing = torch.tensor([voxel_um], device=device)
@@ -95,13 +128,11 @@ def sliding_windows(ct, model, device, voxel_um, *, window_size=CUBE,
     plan = ((whole, 1.0),) if direct else tile_plan(ct.shape, CUBE)
     for region, weight in plan:
         window, inner = (ct, whole) if direct else context_window(ct, region, window_size)
-        tensor = normalize_ct(torch.from_numpy(window).to(device)[None, None], ct_normalization)
-        with mixed_precision(device):
-            predictions = model(tensor, spacing)
+        tensor = torch.from_numpy(window).to(device)[None, None]
+        predictions = predict_window(tensor, model, spacing, normalization=ct_normalization,
+                                     ink_logit_shift=ink_logit_shift, tta=tta)
         for head, volume in zip(heads, probabilities):
-            logits = predictions[f"{head}_logits"][0, 0][inner].float()
-            shift = ink_logit_shift if head == "ink" else 0.0
-            prob = (logits - shift).sigmoid().cpu().numpy()
+            prob = predictions[f"{head}_logits"][0, 0][inner].sigmoid().cpu().numpy()
             volume[region] += prob * weight
         coverage[region] += weight
     if coverage.min() <= 0:
@@ -159,20 +190,22 @@ def load_checkpoint(checkpoint, device):
     config = dict(state["model_config"])
     if state["version"] == 1:
         config["architecture"] = "residual"
-    elif state["version"] not in (2, 5):
+    elif state["version"] not in (2, 5, 6):
         raise ValueError("Unsupported volumetric ink checkpoint")
     if state.get("window_size", CUBE) not in INFERENCE_WINDOWS:
         raise ValueError("Unsupported checkpoint inference window")
     model = InkUNet3D(**config).to(device)
-    if state["version"] == 5:
+    if state["version"] in (5, 6):
         if state["ct_normalization"] != "zscore" or state["window_size"] != 128:
-            raise ValueError("Unsupported v5 normalization or inference window")
+            raise ValueError("Unsupported reviewed checkpoint normalization or inference window")
+        if state["version"] == 6 and model.input_channels != 3:
+            raise ValueError("The v6 checkpoint must use three CT channels")
         model.to(memory_format=torch.channels_last_3d)
     model.load_state_dict(state["model"])
     return model.eval(), state
 
 
-def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manifest=None):
+def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manifest=None, tta=False):
     low = np.asarray(low, dtype=int)
     high = np.asarray(high, dtype=int)
     if np.any(low < 0) or np.any(high <= low):
@@ -187,7 +220,7 @@ def predict_crop(scan, low, high, checkpoint, device, output, *, expected_manife
     window_config = dict(window_size=state.get("window_size", CUBE),
                          ct_normalization=state.get("ct_normalization", "unit"),
                          ink_logit_shift=state.get("ink_logit_shift", 0.0),
-                         heads=HEADS if model.sheet is not None else ("ink",))
+                         heads=HEADS if model.sheet is not None else ("ink",), tta=tta)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".inference-") as temporary:
         destination = Path(temporary) / "prediction"
@@ -241,9 +274,10 @@ def main():
     parser.add_argument("--checkpoint", type=Path, default=V5_CHECKPOINTS / "calibrated.pt")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--tta", action="store_true", help="Average four XY rotation and flip views")
     args = parser.parse_args()
     predict_crop(args.scan, args.low_xyz, args.high_xyz, args.checkpoint,
-                 torch.device(args.device), args.output)
+                 torch.device(args.device), args.output, tta=args.tta)
 
 
 if __name__ == "__main__":

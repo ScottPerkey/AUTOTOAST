@@ -25,8 +25,8 @@ from tools.distill_3d_ink import (
     BLOCK_SIZE, CUBE, DATASET, PREVIOUS_DATASET, contrast_normalize, load_manifest, studio_probability,
     validation_block,
 )
-from tools.infer_3d_ink import CHECKPOINTS, load_checkpoint, predict_crop
-from tools.train_3d_ink import mixed_precision, normal_slab_logits, normalize_ct
+from tools.infer_3d_ink import CHECKPOINTS, load_checkpoint, predict_crop, predict_window
+from tools.train_3d_ink import normal_slab_logits
 
 SCAN = "PHerc0306B"
 ASSEMBLY = ROOT / "outputs/pherc0306b_w074_full/stitched/assembly_0001"
@@ -141,7 +141,7 @@ def reviewed_metrics(labels, scores):
 
 
 @torch.inference_mode()
-def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False):
+def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False, tta=False):
     """Score the fixed v4 surface footprint with both the exact voxel and the v4 slab."""
     from tools.prepare_3d_ink_v5 import HALO
 
@@ -160,9 +160,7 @@ def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False):
             samples["labels"].append(crop["labels"][mask])
         points, normals = points[inside], normals[inside]
         spacing = torch.tensor([row["voxel_um"]], device=device)
-        with mixed_precision(device):
-            output = model(normalize_ct(ct), spacing)
-        logits = output["ink_logits"].float() - shift
+        logits = predict_window(ct, model, spacing, ink_logit_shift=shift, tta=tta)["ink_logits"]
         voxel = (points + 0.5).floor().long()
         x, y, z = voxel.T
         samples["exact"].append(logits[0, 0, z, y, x].sigmoid().cpu().numpy())
@@ -183,7 +181,7 @@ def evaluate_w044(model, dataset, rows, device, shift, *, collect_image=False):
     return metrics, images
 
 
-def w044_comparison(path, images, *, stretch=False):
+def w044_comparison(path, images, *, version, stretch=False):
     _, uv, labels, _, slab = images
     y, x = (uv - uv.min(axis=0)).T
     height, width = int(y.max()) + 1, int(x.max()) + 1
@@ -194,7 +192,7 @@ def w044_comparison(path, images, *, stretch=False):
     low, high = np.percentile(slab, (5, 95)) if stretch else (0.0, 1.0)
     display = np.clip((slab - low) / max(high - low, 1e-6), 0, 1)
     for i, (name, values) in enumerate((
-        ("w044 reviewed ground truth", labels), ("v5 unfolded ink prediction", display),
+        ("w044 reviewed ground truth", labels), (f"v{version} unfolded ink prediction", display),
     )):
         panel = np.full((height, width, 3), (34, 37, 43), dtype=np.uint8)
         panel[y, x] = np.rint(255 * values[:, None]).astype(np.uint8)
@@ -210,22 +208,33 @@ def w044_comparison(path, images, *, stretch=False):
 def main_w044(args):
     from tools.train_3d_ink_v5 import read_manifest
 
-    rows, digest = read_manifest(args.dataset, args.variant)
     device = torch.device(args.device)
     model, checkpoint = load_checkpoint(args.checkpoint, device)
-    if checkpoint["version"] != 5 or checkpoint["manifest_sha256"] != digest:
-        raise ValueError("Expected a v5 checkpoint for this exact dataset and arm")
+    version = checkpoint["version"]
+    if version not in (5, 6):
+        raise ValueError("Expected a reviewed checkpoint for w044")
+    if args.dataset is None:
+        if version == 6:
+            from tools.prepare_3d_ink_v6 import DATASET as V6_DATASET
+            args.dataset = V6_DATASET
+        else:
+            from tools.prepare_3d_ink_v5 import DATASET as REVIEWED_DATASET
+            args.dataset = REVIEWED_DATASET
+    rows, digest = read_manifest(args.dataset, args.variant, version=version)
+    if checkpoint["manifest_sha256"] != digest:
+        raise ValueError("Expected a checkpoint for this exact dataset and arm")
     test = [row for row in rows if row["split"] == "test"]
     metrics, images = evaluate_w044(model, args.dataset, test, device, checkpoint["ink_logit_shift"],
-                                    collect_image=True)
+                                    collect_image=True, tta=args.tta)
     args.output.mkdir(parents=True, exist_ok=True)
-    image = args.output / "w044_gt_vs_v5_pred.png"
-    contrast_image = args.output / "w044_gt_vs_v5_pred_contrast.png"
-    w044_comparison(image, images)
-    w044_comparison(contrast_image, images, stretch=True)
+    image = args.output / f"w044_gt_vs_v{version}_pred.png"
+    contrast_image = args.output / f"w044_gt_vs_v{version}_pred_contrast.png"
+    w044_comparison(image, images, version=version)
+    w044_comparison(contrast_image, images, version=version, stretch=True)
     metrics.update(checkpoint=str(args.checkpoint.resolve()), epoch=checkpoint["epoch"], variant=args.variant,
                    manifest_sha256=digest, image=str(image.resolve()),
-                   contrast_image=str(contrast_image.resolve()), calibration=checkpoint.get("calibration"))
+                   contrast_image=str(contrast_image.resolve()), calibration=checkpoint.get("calibration"),
+                   tta_views=4 if args.tta else 1)
     atomic_json(args.output / "w044_metrics.json", metrics)
     print(json.dumps(metrics, allow_nan=False), flush=True)
 
@@ -235,6 +244,7 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--dataset", type=Path, help="Dataset used by the checkpoint")
     parser.add_argument("--w044", action="store_true", help="Score the fixed reviewed w044 holdout")
+    parser.add_argument("--tta", action="store_true", help="Average four XY rotation and flip views")
     parser.add_argument("--variant", choices=("reviewed", "reviewed+studio"), default="reviewed")
     parser.add_argument("--legacy-dataset", action="store_true", help="Use the v2 distillation manifest")
     parser.add_argument("--output", type=Path, required=True)
@@ -243,11 +253,9 @@ def main():
     parser.add_argument("--high-xyz", nargs=3, type=int, default=HIGH_XYZ)
     args = parser.parse_args()
     if args.w044:
-        from tools.prepare_3d_ink_v5 import DATASET as REVIEWED_DATASET
         from tools.train_3d_ink_v5 import CHECKPOINTS as V5_CHECKPOINTS
         calibrated = V5_CHECKPOINTS / "calibrated.pt"
         args.checkpoint = args.checkpoint or (calibrated if calibrated.is_file() else V5_CHECKPOINTS / "last.pt")
-        args.dataset = args.dataset or REVIEWED_DATASET
         return main_w044(args)
     args.dataset = args.dataset or DATASET
     args.checkpoint = args.checkpoint or CHECKPOINTS / "best.pt"
@@ -259,7 +267,7 @@ def main():
     if not len(uv):
         parser.error("Crop contains no valid w074 surface pixels")
     crop = predict_crop(SCAN, low, high, args.checkpoint, torch.device(args.device),
-                        args.output / "volume", expected_manifest=manifest_digest)
+                        args.output / "volume", expected_manifest=manifest_digest, tta=args.tta)
     volume = tifffile.memmap(args.output / "volume/ink_probability_3d.tif", mode="r")
     teacher = tifffile.imread(teacher_path).ravel()[uv]
     prediction, inside, held_out = unfold(volume, points, normals,

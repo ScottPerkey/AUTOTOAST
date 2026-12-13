@@ -36,6 +36,7 @@ MANIFEST_VERSION = 4
 MIN_INK_FRACTION, MAX_INK_FRACTION = 0.01, 0.15
 MIN_INK_SCORE = 0.45
 TRACE_SHA256 = "812ffe2b42b3293974052ebbee60a0fe939ca2bfc3f03a517a0bc2e2339e5da2"
+TRACE_W044_REFERENCE = "https://github.com/Jashann/vesuvius-scrolling/blob/main/docs/TRACE.md#2-data"
 S1_CHECKPOINT = "checkpoints/1667_iter5"
 # TRACE v3B uses the organizer-permitted ink_9um initialization. The PHerc1667
 # iteration-5 checkpoint was fine-tuned on PHerc1667 segment l_2.
@@ -177,6 +178,25 @@ def describe(path):
     name = local_path(path)
     with path.open("rb") as stream:
         return {"path": name, "sha256": file_digest(stream, "sha256").hexdigest()}
+
+
+def audit_trace_w044():
+    """Audit the recto TRACE maps proposed for the strict w044 training set."""
+    audit = {}
+    for root in ("pherc0306b_w074", "pherc0306b_25mm"):
+        folder = ROOT / "outputs" / root / "stitched/assembly_0001"
+        probability, report = (folder / name for name in TRACE_MAPS[root])
+        entry = dict(eligible=False, probability=local_path(probability))
+        if probability.is_file() and report.is_file():
+            metadata = read_report(report)
+            checkpoint = metadata.get("trace", metadata)
+            entry.update(report=describe(report), checkpoint_sha256=checkpoint.get("sha256"))
+        if entry.get("checkpoint_sha256") == TRACE_SHA256:
+            entry.update(blocked_training_segments=["w044"], reference=TRACE_W044_REFERENCE)
+        else:
+            entry["reason"] = "Missing TRACE provenance or unverified checkpoint lineage"
+        audit[root] = entry
+    return audit
 
 
 def studio_probability(folder, *, render=False):

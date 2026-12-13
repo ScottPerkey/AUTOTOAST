@@ -51,3 +51,18 @@ The eligible PHerc0306B pseudo-targets come from the existing Studio soft-loss a
 - `outputs/ink3d_v10/` holds the frozen crop partition, teacher audit, training history, and validation report when training runs.
 - `checkpoints/ink3d_v10/` holds prize checkpoints when the gate passes.
 - `autotoast-v10-ablation.service` waits for the control and mining services, runs the verified arm, and evaluates the gate. A passing gate launches `autotoast-ink3d-v10.service`.
+
+## Completed five-scroll run
+
+Training completed 25 epochs. The frozen replacement validation selected
+epoch 12, with a mean surface AUROC of 0.7082 and mean AP of 0.6375.
+
+| Validation scroll | Reviewed pixels | Surface AUROC | Average precision |
+| --- | ---: | ---: | ---: |
+| PHercParis4 | 1,766,205 | 0.8154 | 0.7362 |
+| PHerc1667 | 772,112 | 0.6010 | 0.5389 |
+
+The selected checkpoint subtracts 0.7029006481 from the raw logits before
+taking the sigmoid. The calibrated SHA-256 is
+`0ab0494efb55fb482a0abca78b1ed347dba5a6a546c242dc7cc9b49ffae2e308`.
+The local source report is `outputs/ink3d_v10/final_report.json`.

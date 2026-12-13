@@ -3,7 +3,7 @@
 Use this file as the starting point after `/new`. Geometry benchmark snapshot
 `baf8129` (December 10, 2026), followed by `87b4c9c` for dual-polarity Studio
 soft-loss inference. The [README](../README.md) records the full audited claims
-and prize roadmap. [Architecture](ARCHITECTURE.md) describes the active code.
+and volumetric ink progression. [Architecture](ARCHITECTURE.md) describes the active code.
 
 ## Current state
 
@@ -38,29 +38,25 @@ meshes are unpublished. Vesuvius-Lasagna is a direct CT and ARAP baseline.
 [HerculeX](https://github.com/adambetka2/HerculeX#earlier-level-mode-results) ·
 [Vesuvius-Lasagna](https://github.com/nathanvendrell-cpu/vesuvius-lasagna-unroll)
 
-## Next work
+## Volumetric ink and First Letters
 
-The **$150,000 3D Ink Detection Prize** closes **January 10, 2027 at
-11:59 p.m. Pacific**. Use certified CT geometry and aligned ink maps to
-back-project TRACE v3B × A-hn and `studio-softloss-20261023` predictions into
-voxel pseudo-labels. Train a spacing-aware student on ROCm (`gfx1201`) and
-evaluate unchanged across scrolls on raw, at-most-2.5 mm CT crops. Use its
-output `P_ink(x, y, z)` as auxiliary evidence for wrap continuity and
-intercolumnia in the Grand Prize tracer. These steps remain planned.
+The [README progression](../README.md#3d-volumetric-ink) covers v1–v10.
+The active model is the DINOVOL and sign-invariant structure-tensor hybrid
+with a 3×3×16 normal-profile sampler and 18 dense profile channels. The
+[v10 ablation](ink3d_v10.md) added 395,886 verified blank targets and
+improved AUROC and reduced the spill proxy on w044 and PHerc0814. The
+five-scroll checkpoint uses both released sets for training. Its replacement
+validation on spatially disjoint PHercParis4 and PHerc1667 blocks reached
+0.7082 mean AUROC and 0.6375 mean AP.
 
-**Training split:** exclude the highest Z third of every Grand Prize evaluation
-volume and corresponding physical regions in alternate scans. This applies
-to teacher sampling, including interpolation and normal-depth halos, and to
-training crops and pseudo-labels. Audit checkpoint provenance. The pinned
-PHerc. 0813 scan is 16,993 voxels along Z and its holdout starts at approximately
-Z 11,329. The current wide-arc outputs straddle it, with about 19–26% of
-valid vertices per assembly in the reserved region.
-[Official rules](https://scrollprize.org/prizes#3d-ink-detection-prize)
-
-For Grand Prize work, measure full recto coverage and preserved-character
-legibility per counted column. For First Letters on PHerc. 0813, the target
-is ten independently legible letters in a single 4 cm² region.
-[Grand Prize and First Letters rules](https://scrollprize.org/prizes)
+The [PHerc0813 wrap audit](pherc0813_first_letters_audit.md) found fragmented
+CT support in the wide-arc geometry. The [v9 pilot](pherc0813_v9_pilot.md)
+and [v10 search](pherc0813_v10_letters.md) screen the interior at native
+Z < 10,500, including all CT halos and backing chunks. The pinned scan
+has 16,993 native Z voxels. Its upper-third evaluation region starts at
+approximately Z 11,329, and the older wide-arc outputs straddle that boundary.
+The First Letters target calls for ten independently legible letters in a
+single 4 cm² region. [Prize rules](https://scrollprize.org/prizes)
 
 ## Local entry points
 

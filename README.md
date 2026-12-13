@@ -86,39 +86,64 @@ normal-stack ink rendering at patch scale.
 
 ![Native PHerc. 1667 CT-only reconstruction and ink-render crop](assets/ct_only_5mm_three_panel.png)
 
-## Roadmap · 3D Ink Detection and Grand Prize feedback
+## 3D volumetric ink
 
-The **$150,000 3D Ink Detection Prize** closes **January 10, 2027 at
-11:59 p.m. Pacific**. The following work is planned.
-[Prize rules](https://scrollprize.org/prizes#3d-ink-detection-prize) ·
-[Challenge announcement](https://scrollprize.substack.com/p/ink-in-3d-a-150k-prize-for-the-holiday)
+| Version | Change |
+| --- | --- |
+| v1 | Back-projected surface teacher predictions into native CT cubes and trained a voxel-spacing-conditioned 3D U-Net with ink and sheet heads. |
+| v2 | Normalized pseudo-label contrast per sheet between p50 and p99.5 and expanded the PHerc1667 cube corpus. |
+| v3 | Added Studio soft-loss supervision, a squeeze-and-excitation ASPP 3D ResUNet, balanced scroll sampling, and Hann-blended unfolded evaluation. |
+| v4 | Evaluated reviewed PHerc0139 and PHerc1667 supervision, native versus pooled CT, normal-tolerant targets, and larger inference context on the frozen w044 footprint. |
+| v5 | Trained a multi-scroll reviewed model with per-crop z-score normalization and prevalence calibration. [v5 report](docs/ink3d_v5.md) |
+| v6 | Added three physics-informed CT channels, inter-wrap spill suppression, and four-view test-time augmentation. [v6 report](docs/ink3d_v6.md) |
+| v7 | Expanded reviewed supervision to 6,884 crops across four scrolls and repeated the w044 benchmark. [v7 report](docs/ink3d_v7.md) |
+| v8 | Added rotation- and polarity-invariant structure-tensor normal profiles to the volumetric student. |
+| v9 | Fused organizer DINOVOL context with the sign-invariant structure-tensor normal-profile branch and fine-tuned the last backbone block and final norm. [DINOVOL audit](docs/ink3d_dinovol.md) |
+| v10 | Kept the v9 hybrid, tested verified adjacent-wrap blank supervision, and trained a calibrated five-scroll checkpoint with reviewed and PHerc0306B distilled supervision. [v10 protocol](docs/ink3d_v10.md) |
 
-1. Back-project the 2.5D **TRACE v3B × A-hn** and
-   **`studio-softloss-20261023`** probability maps through the certified
-   `.tifxyz` coordinates and their aligned normal stacks into native 3D CT
-   crops. For Stage 5 results, use the final assembly's aligned XYZ grid or
-   export an equivalent `.tifxyz` before pairing it with its map. Preserve
-   validity, face polarity, voxel spacing, and source coordinates with the
-   resulting volumetric pseudo-labels.
-2. Exclude the highest Z third of every Grand Prize evaluation volume and the
-   same physical regions in alternate scans from training and teacher sampling.
-   Check the full CT footprint of each training crop and teacher render,
-   including normal offsets and interpolation halos, and verify teacher
-   checkpoint provenance. The saved PHerc. 0813 wide-arc run straddles the
-   holdout. About **19–26%** of valid vertices per assembly lie in the
-   reserved region, which begins at approximately **native Z 11,329** for
-   the pinned scan.
-3. Train a spacing-aware volumetric student on ROCm (`gfx1201`). For the prize,
-   apply one model and one set of settings to every evaluation scroll.
-   Inference consumes raw CT crops at most **2.5 mm per side**, independent
-   of precomputed meshes. The expected judging bar is at least **10
-   consecutive legible letters** in each of at least **five** reserved scroll
-   regions.
-4. Feed the resulting volume `P_ink(x, y, z)` back into AUTOTOAST for the
-   Grand Prize workflow. Test whether the 3D ink signal helps resolve
-   ambiguous wrap transitions and identify intercolumnia, the gaps between
-   columns. Compare against the CT-only baseline for correct-wrap placement
-   and blinded legibility.
+The hybrid accepts raw 128³ CT windows. Its **3×3×16 structure-tensor
+normal-profile branch** uses a 3×3 tensor to sample 16 signed offsets in
+eight pairs. CT, sheetness, paired means, and absolute differences give
+**18 channels** for fusion with upsampled DINOVOL context. The output is
+a voxel-wise ink logit.
+The verified-blank arm added **395,886 reviewed blank voxel targets** across
+204 training crops. This is a per-crop count and overlapping crops can include
+the same physical voxel. Reviewed cross-chart registration, compatible normals,
+normal separation and a nearby-ink veto constrain the supervision.
+
+The calibrated v9 single-view benchmark gives **0.5874 AUROC / 0.5467 AP**
+on the ±1 voxel w044 surface slab and **0.6215 AUROC / 0.5329 AP** across
+PHerc0814 reviewed voxels. The v10 ablation uses a separate matched-seed
+schedule and scores surface centers on both holdouts.
+
+| Ablation holdout | Surface AUROC, control → verified | AP, control → verified | Adjacent-offset spill at 75% recto recall |
+| --- | ---: | ---: | ---: |
+| PHerc0139 w044 | 0.5776 → 0.5805 | 0.5168 → 0.5237 | 80.61% → 79.10% |
+| PHerc0814 | 0.6269 → 0.6310 | 0.4911 → 0.4954 | 81.44% → 81.35% |
+
+The control and verified arms hold out both sets. Five-scroll prize training
+then incorporates those released labels and uses spatially disjoint validation
+blocks on PHercParis4 and PHerc1667. The calibrated checkpoint selects epoch 12
+of 25 with **0.7082 AUROC / 0.6375 AP** (mean across the two validation scrolls).
+The validation blocks establish spatial separation for v10 training inputs.
+Upstream backbone and teacher exposure is documented in the [v10 protocol](docs/ink3d_v10.md).
+
+### PHerc0813 First Letters search
+
+The native CT wrap audit found fragmented ridge support in the earlier
+wide-arc assemblies. None had a fully supported 20 × 20 mm window. The
+bounded interior search uses **native Z < 10,500**, including backing
+chunks and all CT halos. The v9 pilot found its best connected support on
+the geometry-seeded sheet at Z 6,400. The v10 search exports aligned native
+UV maps for CT, Studio, organizer ink_9um, and mesh-projected volumetric ink.
+It also tests larger growth from the pilot seed and ranks nine 267³ crops
+by ridge-localized contrast with an adjacent-normal response penalty.
+The three exported strips are at Z 6,400, 2,500, and 7,370. The best seed
+expansion retains 307,864 connected pixels and 0.2306 cm² of supported mesh
+area, short of the 4 cm² target.
+[Wrap audit](docs/pherc0813_first_letters_audit.md) ·
+[v9 pilot](docs/pherc0813_v9_pilot.md) ·
+[v10 search and results](docs/pherc0813_v10_letters.md)
 
 ## Run locally
 

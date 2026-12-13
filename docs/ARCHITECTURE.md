@@ -1,9 +1,7 @@
 # AUTOTOAST architecture
 
-This describes the active pipeline at `baf8129` and the Studio inference
-update in `87b4c9c`. Use the [session context](CONTEXT.md) for benchmark
-provenance and the [README](../README.md)
-for planned volumetric ink work.
+The [session context](CONTEXT.md) describes benchmark provenance. The
+[README](../README.md#3d-volumetric-ink) traces the 3D ink progression.
 
 ## Inputs and orchestration
 
@@ -73,10 +71,33 @@ signed normal offset. A model's depth order determines which face it sees.
 `--studio-softloss --dual-polarity` runs both normal orders on an assembly
 as of `87b4c9c`. Preserve the aligned mask, pitch, polarity, depth recipe, and
 checkpoint with raw probability maps when using them as teacher outputs.
-Display PNGs apply contrast scaling. Use the raw probabilities for projection
-or measurement.
+Older audit display PNGs apply contrast scaling. The bounded v10 search
+uses linear 16-bit probability PNGs for its probability panels.
 
-Volumetric back-projection, student training, and ink-assisted wrap tracking
-are roadmap work. The 3D Ink submission path will take raw CT crops and
-predict voxel ink probabilities. AUTOTOAST can then use that volume as
-additional evidence in the Grand Prize geometry workflow.
+## Volumetric ink
+
+Versions 1–3 rasterize aligned surface teacher maps into training volumes.
+Versions 4–8 develop reviewed voxel supervision, physics-informed channels,
+calibration, and sign-invariant structure-tensor profiles. The v9/v10
+[hybrid decoder](../tools/train_dinovol_st_3d_ink.py) joins eight upsampled
+DINOVOL context channels with an 18-channel full-resolution profile computed
+from a 3×3 structure tensor and 16 normal samples. A dense 3D head predicts one
+voxel logit. The checkpoint stores the final DINOVOL block and norm, head
+weights, and a calibration shift. The remaining backbone weights come from
+the pinned organizer checkpoint. [Backbone provenance](ink3d_dinovol.md)
+
+The [v10 pipeline](ink3d_v10.md) gates five-scroll training on a controlled
+adjacent-wrap blank-label ablation. w044 and PHerc0814 are held out for the
+ablation, then included in prize training. The final epoch-12 checkpoint
+achieves 0.7082 mean AUROC and 0.6375 mean AP on spatially disjoint
+PHercParis4 and PHerc1667 validation blocks.
+
+The [PHerc0813 search](pherc0813_v10_letters.md) evaluates bounded native
+267³ CT cubes in overlapping 128³ tiles. CT ridge queries supply candidate
+normals for the contrast ranking. AUTOTOAST traces the resulting seed
+chains and applies Stage 3 certification, followed by connected ridge
+screening on the native UV grid. The v10 map trilinearly samples voxel
+probabilities at each supported mesh point and takes the maximum at
+normal offsets −1, 0 and +1. The bounded CT reader rejects any backing
+chunk intersecting Z ≥ 10,500. The search uses the same boundary for
+geometry, projection and surface-model stacks.

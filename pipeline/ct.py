@@ -29,7 +29,8 @@ BULK_WORKERS = 64
 def open_native_ct(cfg):
     profile = resolve_profile(cfg)
     return NativeCT(offline=cfg["offline"], cache=ROOT / profile["cache_dir"],
-                    source=profile["source"], metadata=profile["metadata"])
+                    source=profile["source"], metadata=profile["metadata"],
+                    native_z_stop=cfg.get("native_z_stop"))
 
 
 class NativeCT:
@@ -39,7 +40,7 @@ class NativeCT:
     A chunk's SHA-256 is verified once per reader before it enters the LRU.
     """
 
-    def __init__(self, offline=False, cache=None, *, source=SOURCE, metadata=None):
+    def __init__(self, offline=False, cache=None, *, source=SOURCE, metadata=None, native_z_stop=None):
         metadata = METADATA if metadata is None else metadata
         self.cache = Path(cache) if cache else ROOT / _DEFAULT_PROFILE["cache_dir"]
         self.cache.mkdir(parents=True, exist_ok=True)
@@ -59,6 +60,9 @@ class NativeCT:
         self.meta = self.manifest["identity"]["metadata"]
         self.shape = np.array(self.meta["shape"])
         self.chunks = np.array(self.meta["chunks"])
+        if native_z_stop is not None and not 0 < native_z_stop <= self.shape[0]:
+            raise ValueError("Invalid native CT Z limit")
+        self.native_z_stop = native_z_stop
         self.offline = offline
         self.memory = OrderedDict()
         self.lock = Lock()
@@ -94,8 +98,13 @@ class NativeCT:
         """Validate half-open ZYX bounds and return the intersecting chunk ranges."""
         if np.any(low < 0) or np.any(high > self.shape) or np.any(high <= low):
             raise ValueError(f"CT bounds outside source: {low[::-1]} .. {high[::-1]}")
+        self.check_chunk_z((high[0] - 1) // self.chunks[0])
         return [range(int(a // c), int((b - 1) // c) + 1)
                 for a, b, c in zip(low, high, self.chunks)]
+
+    def check_chunk_z(self, index_z):
+        if self.native_z_stop is not None and (index_z + 1) * self.chunks[0] > self.native_z_stop:
+            raise ValueError(f"Native CT chunk intersects forbidden Z >= {self.native_z_stop}")
 
     def missing(self, index):
         key = ",".join(map(str, index))
@@ -163,6 +172,7 @@ class NativeCT:
 
     def fetch_chunk(self, index, *, return_data=False):
         """Validate and publish a missing chunk under the cache writer lock."""
+        self.check_chunk_z(index[0])
         key = ",".join(map(str, index))
         name = "chunks/" + "_".join(map(str, index)) + ".chunk"
         path = self.cache / name
@@ -201,6 +211,7 @@ class NativeCT:
         return data if return_data else payload_bytes
 
     def chunk(self, index):
+        self.check_chunk_z(index[0])
         key = ",".join(map(str, index))
         with self.lock:
             if key in self.memory:

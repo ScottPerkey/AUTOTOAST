@@ -1,0 +1,24 @@
+{
+  "epochs": 25,
+  "draws_per_scroll": 338,
+  "spatial_split_sha256": "47a578bb949015a1d1ccc4025ff6a6a9cd8ecdf8ad8110a5e4cc4d2df0c21b47",
+  "verified_negatives_sha256": "0f484d9d62d01bc4e4159e18ca377db9a4c861812c0b984b7340cbc2183d5c0b",
+  "ablation_comparison_sha256": "864fe6dc34d4c81b2f507717aee02b3281b84a226108e44d9a666a2559964de8",
+  "train_crops": {
+    "PHerc1667": 1598,
+    "PHercParis4": 2200,
+    "PHerc0139": 2461,
+    "PHerc0814": 121,
+    "PHerc0306B": 8444
+  },
+  "manifest_sha256": "4c30d6eec44dbfbaddaa1c7c56e744fcf590921e89e4d1035cedd4d6da499057",
+  "backbone_sha256": "e041ca870dd2570f8a44d1dd26db1197b3f74121f62023bc774fbc9d40e51a59",
+  "seed": 39044,
+  "pos_weight": 1.377,
+  "backbone_lr": 1e-05,
+  "decoder_lr": 0.0003,
+  "weight_decay": 0.001,
+  "gpu": "gfx1201",
+  "torch": "2.9.1+rocm6.4",
+  "hip": "6.4.43484-123eb5128"
+}

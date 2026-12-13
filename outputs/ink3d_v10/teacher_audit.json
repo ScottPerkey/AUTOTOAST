@@ -1,0 +1,121 @@
+{
+  "excluded": [
+    "PHerc0125",
+    "PHerc0191",
+    "PHerc0211",
+    "PHerc0257",
+    "PHerc0268",
+    "PHerc0358",
+    "PHerc0800",
+    "PHerc0813",
+    "PHerc0826",
+    "PHerc1203",
+    "PHerc1218",
+    "PHerc1447",
+    "PHerc1545"
+  ],
+  "studio_training_scrolls": [
+    "PHerc0009B",
+    "PHerc0051",
+    "PHerc0139",
+    "PHerc0172",
+    "PHerc0343P",
+    "PHerc0500P2",
+    "PHerc0814",
+    "PHerc0841",
+    "PHerc1667",
+    "PHercMAN5",
+    "PHercParis1",
+    "PHercParis2",
+    "PHercParis4"
+  ],
+  "trace_training_scrolls": [
+    "PHerc0009B",
+    "PHerc0139",
+    "PHerc0343P",
+    "PHerc0500P2",
+    "PHerc0814",
+    "PHerc1667",
+    "PHercParis4"
+  ],
+  "documented_evaluation": {
+    "studio": [
+      "PHerc0211",
+      "PHerc0841"
+    ],
+    "trace": [
+      "PHerc0139",
+      "PHerc0841"
+    ]
+  },
+  "training_overlap": {
+    "studio": [],
+    "trace": []
+  },
+  "teacher_inference_source": "s3://vesuvius-challenge-open-data/PHerc0306B/volumes/20250521133212-8.640um-1.2m-116keV-masked.zarr/0",
+  "maps": {
+    "outputs/pherc0306b_25mm/stitched/assembly_0001": [
+      {
+        "path": "outputs/pherc0306b_25mm/stitched/assembly_0001/studio_softloss_probability.tif",
+        "sha256": "676008620752c192c337c7e40c638f955de8056d6eb903a3dba527d93f42c5e6"
+      },
+      {
+        "path": "outputs/pherc0306b_25mm/stitched/assembly_0001/studio_softloss_report.json",
+        "sha256": "b474cc0240820ab3aa8d1c0e1839fc35b8943da1db5b6589f54a7868c8d306de"
+      },
+      {
+        "path": "outputs/pherc0306b_25mm/stitched/assembly_0001/trace_probability_plus.tif",
+        "sha256": "55c356360eb43aa4cbb1d459eaad858a607bed2e07cfca44091523113f706993"
+      },
+      {
+        "path": "outputs/pherc0306b_25mm/stitched/assembly_0001/04_trace_only_report.json",
+        "sha256": "04a44670c00b5ace7698c7c7201a114ddf35aaf9b2e94c6f69df727e6ce5ce02"
+      }
+    ],
+    "outputs/pherc0306b_w074/stitched/assembly_0001": [
+      {
+        "path": "outputs/pherc0306b_w074/stitched/assembly_0001/studio_softloss_probability.tif",
+        "sha256": "bcaa04229ed7772d2ba0ee216e9af67b809a891d3bc1f1de85ab66d11633aa95"
+      },
+      {
+        "path": "outputs/pherc0306b_w074/stitched/assembly_0001/studio_softloss_report.json",
+        "sha256": "d3cd78ab7492e325c74cc3dcc8960b79bd7d8d89533c7bb5af4d43abcc944f6a"
+      },
+      {
+        "path": "outputs/pherc0306b_w074/stitched/assembly_0001/trace_probability_plus.tif",
+        "sha256": "c1fd362096d4a0124e19fd88b6bead2de2402a28562daf83120aaf39b015c759"
+      },
+      {
+        "path": "outputs/pherc0306b_w074/stitched/assembly_0001/04_ink_product_report.json",
+        "sha256": "6ed2a383970370e38852e92f54edafb64668d2e543688ab654e0703b9f5bb2e8"
+      }
+    ],
+    "outputs/pherc0306b_w074_full/stitched/assembly_0001": [
+      {
+        "path": "outputs/pherc0306b_w074_full/stitched/assembly_0001/studio_softloss_probability.tif",
+        "sha256": "7988569591544151ccfa471232c399230100693e07698f4a4fc66931a1a355d3"
+      },
+      {
+        "path": "outputs/pherc0306b_w074_full/stitched/assembly_0001/studio_softloss_report.json",
+        "sha256": "093630ad6bc8ffdf9b92894e18280abd90be394efc396ccbc5b9d60b0dc68559"
+      },
+      {
+        "path": "outputs/pherc0306b_w074_full/stitched/assembly_0001/trace_probability_sharpened.tif",
+        "sha256": "83701e34ce23799af6a86f4c2f5e733577321a1df98440eee7b82c6f6115ee6a"
+      },
+      {
+        "path": "outputs/pherc0306b_w074_full/stitched/assembly_0001/04_depth_sharpen_report.json",
+        "sha256": "6c1ca02d550c8c98bca5223ab678af8f5f668e1f2d9622fbf6664b9d0a92b599"
+      }
+    ]
+  },
+  "references": {
+    "https://scrollprize.org/prizes": "0ef7e55d7b07cdfe64ac360084baf35ab1599b458edc022486a22eee7a9c86df",
+    "https://raw.githubusercontent.com/priyankaranke/vesuvius-studio-multiscroll-cpt/bf66f753176792a966bca17822629fb8821f20c8/README.md": "fd2e0d99999fdf39296a113e16bbf17c338f172ffd285cd7583a504aefc34f95",
+    "https://raw.githubusercontent.com/priyankaranke/vesuvius-studio-multiscroll-cpt/bf66f753176792a966bca17822629fb8821f20c8/studio-softloss-20261023/README.md": "deb0367a0f37bc22f75616be04b8a4a60c6a618ffb5e21a9d8c74f5f9869ca87",
+    "https://raw.githubusercontent.com/priyankaranke/vesuvius-studio-multiscroll-cpt/bf66f753176792a966bca17822629fb8821f20c8/studio-multiscroll-cpt-20261023/reference/orientation-expanded9.json": "0d9ebbc5ba0a6895d8a02fc94ba0e3858e440755a7f378a663f65e9fa5ab03d6",
+    "https://raw.githubusercontent.com/Jashann/vesuvius-scrolling/4f4997adcccaa9124ab5af02605233f7e3388c69/docs/TRACE.md": "8b2f5368610078edf4fc54bef208f20ae04e8f0f31f9a06b242976f4cc29256e",
+    "https://raw.githubusercontent.com/Jashann/vesuvius-scrolling/4f4997adcccaa9124ab5af02605233f7e3388c69/runs/trace_manifest_v3.json": "ebb3ae84da9a77e04c3f64a51b72ec43514559b7f326f6c4b57b05e3c54b5182",
+    "https://huggingface.co/scrollprize/ink_9um/raw/7109667e2607db1b90c37c8b09cb876ea7fe7bb1/README.md": "ef0f3cf3186e9d05c8816718c4024aeb356e27a8c02d7da1bacdee113c5ef273"
+  }
+}

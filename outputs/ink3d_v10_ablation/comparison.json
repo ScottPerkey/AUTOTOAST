@@ -1,0 +1,91 @@
+{
+  "control": {
+    "w044": {
+      "surface_pixels": 291658,
+      "ink_pixels": 134309,
+      "auroc": 0.5776221927815891,
+      "ap": 0.5167939246112975,
+      "threshold": 0.5835590362548828,
+      "boundary_call_probability": 0.75,
+      "recto_recall": 0.75,
+      "spill_offsets_voxels": [
+        -6,
+        -5,
+        -4,
+        4,
+        5,
+        6
+      ],
+      "spill_fraction": 0.8061410627731574
+    },
+    "PHerc0814": {
+      "surface_pixels": 344841,
+      "ink_pixels": 118814,
+      "auroc": 0.6269134770126252,
+      "ap": 0.4911113076131325,
+      "threshold": 0.5480669140815735,
+      "boundary_call_probability": 0.5,
+      "recto_recall": 0.75,
+      "spill_offsets_voxels": [
+        -6,
+        -5,
+        -4,
+        4,
+        5,
+        6
+      ],
+      "spill_fraction": 0.814415809584729
+    }
+  },
+  "verified": {
+    "w044": {
+      "surface_pixels": 291658,
+      "ink_pixels": 134309,
+      "auroc": 0.5805089612611989,
+      "ap": 0.523716424435998,
+      "threshold": 0.6090431809425354,
+      "boundary_call_probability": 0.75,
+      "recto_recall": 0.75,
+      "spill_offsets_voxels": [
+        -6,
+        -5,
+        -4,
+        4,
+        5,
+        6
+      ],
+      "spill_fraction": 0.7909596527410673
+    },
+    "PHerc0814": {
+      "surface_pixels": 344841,
+      "ink_pixels": 118814,
+      "auroc": 0.6310116200850345,
+      "ap": 0.49540331882334604,
+      "threshold": 0.5539566278457642,
+      "boundary_call_probability": 0.5,
+      "recto_recall": 0.75,
+      "spill_offsets_voxels": [
+        -6,
+        -5,
+        -4,
+        4,
+        5,
+        6
+      ],
+      "spill_fraction": 0.8135236588280842
+    }
+  },
+  "delta": {
+    "w044": {
+      "auroc": 0.0028867684796097803,
+      "ap": 0.006922499824700501,
+      "spill_fraction": -0.01518141003209017
+    },
+    "PHerc0814": {
+      "auroc": 0.004098143072409299,
+      "ap": 0.004292011210213553,
+      "spill_fraction": -0.0008921507566448383
+    }
+  },
+  "advance_to_v10": true
+}

@@ -1,0 +1,30 @@
+{
+  "epoch": 12,
+  "finished_epochs": 25,
+  "validation": {
+    "auroc": 0.7081807289492761,
+    "ap": 0.6375423446865287,
+    "by_scroll": {
+      "PHerc1667": {
+        "pixels": 772112,
+        "positive_pixels": 332895,
+        "auroc": 0.6009538673708349,
+        "ap": 0.5388722711514047
+      },
+      "PHercParis4": {
+        "pixels": 1766205,
+        "positive_pixels": 597639,
+        "auroc": 0.8154075905277172,
+        "ap": 0.7362124182216527
+      }
+    }
+  },
+  "calibration": {
+    "logit_shift": 0.7029006481170654,
+    "balanced_prevalence": 0.3847616202880447,
+    "positive_fraction": 0.3847616681240243,
+    "calibration_source": "frozen reviewed replacement validation"
+  },
+  "best_sha256": "212b13fd8d0a7630d68da961ecff5aedf8d38a3f2a359e33e1fbd878b7e63023",
+  "calibrated_sha256": "0ab0494efb55fb482a0abca78b1ed347dba5a6a546c242dc7cc9b49ffae2e308"
+}

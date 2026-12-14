@@ -156,14 +156,23 @@ def center_scores(backbone, decoder, dataset, rows, *, development=False, predic
 def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict, measure_width=False):
     margin = (WINDOW - CUBE - V8_OVERLAP) // 2
     support = (slice(margin, WINDOW - margin),) * 3
-    origins = np.asarray([row["low_xyz"][::-1] for row in rows])
-    if len(rows) != 48 or np.any((origins - origins[0]) % CUBE) or any(row["factor"] != 1 for row in rows):
-        raise ValueError("Expected the frozen 48 native w044 crops on the 96-voxel lattice")
     volumes = []
     for row in rows:
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
             logits = predict_crop(backbone, decoder, torch.from_numpy(crop["ct"]).cuda()[None, None])
             volumes.append((logits[0, 0][support] - shift).sigmoid().cpu().numpy())
+    return score_w044_volumes(dataset, rows, volumes, measure_width=measure_width)
+
+
+@torch.inference_mode()
+def score_w044_volumes(dataset, rows, volumes, *, measure_width=False):
+    """Score probabilities cropped to the frozen core plus Hann overlap."""
+    margin = (WINDOW - CUBE - V8_OVERLAP) // 2
+    origins = np.asarray([row["low_xyz"][::-1] for row in rows])
+    if len(rows) != 48 or np.any((origins - origins[0]) % CUBE) or any(row["factor"] != 1 for row in rows):
+        raise ValueError("Expected the frozen 48 native w044 crops on the 96-voxel lattice")
+    if len(volumes) != len(rows) or any(volume.shape != (WINDOW - 2 * margin,) * 3 for volume in volumes):
+        raise ValueError("Expected one overlap-supported probability volume per w044 crop")
     samples = defaultdict(list)
     for row, blended in zip(rows, blended_w044_predictions(volumes, origins + margin, CUBE, V8_OVERLAP)):
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
@@ -185,22 +194,9 @@ def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict, m
             peaks = normal_slab_logits(logits, points[ink], normals[ink], depth)
             samples[key].append(peaks.sigmoid().cpu().numpy())
         if measure_width:
-            xyz, normal = points[ink], normals[ink]
-            extent = xyz.new_tensor(blended.shape[::-1]) - 1
-            fits = ((xyz - 8 * normal.abs() >= 0) & (xyz + 8 * normal.abs() <= extent)).all(dim=1)
-            profile = torch.stack([
-                normal_slab_logits(logits, xyz[fits], normal[fits], (offset,)).sigmoid()
-                for offset in range(-8, 9)
-            ], dim=1)
-            # Count contiguous calls around the strongest sample in the central slab.
-            peak = profile[:, 7:10].argmax(dim=1) + 7
-            column = torch.arange(17, device=profile.device)[None]
-            below = profile < 0.5
-            low = torch.where(below & (column <= peak[:, None]), column, -1).amax(dim=1)
-            high = torch.where(below & (column >= peak[:, None]), column, 17).amin(dim=1)
-            width = (high - low - 1).clamp_min(0)
-            samples["width"].append(width.cpu().numpy())
-            samples["width_censored"].append(((low == -1) | (high == 17)).cpu().numpy())
+            width, censored = normal_width(logits, points[ink], normals[ink])
+            samples["width"].append(width)
+            samples["width_censored"].append(censored)
     data = {key: np.concatenate(values) for key, values in samples.items()}
     labels = data["labels"]
     if (len(labels), int(labels.sum())) != (291658, 134309):
@@ -213,14 +209,35 @@ def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict, m
         metrics[key] = dict(offsets_voxels=depth, mean_peak_probability=float(scores.mean()),
                             positive_fraction_at_05=float((scores >= .5).mean()), ink_surface_pixels=len(scores))
     if measure_width:
-        width = data["width"]
-        called = width > 0
-        metrics["normal_width_at_05"] = dict(
-            probes=len(width), predicted_ink_fraction=float(called.mean()),
-            median_voxel_samples=float(np.median(width[called])) if called.any() else None,
-            fraction_reaching_probe_boundary=float(data["width_censored"][called].mean()) if called.any() else None,
-        )
+        metrics["normal_width_at_05"] = width_summary(data["width"], data["width_censored"])
     return metrics, (shape, data["uv"], labels, data["exact"], data["slab"])
+
+
+def normal_width(logits, xyz, normal):
+    """Count contiguous normal calls around the peak of the central slab."""
+    extent = xyz.new_tensor(logits.shape[-3:][::-1]) - 1
+    fits = ((xyz - 8 * normal.abs() >= 0) & (xyz + 8 * normal.abs() <= extent)).all(dim=1)
+    profile = torch.stack([
+        normal_slab_logits(logits, xyz[fits], normal[fits], (offset,)).sigmoid()
+        for offset in range(-8, 9)
+    ], dim=1)
+    # Count contiguous calls around the strongest sample in the central slab.
+    peak = profile[:, 7:10].argmax(dim=1) + 7
+    column = torch.arange(17, device=profile.device)[None]
+    below = profile < 0.5
+    low = torch.where(below & (column <= peak[:, None]), column, -1).amax(dim=1)
+    high = torch.where(below & (column >= peak[:, None]), column, 17).amin(dim=1)
+    width = (high - low - 1).clamp_min(0)
+    return width.cpu().numpy(), ((low == -1) | (high == 17)).cpu().numpy()
+
+
+def width_summary(width, censored):
+    called = width > 0
+    return dict(
+        probes=len(width), predicted_ink_fraction=float(called.mean()) if len(width) else None,
+        median_voxel_samples=float(np.median(width[called])) if called.any() else None,
+        fraction_reaching_probe_boundary=float(censored[called].mean()) if called.any() else None,
+    )
 
 
 def main():

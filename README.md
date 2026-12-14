@@ -101,6 +101,7 @@ normal-stack ink rendering at patch scale.
 | v9 | Fused organizer DINOVOL context with the sign-invariant structure-tensor normal-profile branch and fine-tuned the last backbone block and final norm. [DINOVOL audit](docs/ink3d_dinovol.md) |
 | v10 | Kept the v9 hybrid, tested verified adjacent-wrap blank supervision, and trained a calibrated five-scroll checkpoint with reviewed and PHerc0306B distilled supervision. [v10 protocol](docs/ink3d_v10.md) |
 | v13 | Traces sheets at inference time from bounded raw CT, scores dual-polarity normal stacks, splats the surface scores into 3D, and fuses calibrated v10. [v13 protocol and benchmark](docs/ink3d_v13.md) |
+| v14 | Grows and certifies multiple charts in each bounded CT cube with the resident HIP tracker before scoring and splatting. [v14 protocol and benchmarks](docs/ink3d_v14.md) |
 
 The hybrid accepts raw 128³ CT windows. Its **3×3×16 structure-tensor
 normal-profile branch** uses a 3×3 tensor to sample 16 signed offsets in

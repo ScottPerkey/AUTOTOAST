@@ -33,6 +33,16 @@ typedef int (*sheet_load_tiles)(const int *xyz_keys, int count, uint8_t *tiles,
    the caller, and two arrays of supported lengths (left followed by right). */
 int sheet_ct_create(const int *bounds, const int *volume, sheet_load_tiles load,
                     void **handle);
+/* Use the complete bounded crop's stencil margin and stricter front transport. */
+int sheet_ct_set_bounded(void *handle, int smoothing);
+/* Mark the interior corridor around already certified chart vertices. */
+int sheet_cube_block(void *handle, const float *xyz, int count);
+/* Grow a tangent seed in both UV directions, then apply resident ARAP.
+   Caller allocates (side + 2*steps)^2 output slots. Shape zero means too small. */
+int sheet_cube_chart(void *handle, const float *xyz, const float *normals,
+                     const uint8_t *valid, int side, int steps, int minimum,
+                     int iterations, float *output, float *directions,
+                     uint8_t *mask, int *shape);
 void sheet_ct_free(void *handle);
 int sheet_ct_trim(void *handle);
 int sheet_seed_queries(void *handle, const float *xyz, int count,

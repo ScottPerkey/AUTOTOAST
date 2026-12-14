@@ -165,7 +165,7 @@ def evaluate(backbone, decoder, dataset, rows, shift, *, predict_crop=predict, m
 
 
 @torch.inference_mode()
-def score_w044_volumes(dataset, rows, volumes, *, measure_width=False):
+def score_w044_volumes(dataset, rows, volumes, *, measure_width=False, support_volumes=None):
     """Score probabilities cropped to the frozen core plus Hann overlap."""
     margin = (WINDOW - CUBE - V8_OVERLAP) // 2
     origins = np.asarray([row["low_xyz"][::-1] for row in rows])
@@ -173,6 +173,12 @@ def score_w044_volumes(dataset, rows, volumes, *, measure_width=False):
         raise ValueError("Expected the frozen 48 native w044 crops on the 96-voxel lattice")
     if len(volumes) != len(rows) or any(volume.shape != (WINDOW - 2 * margin,) * 3 for volume in volumes):
         raise ValueError("Expected one overlap-supported probability volume per w044 crop")
+    support = None
+    if support_volumes is not None:
+        if (len(support_volumes) != len(rows)
+                or any(mask.shape != volume.shape for mask, volume in zip(support_volumes, volumes))):
+            raise ValueError("Expected aligned splat support for every w044 crop")
+        support = blended_w044_predictions(support_volumes, origins + margin, CUBE, V8_OVERLAP)
     samples = defaultdict(list)
     for row, blended in zip(rows, blended_w044_predictions(volumes, origins + margin, CUBE, V8_OVERLAP)):
         with np.load(dataset / row["file"], allow_pickle=False) as crop:
@@ -188,6 +194,10 @@ def score_w044_volumes(dataset, rows, volumes, *, measure_width=False):
         x, y, z = (points + 0.5).floor().long().T
         samples["exact"].append(logits[0, 0, z, y, x].sigmoid().cpu().numpy())
         samples["slab"].append(normal_slab_logits(logits, points, normals, (-1, 0, 1)).sigmoid().cpu().numpy())
+        if support is not None:
+            mask = torch.from_numpy(next(support)).cuda()[None, None]
+            present = normal_slab_logits(mask, points, normals, (-1, 0, 1)) > 0
+            samples["splat_support"].append(present.cpu().numpy())
         ink = torch.from_numpy(labels > 0.5).cuda()
         offsets = (-6, -5, -4, 4, 5, 6)
         for key, depth in (("spill", (-6, -4, 4, 6)), ("spill_all", offsets)):
@@ -208,6 +218,10 @@ def score_w044_volumes(dataset, rows, volumes, *, measure_width=False):
         scores = data[key]
         metrics[key] = dict(offsets_voxels=depth, mean_peak_probability=float(scores.mean()),
                             positive_fraction_at_05=float((scores >= .5).mean()), ink_surface_pixels=len(scores))
+    if support is not None:
+        covered = data["splat_support"]
+        metrics["surface_splat_coverage"] = dict(pixels=len(covered), covered_pixels=int(covered.sum()),
+                                                fraction=float(covered.mean()))
     if measure_width:
         metrics["normal_width_at_05"] = width_summary(data["width"], data["width_censored"])
     return metrics, (shape, data["uv"], labels, data["exact"], data["slab"])

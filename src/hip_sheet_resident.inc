@@ -2,6 +2,8 @@
 struct TileDirectory {
   int3 first, shape;
   float3 volume, low, high;
+  bool bounded = false;
+  unsigned int *blocked_voxels = nullptr;
   int *index, *requests, *missing;
   uint8_t **slabs;
   uint8_t *availability;
@@ -53,6 +55,14 @@ static __device__ bool resident_footprint(float3 p, float3 origin, uint8_t avail
   return true;
 }
 
+static __device__ bool inside_ridge_volume(TileDirectory ct, float3 p, float search) {
+  // Bounded crops have a known complete backing array. Reserve the entire
+  // tensor and contrast stencil without requiring a scan-level halo.
+  float border = ct.bounded ? ceilf(search + 5.5f) : 20;
+  return p.x >= border && p.y >= border && p.z >= border &&
+         p.x < ct.volume.x-border && p.y < ct.volume.y-border && p.z < ct.volume.z-border;
+}
+
 static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
                                        float search, float3 &snapped,
                                        float3 &normal, float &strength,
@@ -60,8 +70,7 @@ static __device__ void resident_ridge(TileDirectory ct, float3 p, float3 n,
   snapped = p;
   normal = n;
   strength = 0;
-  if (!(p.x >= 20 && p.y >= 20 && p.z >= 20 &&
-        p.x < ct.volume.x-20 && p.y < ct.volume.y-20 && p.z < ct.volume.z-20))
+  if (!inside_ridge_volume(ct,p,search))
     return;
   float3 origin;
   uint8_t available;
@@ -100,6 +109,48 @@ static __global__ void publish_tiles(TileDirectory ct, const uint8_t *available,
   }
 }
 
+// One binomial pass per axis suppresses split peaks from voxel-scale CT noise.
+template <int Axis, typename Input, typename Output>
+static __global__ void filter_cube_tiles(const Input *input, Output *output, int count) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= count) return;
+  int x = i%tile_w, y = (i/tile_w)%tile_h, z = (i/(tile_w*tile_h))%tile_d;
+  int coordinate = Axis == 0 ? x : Axis == 1 ? y : z;
+  int extent = Axis == 0 ? tile_w : Axis == 1 ? tile_h : tile_d;
+  int stride = Axis == 0 ? 1 : Axis == 1 ? tile_w : tile_w*tile_h;
+  int sum = input[i-(coordinate > 0 ? stride : 0)]+2*input[i]
+      +input[i+(coordinate+1 < extent ? stride : 0)];
+  output[i] = Axis == 2 ? (sum+32)/64 : sum;
+}
+
+static __device__ int cube_voxel_index(TileDirectory ct, int x, int y, int z) {
+  return (z*(int)ct.volume.y+y)*(int)ct.volume.x+x;
+}
+
+static __device__ bool cube_blocked(TileDirectory ct, float3 p) {
+  if (!ct.blocked_voxels) return false;
+  int x = (int)roundf(p.x), y = (int)roundf(p.y), z = (int)roundf(p.z);
+  if (x < 0 || x >= ct.volume.x || y < 0 || y >= ct.volume.y || z < 0 || z >= ct.volume.z)
+    return true;
+  int index = cube_voxel_index(ct,x,y,z);
+  return ct.blocked_voxels[index/32] & (1u << (index%32));
+}
+
+static __global__ void block_cube_voxels(TileDirectory ct, const float3 *vertices, int count) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= count) return;
+  float3 p = vertices[i];
+  constexpr float radius = 3.5f;
+  for (int z = max(0,(int)ceilf(p.z-radius)); z <= min((int)ct.volume.z-1,(int)floorf(p.z+radius)); ++z)
+    for (int y = max(0,(int)ceilf(p.y-radius)); y <= min((int)ct.volume.y-1,(int)floorf(p.y+radius)); ++y)
+      for (int x = max(0,(int)ceilf(p.x-radius)); x <= min((int)ct.volume.x-1,(int)floorf(p.x+radius)); ++x) {
+        float3 delta = add(p,make_float3(-x,-y,-z));
+        if (dot(delta,delta) > radius*radius) continue;
+        int index = cube_voxel_index(ct,x,y,z);
+        atomicOr(ct.blocked_voxels+index/32,1u << (index%32));
+      }
+}
+
 struct ResidentCT {
   TileDirectory device{};
   ResidentBuffer<int> index, requests, missing;
@@ -115,6 +166,9 @@ struct ResidentCT {
   int used = 0;
   int capacity = 0;
   sheet_load_tiles load;
+  bool smooth_cube = false;
+  ResidentBuffer<uint16_t> smooth_x, smooth_y;
+  ResidentBuffer<unsigned int> blocked_voxels;
   ~ResidentCT() {
     for (auto slab : slabs) if (slab) (void)hipFree(slab);
     if (staging) (void)hipHostFree(staging);
@@ -218,8 +272,16 @@ struct ResidentCT {
         keys[3*i+2] = id/device.shape.y + device.first.z;
       }
       if (load(keys, n, staging, available.data()+begin)) return hipErrorUnknown;
-      RES_TRY(hipMemcpy(slabs.back()+offset*tile_bytes, staging,
-                         (size_t)n*tile_bytes, hipMemcpyHostToDevice));
+      uint8_t *tiles = slabs.back()+offset*tile_bytes;
+      RES_TRY(hipMemcpy(tiles,staging,(size_t)n*tile_bytes,hipMemcpyHostToDevice));
+      if (smooth_cube) {
+        int count = n*tile_bytes, blocks = (count-1)/256+1;
+        filter_cube_tiles<0><<<blocks,256>>>(tiles,smooth_x.data,count);
+        filter_cube_tiles<1><<<blocks,256>>>(smooth_x.data,smooth_y.data,count);
+        filter_cube_tiles<2><<<blocks,256>>>(smooth_y.data,tiles,count);
+        RES_TRY(hipGetLastError());
+        RES_TRY(hipStreamSynchronize(0));
+      }
       used += n;
       begin += n;
     }
@@ -247,6 +309,35 @@ extern "C" int sheet_ct_create(const int *bounds, const int *volume,
 
 extern "C" void sheet_ct_free(void *handle) { delete (ResidentCT *)handle; }
 
+extern "C" int sheet_ct_set_bounded(void *handle, int smoothing) {
+  if (!handle) return hipErrorInvalidValue;
+  auto &ct = *(ResidentCT *)handle;
+  // This mode is selected once, before completing or publishing any tile.
+  if (ct.device.bounded || ct.used || ct.device.volume.x > 267 ||
+      ct.device.volume.y > 267 || ct.device.volume.z > 267) return hipErrorInvalidValue;
+  ct.device.bounded = true;
+  ct.smooth_cube = smoothing != 0;
+  if (ct.smooth_cube) {
+    RES_TRY(ct.smooth_x.alloc(slab_tiles*tile_bytes));
+    RES_TRY(ct.smooth_y.alloc(slab_tiles*tile_bytes));
+  }
+  int voxels = (int)ct.device.volume.x*(int)ct.device.volume.y*(int)ct.device.volume.z;
+  int words = (voxels+31)/32;
+  RES_TRY(ct.blocked_voxels.alloc(words));
+  ct.device.blocked_voxels = ct.blocked_voxels.data;
+  return hipMemset(ct.blocked_voxels.data,0,words*sizeof(unsigned int));
+}
+
+extern "C" int sheet_cube_block(void *handle, const float *xyz, int count) {
+  if (!handle || count < 1) return hipErrorInvalidValue;
+  auto &ct = *(ResidentCT *)handle;
+  if (!ct.device.blocked_voxels) return hipErrorInvalidValue;
+  RES_TRY(ct.reserve_queries(count));
+  RES_TRY(ct.query.upload((const float3 *)xyz,count));
+  block_cube_voxels<<<(count-1)/128+1,128>>>(ct.device,ct.query.data,count);
+  return hipGetLastError();
+}
+
 extern "C" int sheet_ct_trim(void *handle) {
   if (!handle) return hipErrorInvalidValue;
   return ((ResidentCT *)handle)->trim_for_next_chart();
@@ -270,8 +361,7 @@ static __global__ void localize_ridge_queries(TileDirectory ct, const float3 *xy
   float3 p = xyz[i], origin;
   uint8_t available;
   const uint8_t *tile = nullptr;
-  if (p.x >= 20 && p.y >= 20 && p.z >= 20 &&
-      p.x < ct.volume.x-20 && p.y < ct.volume.y-20 && p.z < ct.volume.z-20)
+  if (inside_ridge_volume(ct,p,search))
     tile = resident_tile(ct,p,origin,available);
   if (tile && !resident_footprint(p,origin,available,search)) tile = nullptr;
   local[i] = tile ? add(p,mul(origin,-1)) : p;
@@ -531,6 +621,12 @@ static __global__ void align_seed(ChartGrid grid, int *signs) {
   atomicAdd(signs + (dot(cross(u,v),grid.normal[i]) < 0), 1);
 }
 
+static __global__ void orient_cube_normals(ChartGrid grid, const int *alignment) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i < grid.h*grid.w && alignment[1] > alignment[0])
+    grid.normal[i] = mul(grid.normal[i],-1);
+}
+
 static __global__ void init_front(ChartGrid seed, Front row, int sign,
                                    MarchState *state, int *counts) {
   int y = blockIdx.x*blockDim.x+threadIdx.x, x = sign < 0 ? 0 : seed.w-1;
@@ -636,7 +732,8 @@ static __global__ void sample_front(Front row, int h, MarchState *state, TileDir
   }
   float3 q = p, measured = n;
   float strength = 0;
-  if (row.live[i]) resident_ridge(ct,p,n,1,q,measured,strength,row.gap[i] ? 0.92f : 0.8f);
+  if (row.live[i]) resident_ridge(ct,p,n,1,q,measured,strength,
+                                 ct.bounded || row.gap[i] ? 0.92f : 0.8f);
   row.predict[i] = p;
   row.hit[i] = strength < 0 ? 2 : strength > 0;
   row.measured[i] = strength > 0 ? limit_turn(n,measured) : n;
@@ -668,9 +765,10 @@ static __global__ void finish_front(Front row, int h, MarchState *state, TileDir
     row.next[i] = add(row.next[i],mul(row.normal[i],correction));
     row.next_normal[i] = limit_turn(row.normal[i],unit(smooth_line(row.measured,i,h,1,1.4f,6)));
   }
-  bool in_roi = inside(row.next[i],low,high);
+  bool in_roi = inside(row.next[i],low,high) && !cube_blocked(ct,row.next[i]);
   row.gap[i] = hit ? 0 : row.gap[i]+1;
-  row.next_live[i] = row.live[i] && in_roi && row.gap[i] <= max_front_gap && row.hit[i] != 2;
+  row.next_live[i] = row.live[i] && in_roi && row.gap[i] <= (ct.bounded ? 1 : max_front_gap)
+      && row.hit[i] != 2;
   if (row.next_live[i]) {
     atomicAdd(&state->live,1);
     if (hit) atomicAdd(&state->hits,1);
@@ -854,7 +952,7 @@ static __global__ void sample_chart(ChartGrid chart, TileDirectory ct, float3 *o
   if (i >= chart.h*chart.w) return;
   float3 p = chart.xyz[i], n = chart.normal[i], q = p, measured = n;
   float strength = 0;
-  if (chart.valid[i]) resident_ridge(ct,p,n,1,q,measured,strength);
+  if (chart.valid[i]) resident_ridge(ct,p,n,1,q,measured,strength,ct.bounded ? 0.92f : 0);
   offset[i] = make_float3(strength > 0 ? dot(subtract(q,p),n) : 0,strength > 0,0);
   normal[i] = mul(measured,chart.valid[i] != 0);
 }
@@ -916,6 +1014,83 @@ static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations,
     apply_chart_snap<<<blocks,128>>>(fine,smooth.data,normals.data,stiff ? 0.5f : 1.0f);
   }
   return hipGetLastError();
+}
+
+// A local tangent seed has no privileged acquisition axis. Grow both chart
+// axes with the same resident front, rotating the intermediate chart on-device.
+static __global__ void transpose_cube_axis(ChartGrid seed, ChartGrid grown, ChartGrid output,
+                                           int left, int start) {
+  int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i >= output.h*output.w) return;
+  int x = i/output.w-left, y = i%output.w;
+  bool seeded = x >= 0 && x < seed.w;
+  ChartGrid src = seeded ? seed : grown;
+  int j = y*src.w+(seeded ? x : x+start);
+  output.xyz[i] = src.xyz[j];
+  output.normal[i] = src.normal[j];
+  output.valid[i] = src.valid[j] == front_supported;
+}
+
+struct CubeChart {
+  ResidentBuffer<float3> points, normals;
+  ResidentBuffer<uint8_t> mask;
+  ChartGrid grid;
+  hipError_t alloc(int h, int w) {
+    RES_TRY(points.alloc(h*w));
+    RES_TRY(normals.alloc(h*w));
+    RES_TRY(mask.alloc(h*w));
+    grid = {points.data,normals.data,mask.data,h,w};
+    return hipSuccess;
+  }
+};
+
+static hipError_t expand_cube_axis(ChartGrid seed, CubeChart &output, ResidentCT &ct, int steps) {
+  CubeChart grown;
+  RES_TRY(grown.alloc(seed.h,seed.w+2*steps));
+  MarchState march = {};
+  RES_TRY(march_chart(seed,grown.grid,ct,steps,2*steps,steps,1,march));
+  RES_TRY(output.alloc(seed.w+march.left+march.right,seed.h));
+  int count = output.grid.h*output.grid.w;
+  transpose_cube_axis<<<(count-1)/128+1,128>>>(seed,grown.grid,output.grid,march.left,steps);
+  RES_TRY(hipGetLastError());
+  return hipStreamSynchronize(0);
+}
+
+extern "C" int sheet_cube_chart(void *handle, const float *xyz, const float *normals,
+                                 const uint8_t *valid, int side, int steps, int minimum,
+                                 int iterations, float *output, float *directions,
+                                 uint8_t *mask, int *shape) {
+  if (!handle || side < 3 || side > 9 || steps < 1 || steps > 467 ||
+      minimum < side || iterations < 1) return hipErrorInvalidValue;
+  auto &ct = *(ResidentCT *)handle;
+  if (!ct.device.bounded) return hipErrorInvalidValue;
+  shape[0] = shape[1] = 0;
+  CubeChart seed, ribbon, chart;
+  RES_TRY(seed.alloc(side,side));
+  RES_TRY(seed.points.upload((const float3 *)xyz,side*side));
+  RES_TRY(seed.normals.upload((const float3 *)normals,side*side));
+  RES_TRY(seed.mask.upload(valid,side*side));
+  RES_TRY(expand_cube_axis(seed.grid,ribbon,ct,steps));
+  if (ribbon.grid.h < minimum) return hipSuccess;
+  RES_TRY(expand_cube_axis(ribbon.grid,chart,ct,steps));
+  if (chart.grid.h < minimum) return hipSuccess;
+  // The UV handedness may be opposite the CT normals; orient the solver's
+  // reference consistently with the chart before tangent-space relaxation.
+  ResidentBuffer<int> alignment;
+  RES_TRY(alignment.alloc(2));
+  RES_TRY(hipMemsetAsync(alignment.data,0,2*sizeof(int)));
+  int count = chart.grid.h*chart.grid.w;
+  int blocks = (count-1)/128+1;
+  align_seed<<<blocks,128>>>(chart.grid,alignment.data);
+  orient_cube_normals<<<blocks,128>>>(chart.grid,alignment.data);
+  RES_TRY(hipGetLastError());
+  RES_TRY(relax_resident(chart.grid,ct,iterations,false,1,true));
+  RES_TRY(chart.points.download((float3 *)output,count));
+  RES_TRY(chart.normals.download((float3 *)directions,count));
+  RES_TRY(chart.mask.download(mask,count));
+  shape[0] = chart.grid.h;
+  shape[1] = chart.grid.w;
+  return hipSuccess;
 }
 
 extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float *normals,

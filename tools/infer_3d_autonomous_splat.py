@@ -2,15 +2,18 @@
 
 import argparse
 import hashlib
+import json
+import shutil
 from itertools import product
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.common import atomic_json, ensure_environment
+from pipeline.common import atomic_json, ensure_environment, environment, python_executable
 
 if __name__ == "__main__":
     ensure_environment()
@@ -18,6 +21,8 @@ if __name__ == "__main__":
 import numpy as np
 from scipy import ndimage as ndi
 import tifffile
+
+from pipeline.cube_geometry import load_charts, validate_crop
 
 ROOT = Path(__file__).resolve().parents[1]
 LOSO = ROOT / "checkpoints/organizer/loso0139-base_seed42.pth"
@@ -31,14 +36,6 @@ SPLAT_WEIGHT = 0.75
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def validate_crop(ct, voxel_um):
-    if (ct.ndim != 3 or not all(1 <= n <= 267 for n in ct.shape)
-            or not np.isfinite(voxel_um) or voxel_um <= 0 or max(ct.shape) * voxel_um > 2500):
-        raise ValueError("Expected a nonempty ZYX crop at most 267 voxels and 2500 µm per axis")
-    if ct.dtype not in (np.uint8, np.uint16):
-        raise ValueError("Expected raw uint8 or uint16 CT")
 
 
 def chart_basis(ct):
@@ -58,7 +55,7 @@ def chart_basis(ct):
     return basis
 
 
-def trace_sheets(ct):
+def trace_v13_sheets(ct):
     """Join bright, subvoxel ridges across neighboring columns in an oblique chart."""
     if min(ct.shape) < 7:
         return
@@ -214,14 +211,26 @@ class SurfaceDetector:
         return np.divide(acc, weights, out=acc, where=weights > 0)
 
 
-def predict_splat(ct, voxel_um, detector):
+def predict_splat(ct, voxel_um, detector, *, charts):
+    components = (
+        (xyz[mask][:, ::-1], normal[mask][:, ::-1], np.flatnonzero(mask), mask.shape)
+        for xyz, normal, mask, _ in charts
+    )
+    return score_charts(ct, voxel_um, detector, components)
+
+
+def predict_v13_splat(ct, voxel_um, detector):
+    return score_charts(ct, voxel_um, detector, trace_v13_sheets(ct))
+
+
+def score_charts(ct, voxel_um, detector, components):
     validate_crop(ct, voxel_um)
     # Convert full-range uint16 CT to the uint8 scale used by the surface models.
     ct8 = (ct >> 8).astype(np.uint8) if ct.dtype == np.uint16 else ct
     probability = np.zeros(ct.shape, np.float32)
     covered = np.zeros(ct.shape, bool)
     sheets = scored = 0
-    for points, normals, ids, shape in trace_sheets(ct):
+    for points, normals, ids, shape in components:
         sheets += 1
         # Both polarities must have the same valid footprint. No CT padding.
         reach = np.max(np.abs(detector.offsets)) * np.abs(normals) * (9.362 / voxel_um)
@@ -305,6 +314,16 @@ def fuse(splat_volume, covered, baseline, weight):
     return fusion
 
 
+def trace_hip_crops(sources, output, voxel_um):
+    """Run geometry in a dedicated ROCm process before loading Torch models."""
+    subprocess.run(
+        [python_executable(), "-m", "pipeline.cube_geometry", "--output", str(Path(output).resolve()),
+         "--voxel-um", str(voxel_um),
+         *(str(Path(path).resolve()) for path in sources)],
+        cwd=ROOT, env=environment(), check=True,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ct", type=Path, required=True, help="Raw ZYX .npy or TIFF")
@@ -313,6 +332,7 @@ def main():
     parser.add_argument("--surface", choices=("studio", "ink_9um", "loso0139"), default="studio")
     parser.add_argument("--fusion", choices=("none", "prize", "verified"), default="prize")
     parser.add_argument("--w-splat", type=float, default=SPLAT_WEIGHT)
+    parser.add_argument("--export-charts", action="store_true", help="Save certified XYZ, normals and validity")
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -320,14 +340,23 @@ def main():
         parser.error("--w-splat must be in [0, 1]")
     ct = np.load(args.ct, allow_pickle=False) if args.ct.suffix.lower() == ".npy" else tifffile.imread(args.ct)
     validate_crop(ct, args.voxel_um)
-    detector = SurfaceDetector(args.surface)
-    pure, covered, stats = predict_splat(ct, args.voxel_um, detector)
-    metadata = dict(axes="ZYX", voxel_um=args.voxel_um, shape=ct.shape, surface=args.surface,
-                    surface_sha256=detector.sha256, fusion=args.fusion, w_splat=args.w_splat, **stats)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=args.output.parent, prefix=".v13-") as temp:
+    with TemporaryDirectory(dir=args.output.parent, prefix=".v14-") as temp:
+        geometry = Path(temp) / "geometry"
+        source = Path(temp) / "ct.npy"
+        np.save(source, ct)
+        trace_hip_crops([source], geometry, args.voxel_um)
+        charts = load_charts(geometry / "000.npz")
+        trace = json.loads((geometry / "000.json").read_text())
+        detector = SurfaceDetector(args.surface)
+        pure, covered, stats = predict_splat(ct, args.voxel_um, detector, charts=charts)
+        metadata = dict(version=14, axes="ZYX", voxel_um=args.voxel_um, shape=ct.shape, ct_sha256=sha256(args.ct),
+                        surface=args.surface, surface_sha256=detector.sha256, fusion=args.fusion,
+                        w_splat=args.w_splat, geometry=trace, **stats)
         destination = Path(temp) / "prediction"
         destination.mkdir()
+        if args.export_charts:
+            shutil.copyfile(geometry / "000.npz", destination / "charts.npz")
         tifffile.imwrite(destination / "splat_probability_3d.tif", pure, photometric="minisblack")
         tifffile.imwrite(destination / "splat_support_3d.tif", covered.astype(np.uint8), photometric="minisblack")
         result = pure

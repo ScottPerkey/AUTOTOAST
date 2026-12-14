@@ -109,7 +109,7 @@ class Corridor:
     bounds capped at one grid cell; they say nothing about undiscovered sheets.
     """
 
-    def __init__(self, cfg, triangle_capacity, node_capacity):
+    def __init__(self, cfg, triangle_capacity, node_capacity, point_capacity=4096):
         self.lib = library("libhip_corridor_grid.so")
         self.handle = C.c_void_p()
         self.lib.corridor_grid_create.argtypes = [C.c_int] * 3 + [
@@ -125,6 +125,10 @@ class Corridor:
             C.c_void_p,
             C.c_void_p,
         ]
+        self.point_capacity = point_capacity
+        self.lib.corridor_grid_distance.argtypes = [
+            C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_void_p,
+        ]
         self.lib.corridor_grid_triangle_min.argtypes = [
             C.c_void_p, C.c_void_p, C.c_int, C.c_int, C.POINTER(C.c_float),
         ]
@@ -136,7 +140,7 @@ class Corridor:
             self.lib.corridor_grid_create(
                 triangle_capacity,
                 node_capacity,
-                4096,
+                point_capacity,
                 ptr(origin),
                 ptr(dims),
                 8.0,
@@ -155,6 +159,16 @@ class Corridor:
                     self.handle, len(tri), ptr(tri), ptr(owners)
                 )
             )
+
+    def distances(self, points, owner=-1):
+        points = np.ascontiguousarray(points, np.float32)
+        distance = np.empty(len(points), np.float32)
+        for first in range(0, len(points), self.point_capacity):
+            region = slice(first, first + self.point_capacity)
+            check(self.lib.corridor_grid_distance(
+                self.handle, len(points[region]), ptr(points[region]), owner, ptr(distance[region]),
+            ))
+        return distance
 
     def minimum_triangle_bound(self, triangles, owner):
         """Subtract the barycentric net covering radius on the GPU."""

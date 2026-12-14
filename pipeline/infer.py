@@ -648,13 +648,14 @@ def studio_hann(size):
     return np.outer(window, window).astype(np.float32)
 
 
-def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False, polarity=1):
+def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False, polarity=1,
+                         depth_offset=0):
     """Infer the 16-plane Studio input with uint8 clipping and Hann blending."""
     layers, valid = load_surface_volume(folder)
     if len(layers) != SURFACE_DEPTH:
         raise ValueError("Studio inference requires the synchronized 65-plane stack")
     h, w = valid.shape
-    center = SURFACE_DEPTH // 2
+    center = SURFACE_DEPTH // 2 + depth_offset
     # The released recipe reads planes 23 down to 8. On our centered stack this
     # is +7 through -8 along the stored +normal axis (polarity +1).
     indices = center + (np.arange(7, -9, -1) if polarity > 0 else np.arange(-7, 9, 1))
@@ -729,7 +730,8 @@ def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False, 
     return dict(
         checkpoint=str((ROOT / "models/studio-softloss-20261023"
                         / "studio-softloss-20261023-ema.safetensors").resolve()),
-        checkpoint_sha256=STUDIO_CHECKPOINT_SHA256, polarity=polarity, depth_indices=indices.tolist(),
+        checkpoint_sha256=STUDIO_CHECKPOINT_SHA256, polarity=polarity, depth_offset=depth_offset,
+        depth_indices=indices.tolist(),
         input_normalization="clip uint8 at 200, divide by 255", tile_size=STUDIO_TILE_SIZE,
         stride=STUDIO_TILE_STRIDE, blending="pixel-centered 2-D Hann weighted probability average",
         autocast_dtype="bfloat16", tile_count=len(tiles), probability=str(probability_path.resolve()),

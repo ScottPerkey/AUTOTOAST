@@ -37,12 +37,18 @@ int sheet_ct_create(const int *bounds, const int *volume, sheet_load_tiles load,
 int sheet_ct_set_bounded(void *handle, int smoothing);
 /* Mark the interior corridor around already certified chart vertices. */
 int sheet_cube_block(void *handle, const float *xyz, int count);
+int sheet_cube_block_radius(void *handle, const float *xyz, int count, float radius);
+int sheet_cube_clear_blocks(void *handle);
 /* Grow a tangent seed in both UV directions, then apply resident ARAP.
    Caller allocates (side + 2*steps)^2 output slots. Shape zero means too small. */
 int sheet_cube_chart(void *handle, const float *xyz, const float *normals,
                      const uint8_t *valid, int side, int steps, int minimum,
                      int iterations, float *output, float *directions,
                      uint8_t *mask, int *shape);
+int sheet_cube_chart_mode(void *handle, const float *xyz, const float *normals,
+                          const uint8_t *valid, int side, int steps, int minimum,
+                          int iterations, int bridge_holes, float *output,
+                          float *directions, uint8_t *mask, int *shape);
 void sheet_ct_free(void *handle);
 int sheet_ct_trim(void *handle);
 int sheet_seed_queries(void *handle, const float *xyz, int count,

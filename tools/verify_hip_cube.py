@@ -78,8 +78,9 @@ def native_metrics(ct, patches):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", type=Path, help="Raw native 267³ CT (.npy)")
-    parser.add_argument("--inference", type=Path, help="Native v14 output directory from --export-charts")
+    parser.add_argument("--inference", type=Path, help="Native v14 or v15 output directory from --export-charts")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--version", type=int, choices=(14, 15), default=15)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     if args.native:
@@ -90,12 +91,12 @@ def main():
         ct, depth = synthetic_cube()
     if args.inference:
         metadata = json.loads((args.inference / "crop.json").read_text())
-        if not args.native or metadata["version"] != 14 or metadata["ct_sha256"] != sha256(args.native):
+        if not args.native or metadata["version"] != args.version or metadata["ct_sha256"] != sha256(args.native):
             parser.error("The exported charts must come from inference on the supplied native CT")
         patches = load_charts(args.inference / "charts.npz")
         tracing = metadata["geometry"]
     else:
-        patches, tracing = trace_cube(ct, VOXEL_UM)
+        patches, tracing = trace_cube(ct, VOXEL_UM, version=args.version)
         save_charts(args.output / "charts.npz", patches)
     metric = native_metrics(ct, patches) if depth is None else synthetic_metrics(patches, depth)
     report = dict(shape=ct.shape, voxel_um=VOXEL_UM, distance_voxels=DISTANCE,

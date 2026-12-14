@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from tools.eval_3d_unfolded import reviewed_metrics, w044_comparison
-from tools.infer_3d_autonomous_splat import ROOT, SPLAT_WEIGHT, SurfaceDetector, V10, fuse, predict_v13_splat
+from tools.infer_3d_autonomous_splat import ROOT, SPLAT_WEIGHT, SurfaceDetector, V10, fuse_fixed, predict_v13_splat
 from tools.infer_3d_ink import V8_OVERLAP
 from tools.prepare_3d_ink_v5 import CUBE, WINDOW
 from tools.train_3d_ink import normal_slab_logits
@@ -31,7 +31,7 @@ ARMS = ("pure_splat", "v10_fusion")
 def predict_arms(crop, row, surface, v10):
     ct = crop["ct"]
     pure, covered, stats = predict_v13_splat(ct, row["voxel_um"], surface)
-    return (pure, fuse(pure, covered, v10.cube(ct), SPLAT_WEIGHT)), stats
+    return (pure, fuse_fixed(pure, covered, v10.cube(ct), SPLAT_WEIGHT)), stats
 
 
 def trace_summary(stats):

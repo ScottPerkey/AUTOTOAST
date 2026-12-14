@@ -136,11 +136,10 @@ static __device__ bool cube_blocked(TileDirectory ct, float3 p) {
   return ct.blocked_voxels[index/32] & (1u << (index%32));
 }
 
-static __global__ void block_cube_voxels(TileDirectory ct, const float3 *vertices, int count) {
+static __global__ void block_cube_voxels(TileDirectory ct, const float3 *vertices, int count, float radius) {
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= count) return;
   float3 p = vertices[i];
-  constexpr float radius = 3.5f;
   for (int z = max(0,(int)ceilf(p.z-radius)); z <= min((int)ct.volume.z-1,(int)floorf(p.z+radius)); ++z)
     for (int y = max(0,(int)ceilf(p.y-radius)); y <= min((int)ct.volume.y-1,(int)floorf(p.y+radius)); ++y)
       for (int x = max(0,(int)ceilf(p.x-radius)); x <= min((int)ct.volume.x-1,(int)floorf(p.x+radius)); ++x) {
@@ -328,14 +327,27 @@ extern "C" int sheet_ct_set_bounded(void *handle, int smoothing) {
   return hipMemset(ct.blocked_voxels.data,0,words*sizeof(unsigned int));
 }
 
-extern "C" int sheet_cube_block(void *handle, const float *xyz, int count) {
-  if (!handle || count < 1) return hipErrorInvalidValue;
+extern "C" int sheet_cube_block_radius(void *handle, const float *xyz, int count,
+                                      float radius) {
+  if (!handle || count < 1 || !(radius > 0 && radius <= 3.5f)) return hipErrorInvalidValue;
   auto &ct = *(ResidentCT *)handle;
   if (!ct.device.blocked_voxels) return hipErrorInvalidValue;
   RES_TRY(ct.reserve_queries(count));
   RES_TRY(ct.query.upload((const float3 *)xyz,count));
-  block_cube_voxels<<<(count-1)/128+1,128>>>(ct.device,ct.query.data,count);
+  block_cube_voxels<<<(count-1)/128+1,128>>>(ct.device,ct.query.data,count,radius);
   return hipGetLastError();
+}
+
+extern "C" int sheet_cube_block(void *handle, const float *xyz, int count) {
+  return sheet_cube_block_radius(handle,xyz,count,3.5f);
+}
+
+extern "C" int sheet_cube_clear_blocks(void *handle) {
+  if (!handle) return hipErrorInvalidValue;
+  auto &ct = *(ResidentCT *)handle;
+  if (!ct.device.blocked_voxels) return hipErrorInvalidValue;
+  int voxels = (int)ct.device.volume.x*(int)ct.device.volume.y*(int)ct.device.volume.z;
+  return hipMemset(ct.device.blocked_voxels,0,((voxels+31)/32)*sizeof(unsigned int));
 }
 
 extern "C" int sheet_ct_trim(void *handle) {
@@ -1018,17 +1030,27 @@ static hipError_t relax_resident(ChartGrid fine, ResidentCT &ct, int iterations,
 
 // A local tangent seed has no privileged acquisition axis. Grow both chart
 // axes with the same resident front, rotating the intermediate chart on-device.
+static __device__ uint8_t cube_axis_support(ChartGrid seed, ChartGrid grown,
+                                              int x, int y, int start) {
+  if (x >= 0 && x < seed.w) return seed.valid[y*seed.w+x];
+  return grown.valid[y*grown.w+x+start];
+}
+
 static __global__ void transpose_cube_axis(ChartGrid seed, ChartGrid grown, ChartGrid output,
-                                           int left, int start) {
+                                           int left, int start, bool bridge_holes) {
   int i = blockIdx.x*blockDim.x+threadIdx.x;
   if (i >= output.h*output.w) return;
-  int x = i/output.w-left, y = i%output.w;
+  int row = i/output.w, x = row-left, y = i%output.w;
   bool seeded = x >= 0 && x < seed.w;
   ChartGrid src = seeded ? seed : grown;
   int j = y*src.w+(seeded ? x : x+start);
   output.xyz[i] = src.xyz[j];
   output.normal[i] = src.normal[j];
-  output.valid[i] = src.valid[j] == front_supported;
+  uint8_t support = src.valid[j];
+  output.valid[i] = support == front_supported ||
+      (bridge_holes && support == front_bridged && row > 0 && row+1 < output.h &&
+       cube_axis_support(seed,grown,x-1,y,start) == front_supported &&
+       cube_axis_support(seed,grown,x+1,y,start) == front_supported);
 }
 
 struct CubeChart {
@@ -1044,21 +1066,22 @@ struct CubeChart {
   }
 };
 
-static hipError_t expand_cube_axis(ChartGrid seed, CubeChart &output, ResidentCT &ct, int steps) {
+static hipError_t expand_cube_axis(ChartGrid seed, CubeChart &output, ResidentCT &ct, int steps,
+                                    bool bridge_holes) {
   CubeChart grown;
   RES_TRY(grown.alloc(seed.h,seed.w+2*steps));
   MarchState march = {};
   RES_TRY(march_chart(seed,grown.grid,ct,steps,2*steps,steps,1,march));
   RES_TRY(output.alloc(seed.w+march.left+march.right,seed.h));
   int count = output.grid.h*output.grid.w;
-  transpose_cube_axis<<<(count-1)/128+1,128>>>(seed,grown.grid,output.grid,march.left,steps);
+  transpose_cube_axis<<<(count-1)/128+1,128>>>(seed,grown.grid,output.grid,march.left,steps,bridge_holes);
   RES_TRY(hipGetLastError());
   return hipStreamSynchronize(0);
 }
 
-extern "C" int sheet_cube_chart(void *handle, const float *xyz, const float *normals,
+extern "C" int sheet_cube_chart_mode(void *handle, const float *xyz, const float *normals,
                                  const uint8_t *valid, int side, int steps, int minimum,
-                                 int iterations, float *output, float *directions,
+                                 int iterations, int bridge_holes, float *output, float *directions,
                                  uint8_t *mask, int *shape) {
   if (!handle || side < 3 || side > 9 || steps < 1 || steps > 467 ||
       minimum < side || iterations < 1) return hipErrorInvalidValue;
@@ -1070,9 +1093,9 @@ extern "C" int sheet_cube_chart(void *handle, const float *xyz, const float *nor
   RES_TRY(seed.points.upload((const float3 *)xyz,side*side));
   RES_TRY(seed.normals.upload((const float3 *)normals,side*side));
   RES_TRY(seed.mask.upload(valid,side*side));
-  RES_TRY(expand_cube_axis(seed.grid,ribbon,ct,steps));
+  RES_TRY(expand_cube_axis(seed.grid,ribbon,ct,steps,bridge_holes != 0));
   if (ribbon.grid.h < minimum) return hipSuccess;
-  RES_TRY(expand_cube_axis(ribbon.grid,chart,ct,steps));
+  RES_TRY(expand_cube_axis(ribbon.grid,chart,ct,steps,bridge_holes != 0));
   if (chart.grid.h < minimum) return hipSuccess;
   // The UV handedness may be opposite the CT normals; orient the solver's
   // reference consistently with the chart before tangent-space relaxation.
@@ -1091,6 +1114,14 @@ extern "C" int sheet_cube_chart(void *handle, const float *xyz, const float *nor
   shape[0] = chart.grid.h;
   shape[1] = chart.grid.w;
   return hipSuccess;
+}
+
+extern "C" int sheet_cube_chart(void *handle, const float *xyz, const float *normals,
+                                 const uint8_t *valid, int side, int steps, int minimum,
+                                 int iterations, float *output, float *directions,
+                                 uint8_t *mask, int *shape) {
+  return sheet_cube_chart_mode(handle,xyz,normals,valid,side,steps,minimum,iterations,0,
+                               output,directions,mask,shape);
 }
 
 extern "C" int sheet_resident_cached(void *handle, const float *xyz, const float *normals,

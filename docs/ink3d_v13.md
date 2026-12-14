@@ -5,8 +5,9 @@ v13 takes a raw ZYX CT array and the isotropic voxel pitch. It accepts up to
 grid. The production configuration fuses Studio soft-loss with calibrated v10.
 The three TIFFs contain the pure splat, its binary support, and the final ink
 probability. The crop JSON records model digests, shape, pitch and coverage.
-The command below uses commit `22c745a`. The current CLI runs v14.
+The command below uses commit `22c745a`. The current CLI runs v15.
 [v14 protocol and benchmark](ink3d_v14.md)
+[v15 protocol and benchmark](ink3d_v15.md)
 
 ```sh
 python tools/infer_3d_autonomous_splat.py \

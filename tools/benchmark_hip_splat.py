@@ -18,7 +18,7 @@ import numpy as np
 
 from pipeline.cube_geometry import load_charts
 from tools.infer_3d_autonomous_splat import (
-    ROOT, SPLAT_WEIGHT, SurfaceDetector, V10, fuse, predict_splat, predict_v13_splat, trace_hip_crops,
+    ROOT, SPLAT_WEIGHT, SurfaceDetector, V10, fuse_fixed, predict_splat, predict_v13_splat, trace_hip_crops,
 )
 from tools.infer_3d_ink import V8_OVERLAP
 from tools.prepare_3d_ink_v5 import CUBE, WINDOW
@@ -47,7 +47,7 @@ def evaluate(rows, geometry, output, version):
             pure, support, raster = predict_v13_splat(ct, row["voxel_um"], surface)
         else:
             pure, support, raster = predict_splat(ct, row["voxel_um"], surface, charts=charts)
-        fusion = fuse(pure, support, v10.cube(ct), SPLAT_WEIGHT)
+        fusion = fuse_fixed(pure, support, v10.cube(ct), SPLAT_WEIGHT)
         tracing.append(dict(raster, **(stats or {})))
         pure_volumes.append(pure[region].copy())
         fusion_volumes.append(fusion[region].copy())
@@ -80,7 +80,7 @@ def main():
             pitches = {row["voxel_um"] for row in rows}
             if len(pitches) != 1:
                 raise ValueError("Expected a single native voxel pitch for w044")
-            trace_hip_crops([DATASET / row["file"] for row in rows], geometry, pitches.pop())
+            trace_hip_crops([DATASET / row["file"] for row in rows], geometry, pitches.pop(), version=14)
         result = evaluate(rows, geometry, args.output, args.version)
     filename = "w044_metrics.json" if args.version == 14 else "w044_v13_replay_metrics.json"
     atomic_json(args.output / filename, result)

@@ -22,7 +22,7 @@ import numpy as np
 from scipy import ndimage as ndi
 import tifffile
 
-from pipeline.cube_geometry import load_charts, validate_crop
+from pipeline.cube_geometry import load_charts, load_confidence, validate_crop
 
 ROOT = Path(__file__).resolve().parents[1]
 LOSO = ROOT / "checkpoints/organizer/loso0139-base_seed42.pth"
@@ -30,7 +30,9 @@ LOSO_SHA = "598e65ae7d6655d0e51dbca8dde5280887ed2e309587e64cd3028914ce0364bf"
 VERIFIED = ROOT / "checkpoints/ink3d_v10_ablation/verified/last.pt"
 VERIFIED_SHA = "f44840095fbb94515d1dd304b44ee1e6a5964b75a758a832e530e8988bcc90be"
 VERIFIED_SHIFT = 0.4892578125
-SPLAT_WEIGHT = 0.75
+SPLAT_WEIGHT = 0.75  # v13/v14 benchmark replay
+ALPHAS = (0.25, 0.40, 0.55)
+DEFAULT_ALPHA = 0.25
 
 
 def sha256(path):
@@ -113,7 +115,7 @@ def trace_v13_sheets(ct):
         yield points, normals @ basis.T, ids, depth.shape
 
 
-def splat(probability, covered, points, normals, scores):
+def splat(probability, covered, points, normals, scores, *, ridge_volume=None, confidence=None):
     """Rasterize a Gaussian normal profile with a hard 1.5-voxel support."""
     nearest = np.rint(points).astype(np.int32)
     shape = np.asarray(probability.shape)
@@ -127,8 +129,11 @@ def splat(probability, covered, points, normals, scores):
         keep = ((np.abs(normal_distance) <= 1.5) & (tangent_sq <= 0.95**2)
                 & ((indices >= 0) & (indices < shape)).all(axis=1))
         target = tuple(indices[keep].T)
-        np.maximum.at(probability, target, scores[keep] * np.exp(-0.5 * (normal_distance[keep] / 0.85)**2))
+        profile = np.exp(-0.5 * (normal_distance[keep] / 0.85)**2)
+        np.maximum.at(probability, target, scores[keep] * profile)
         covered[target] = True
+        if ridge_volume is not None:
+            np.maximum.at(ridge_volume, target, confidence[keep] * profile)
 
 
 class SurfaceDetector:
@@ -213,24 +218,36 @@ class SurfaceDetector:
 
 def predict_splat(ct, voxel_um, detector, *, charts):
     components = (
-        (xyz[mask][:, ::-1], normal[mask][:, ::-1], np.flatnonzero(mask), mask.shape)
+        (xyz[mask][:, ::-1], normal[mask][:, ::-1], np.flatnonzero(mask), mask.shape, None)
         for xyz, normal, mask, _ in charts
     )
-    return score_charts(ct, voxel_um, detector, components)
+    probability, covered, _, stats = score_charts(ct, voxel_um, detector, components)
+    return probability, covered, stats
+
+
+def predict_gated_splat(ct, voxel_um, detector, *, charts, confidence):
+    components = (
+        (xyz[mask][:, ::-1], normal[mask][:, ::-1], np.flatnonzero(mask), mask.shape, ridge)
+        for (xyz, normal, mask, _), ridge in zip(charts, confidence, strict=True)
+    )
+    ridge_volume = np.zeros(ct.shape, np.float32)
+    return score_charts(ct, voxel_um, detector, components, ridge_volume=ridge_volume)
 
 
 def predict_v13_splat(ct, voxel_um, detector):
-    return score_charts(ct, voxel_um, detector, trace_v13_sheets(ct))
+    components = ((*chart, None) for chart in trace_v13_sheets(ct))
+    probability, covered, _, stats = score_charts(ct, voxel_um, detector, components)
+    return probability, covered, stats
 
 
-def score_charts(ct, voxel_um, detector, components):
+def score_charts(ct, voxel_um, detector, components, *, ridge_volume=None):
     validate_crop(ct, voxel_um)
     # Convert full-range uint16 CT to the uint8 scale used by the surface models.
     ct8 = (ct >> 8).astype(np.uint8) if ct.dtype == np.uint16 else ct
     probability = np.zeros(ct.shape, np.float32)
     covered = np.zeros(ct.shape, bool)
     sheets = scored = 0
-    for points, normals, ids, shape in components:
+    for points, normals, ids, shape, confidence in components:
         sheets += 1
         # Both polarities must have the same valid footprint. No CT padding.
         reach = np.max(np.abs(detector.offsets)) * np.abs(normals) * (9.362 / voxel_um)
@@ -247,10 +264,12 @@ def score_charts(ct, voxel_um, detector, components):
                 samples = points + (9.362 / voxel_um * sign * offset) * normals
                 layer.flat[ids] = ndi.map_coordinates(ct8, samples.T, order=1, prefilter=False)
             np.maximum(scores, detector.predict(stack, valid).flat[ids], out=scores)
-        splat(probability, covered, points, normals, scores)
+        splat(probability, covered, points, normals, scores, ridge_volume=ridge_volume,
+              confidence=confidence[fits] if confidence is not None else None)
         scored += 1
-    return probability, covered, dict(traced_components=sheets, scored_components=scored,
-                                      covered_fraction=float(covered.mean()))
+    return probability, covered, ridge_volume, dict(
+        traced_components=sheets, scored_components=scored, covered_fraction=float(covered.mean()),
+    )
 
 
 class V10:
@@ -306,7 +325,7 @@ class V10:
         return total / weights
 
 
-def fuse(splat_volume, covered, baseline, weight):
+def fuse_fixed(splat_volume, covered, baseline, weight):
     if not 0 <= weight <= 1:
         raise ValueError("Expected splat weight in [0, 1]")
     fusion = baseline.copy()
@@ -314,11 +333,18 @@ def fuse(splat_volume, covered, baseline, weight):
     return fusion
 
 
-def trace_hip_crops(sources, output, voxel_um):
+def fuse(splat_volume, chart_ridge_support, baseline, alpha):
+    if not 0 <= alpha <= 1:
+        raise ValueError("Expected alpha in [0, 1]")
+    weight = alpha * chart_ridge_support
+    return baseline + weight * (splat_volume - baseline)
+
+
+def trace_hip_crops(sources, output, voxel_um, *, version=15):
     """Run geometry in a dedicated ROCm process before loading Torch models."""
     subprocess.run(
         [python_executable(), "-m", "pipeline.cube_geometry", "--output", str(Path(output).resolve()),
-         "--voxel-um", str(voxel_um),
+         "--voxel-um", str(voxel_um), "--version", str(version),
          *(str(Path(path).resolve()) for path in sources)],
         cwd=ROOT, env=environment(), check=True,
     )
@@ -331,17 +357,17 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--surface", choices=("studio", "ink_9um", "loso0139"), default="studio")
     parser.add_argument("--fusion", choices=("none", "prize", "verified"), default="prize")
-    parser.add_argument("--w-splat", type=float, default=SPLAT_WEIGHT)
+    parser.add_argument("--alpha", "--w-splat", type=float, default=DEFAULT_ALPHA)
     parser.add_argument("--export-charts", action="store_true", help="Save certified XYZ, normals and validity")
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
-    if not 0 <= args.w_splat <= 1:
-        parser.error("--w-splat must be in [0, 1]")
+    if not 0 <= args.alpha <= 1:
+        parser.error("--alpha must be in [0, 1]")
     ct = np.load(args.ct, allow_pickle=False) if args.ct.suffix.lower() == ".npy" else tifffile.imread(args.ct)
     validate_crop(ct, args.voxel_um)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=args.output.parent, prefix=".v14-") as temp:
+    with TemporaryDirectory(dir=args.output.parent, prefix=".v15-") as temp:
         geometry = Path(temp) / "geometry"
         source = Path(temp) / "ct.npy"
         np.save(source, ct)
@@ -349,20 +375,23 @@ def main():
         charts = load_charts(geometry / "000.npz")
         trace = json.loads((geometry / "000.json").read_text())
         detector = SurfaceDetector(args.surface)
-        pure, covered, stats = predict_splat(ct, args.voxel_um, detector, charts=charts)
-        metadata = dict(version=14, axes="ZYX", voxel_um=args.voxel_um, shape=ct.shape, ct_sha256=sha256(args.ct),
+        pure, covered, ridge_support, stats = predict_gated_splat(
+            ct, args.voxel_um, detector, charts=charts, confidence=load_confidence(geometry / "000.npz"),
+        )
+        metadata = dict(version=15, axes="ZYX", voxel_um=args.voxel_um, shape=ct.shape, ct_sha256=sha256(args.ct),
                         surface=args.surface, surface_sha256=detector.sha256, fusion=args.fusion,
-                        w_splat=args.w_splat, geometry=trace, **stats)
+                        alpha=args.alpha, geometry=trace, **stats)
         destination = Path(temp) / "prediction"
         destination.mkdir()
         if args.export_charts:
             shutil.copyfile(geometry / "000.npz", destination / "charts.npz")
         tifffile.imwrite(destination / "splat_probability_3d.tif", pure, photometric="minisblack")
         tifffile.imwrite(destination / "splat_support_3d.tif", covered.astype(np.uint8), photometric="minisblack")
+        tifffile.imwrite(destination / "chart_ridge_support_3d.tif", ridge_support, photometric="minisblack")
         result = pure
         if args.fusion != "none":
             v10 = V10(verified=args.fusion == "verified")
-            result = fuse(pure, covered, v10.cube(ct), args.w_splat)
+            result = fuse(pure, ridge_support, v10.cube(ct), args.alpha)
             metadata.update(v10_sha256=v10.sha256, v10_logit_shift=v10.shift)
         tifffile.imwrite(destination / "ink_probability_3d.tif", result, photometric="minisblack")
         atomic_json(destination / "crop.json", metadata)

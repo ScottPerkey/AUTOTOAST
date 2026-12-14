@@ -1,0 +1,134 @@
+{
+  "version": 15,
+  "surface": "loso0139",
+  "surface_sha256": "598e65ae7d6655d0e51dbca8dde5280887ed2e309587e64cd3028914ce0364bf",
+  "manifest_sha256": "4c30d6eec44dbfbaddaa1c7c56e744fcf590921e89e4d1035cedd4d6da499057",
+  "v10_sha256": "f44840095fbb94515d1dd304b44ee1e6a5964b75a758a832e530e8988bcc90be",
+  "v10_logit_shift": 0.4892578125,
+  "v10_views": 1,
+  "alpha": 0.25,
+  "crops": [
+    "train-phercparis4-w01-4128-5728-17504.npz",
+    "train-phercparis4-w01-4832-4576-16480.npz",
+    "train-phercparis4-w02-3744-3872-12704.npz",
+    "train-phercparis4-w02-3744-3872-12896.npz",
+    "train-phercparis4-w02-4000-3552-12448.npz",
+    "train-phercparis4-w05-4960-4832-15584.npz",
+    "train-phercparis4-w05-5088-3296-8160.npz",
+    "train-phercparis4-w06-4320-3104-11744.npz",
+    "train-phercparis4-w06-4832-4960-15392.npz",
+    "train-phercparis4-w06-4960-4960-15392.npz",
+    "train-phercparis4-w09-3360-3872-12192.npz",
+    "train-phercparis4-w09-3808-5408-15328.npz",
+    "train-pherc1667-w018-1248-992-1760.npz",
+    "train-pherc1667-w018-2080-928-5344.npz",
+    "train-pherc1667-w018-2272-1120-5536.npz",
+    "train-pherc1667-w023-1888-2592-6432.npz",
+    "train-pherc1667-w023-736-1632-4064.npz",
+    "train-pherc1667-w023-928-2016-5536.npz",
+    "train-pherc1667-w028-1568-2592-3168.npz",
+    "train-pherc1667-w029-1504-2656-6752.npz",
+    "train-pherc1667-w029-1568-2656-6688.npz",
+    "train-pherc1667-w031-1568-1056-6944.npz",
+    "train-pherc1667-w031-2720-2144-6496.npz",
+    "train-pherc1667-w031-2912-1376-6176.npz"
+  ],
+  "arms": {
+    "0.0": {
+      "surface_slab": {
+        "pixels": 196163,
+        "positive_pixels": 58926,
+        "prevalence": 0.3003930404816403,
+        "auroc": 0.7074899079873556,
+        "ap": 0.5602756504244827,
+        "dice_at_05": 0.5080096714457841,
+        "precision_at_05": 0.485209385668165,
+        "recall_at_05": 0.5330584122458677,
+        "predicted_positive_fraction_at_05": 0.3300163639422317
+      },
+      "reviewed_voxels": {
+        "pixels": 741780,
+        "positive_pixels": 222740,
+        "prevalence": 0.3002777103723476,
+        "auroc": 0.7061391998350648,
+        "ap": 0.5612840940453018,
+        "dice_at_05": 0.5018590571080526,
+        "precision_at_05": 0.508178839037502,
+        "recall_at_05": 0.4956945317410434,
+        "predicted_positive_fraction_at_05": 0.29290086009328914
+      }
+    },
+    "0.25": {
+      "surface_slab": {
+        "pixels": 196163,
+        "positive_pixels": 58926,
+        "prevalence": 0.3003930404816403,
+        "auroc": 0.7034080168310137,
+        "ap": 0.5611179176226276,
+        "dice_at_05": 0.5058175432406643,
+        "precision_at_05": 0.47945517838955354,
+        "recall_at_05": 0.535247598683094,
+        "predicted_positive_fraction_at_05": 0.33534866412116454
+      },
+      "reviewed_voxels": {
+        "pixels": 741780,
+        "positive_pixels": 222740,
+        "prevalence": 0.3002777103723476,
+        "auroc": 0.7026407358406931,
+        "ap": 0.5588199110657109,
+        "dice_at_05": 0.497453326165593,
+        "precision_at_05": 0.50490141678689,
+        "recall_at_05": 0.49022178324503907,
+        "predicted_positive_fraction_at_05": 0.2915473590552455
+      }
+    },
+    "0.4": {
+      "surface_slab": {
+        "pixels": 196163,
+        "positive_pixels": 58926,
+        "prevalence": 0.3003930404816403,
+        "auroc": 0.6997595897267334,
+        "ap": 0.5597147999178654,
+        "dice_at_05": 0.5003194132260735,
+        "precision_at_05": 0.4673562303850064,
+        "recall_at_05": 0.5382853069952144,
+        "predicted_positive_fraction_at_05": 0.34598267767112045
+      },
+      "reviewed_voxels": {
+        "pixels": 741780,
+        "positive_pixels": 222740,
+        "prevalence": 0.3002777103723476,
+        "auroc": 0.6987102234976844,
+        "ap": 0.5534929040717219,
+        "dice_at_05": 0.4922094945004844,
+        "precision_at_05": 0.49996526732581564,
+        "recall_at_05": 0.48469067073718236,
+        "predicted_positive_fraction_at_05": 0.2911038313246515
+      }
+    },
+    "0.55": {
+      "surface_slab": {
+        "pixels": 196163,
+        "positive_pixels": 58926,
+        "prevalence": 0.3003930404816403,
+        "auroc": 0.6946623169465613,
+        "ap": 0.5560825456774385,
+        "dice_at_05": 0.4972995655991856,
+        "precision_at_05": 0.45869231761687,
+        "recall_at_05": 0.5430030886196247,
+        "predicted_positive_fraction_at_05": 0.35560732656005467
+      },
+      "reviewed_voxels": {
+        "pixels": 741780,
+        "positive_pixels": 222740,
+        "prevalence": 0.3002777103723476,
+        "auroc": 0.692942846627592,
+        "ap": 0.5450041406888885,
+        "dice_at_05": 0.4849211131806727,
+        "precision_at_05": 0.493234458292316,
+        "recall_at_05": 0.4768833617670827,
+        "predicted_positive_fraction_at_05": 0.29032327644315026
+      }
+    }
+  }
+}

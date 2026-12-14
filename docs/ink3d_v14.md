@@ -1,7 +1,7 @@
 # v14 bounded HIP multi-wrap splatting
 
 v14 takes raw uint8 or uint16 ZYX CT with an isotropic voxel pitch. It accepts
-at most 267 samples and 2,500 µm per axis. It exports the pure probability,
+at most 267 samples and 2,500 µm per axis. The CLI command below uses commit `79d29da`. It exports the pure probability,
 binary support, and final probability as TIFFs on the original grid, along
 with tracing counts and checkpoint hashes in `crop.json`.
 
@@ -41,8 +41,8 @@ have a thick normal profile even when the pure splat is thin.
 ## Reproduce the benchmarks
 
 ```sh
-python tools/verify_hip_cube.py --output outputs/ink3d_v14_hip_splat/synthetic_267
-python tools/verify_hip_cube.py --native native_267_ct.npy \
+python tools/verify_hip_cube.py --version 14 --output outputs/ink3d_v14_hip_splat/synthetic_267
+python tools/verify_hip_cube.py --version 14 --native native_267_ct.npy \
   --inference outputs/ink3d_v14_hip_splat/native_267_studio_v10 \
   --output outputs/ink3d_v14_hip_splat/native_267_layered_geometry
 python tools/benchmark_hip_splat.py

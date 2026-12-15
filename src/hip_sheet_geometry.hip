@@ -125,6 +125,8 @@ static __device__ void find_ridge(const uint8_t *t, int d, int h, int w,
     n = unit(add(mul(old, 1.0f - blend), mul(n, blend)));
   }
   float best = -INFINITY, best_strength = 0, offset = 0;
+  bool tracked = dot(old, old) > 0.5f;
+  float c0 = contrast(t, w, h, p, n);
   int steps = (int)floorf(2 * search);
   for (int k = -steps; k <= steps; ++k) {
     float s = 0.5f * k;
@@ -133,7 +135,20 @@ static __device__ void find_ridge(const uint8_t *t, int d, int h, int w,
     float b = contrast(t, w, h, add(p, mul(n, s + 0.5f)), n);
     if (c < 0.8f || c < a || c < b || 2 * c - a - b < 0.02f)
       continue;
-    float score = search > 4.0f ? c : c - 1.5f * s * s;
+    if (tracked && abs(k) > 1) {
+      float floor_c = 0.55f * fminf(fmaxf(c0, 0.0f), c);
+      int dir = k > 0 ? 1 : -1;
+      bool crossed_gap = false;
+      for (int m = dir; m != k; m += dir) {
+        if (contrast(t, w, h, add(p, mul(n, 0.5f * m)), n) < floor_c) {
+          crossed_gap = true;
+          break;
+        }
+      }
+      if (crossed_gap)
+        continue;
+    }
+    float score = c - 1.5f * s * s;
     if (score <= best)
       continue;
     best = score;

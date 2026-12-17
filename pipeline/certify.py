@@ -421,7 +421,9 @@ def main():
             valid = trim_boundary_shear(xyz, valid, opening_radius=4 if wide else 7)
             valid &= in_bounds(xyz, cfg)
             filled_mask = valid.copy()
-            filled = fill_interior_holes(xyz, filled_mask, cache, cfg, excluded=bridged)
+            filled = dict(holes=0, quads=0)
+            if cfg.get("fill_interior_holes", True):
+                filled = fill_interior_holes(xyz, filled_mask, cache, cfg, excluded=bridged)
             reader.check_xyz_z(xyz)
             metrics = chart_metrics(xyz, filled_mask)
             if not metrics["positive_local_jacobian"] and filled["holes"]:

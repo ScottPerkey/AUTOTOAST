@@ -724,9 +724,12 @@ def clean_weld(candidate, valid_before, cfg, cache, hip, *, min_retention=MIN_RE
         metrics = audit(candidate, hip.uv_pitch)
 
     # Recheck the four-connected rim after removing any source fragments.
-    rows, cols = np.nonzero(
-        (fill > 0) & (ndi.convolve(mask.astype(np.uint8), RIM, mode="constant") == 4)
-    )
+    if cfg.get("fill_interior_holes", True):
+        rows, cols = np.nonzero(
+            (fill > 0) & (ndi.convolve(mask.astype(np.uint8), RIM, mode="constant") == 4)
+        )
+    else:
+        rows = cols = np.empty(0, dtype=np.intp)
     # Verify the proposal against CT while keeping its geometry-tested XYZ.
     points = candidate.xyz[rows, cols]
     left, right = candidate.xyz[rows, cols - 1], candidate.xyz[rows, cols + 1]

@@ -122,14 +122,16 @@ def stiff_ridge_front(field, base, normal, target_z):
 
 
 def grow(reader, seeds, cfg, folder):
+    for seed in seeds:
+        reader.check_xyz_z(seed["xyz"])
     volume = reader.shape[::-1]
     lib = library("libhip_sheet_geometry.so")
     loader = TileLoader(RidgeField(reader))
     with ResidentCT(lib, loader, [0, 0, 0, *volume], volume) as field:
-        return grow_ribbons(field, seeds, cfg, folder)
+        return grow_ribbons(field, seeds, cfg, folder, reader=reader)
 
 
-def grow_ribbons(field, seeds, cfg, folder):
+def grow_ribbons(field, seeds, cfg, folder, *, reader=None):
     sheets = []
     for owner, seed in enumerate(seeds):
         field.trim()
@@ -159,6 +161,8 @@ def grow_ribbons(field, seeds, cfg, folder):
                     )
                     new_n, turn_ok = limit_normal_turn(n, new_n)
                     hit &= turn_ok
+                if reader is not None:
+                    reader.check_xyz_z(proposed)
                 inside = in_bounds(proposed, cfg)
                 hit &= inside
                 gaps = np.where(hit, 0, gaps + 1)

@@ -107,6 +107,7 @@ class RidgeField:
             origin = key * self.core - self.halo
             low = np.maximum(origin, 0)
             high = np.minimum(origin + shape, reader.shape[::-1])
+            reader.check_chunk_z((high[2] - 1) // reader.chunks[0])
             region = tuple(slice(a, b) for a, b in zip((low-origin)[::-1], (high-origin)[::-1]))
             if not partial:
                 if np.any(high-low != shape):
@@ -293,6 +294,7 @@ def cached_sampling_brick(reader, lo, hi, points, normals, mask, offsets):
 
 def sampling_tiles(reader, xyz, normal, valid, lower, upper, partial_offsets=None):
     """Yield a CT support brick and local geometry for each covered UV tile."""
+    reader.check_xyz_z(xyz[valid])
     h, w = valid.shape
     for y in range(0, h, 32):
         for x in range(0, w, 32):

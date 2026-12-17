@@ -28,6 +28,23 @@ def library(name):
     return C.CDLL(str(path))
 
 
+def vertex_normals(xyz, valid, ids=None, *, lib=None):
+    """Return triangle-area-weighted vertex normals on the valid mesh."""
+    if lib is None:
+        lib = library("libhip_stitch.so")
+    p, i = C.c_void_p, C.c_int
+    lib.stitch_vertex_normals.argtypes = [p, p, i, i, p, i, p]
+    xyz = np.ascontiguousarray(xyz, np.float32)
+    valid = np.ascontiguousarray(valid)
+    result = np.empty_like(xyz) if ids is None else np.empty((len(ids), 3), np.float32)
+    if result.size:
+        check(lib.stitch_vertex_normals(
+            ptr(xyz), ptr(valid), *valid.shape, None if ids is None else ptr(ids),
+            result.size // 3, ptr(result),
+        ))
+    return result
+
+
 class TileLoader:
     signature = C.CFUNCTYPE(C.c_int, C.POINTER(C.c_int), C.c_int, C.c_void_p, C.c_void_p)
 

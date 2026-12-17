@@ -13,7 +13,7 @@ from scipy import ndimage as ndi
 from pipeline.common import NO_PATCH_GEOMETRY, atomic_json, configuration, stage_output
 from pipeline.ct import open_native_ct
 from pipeline.geometry import RidgeField, in_bounds, normals as chart_normals, triangles as chart_triangles, unit
-from pipeline.hip import Corridor, ResidentCT, TileLoader, check, library, ptr
+from pipeline.hip import Corridor, ResidentCT, TileLoader, check, library, ptr, vertex_normals
 from pipeline.seed import MAX_WIDE_COLUMNS, MIN_WIDE_COLUMNS
 
 MIN_SEED_PIXELS = 25_000
@@ -396,8 +396,14 @@ def main():
                 skipped_fragments.append(dict(id=name, valid_vertices=seed_pixels))
                 continue
             xyz = np.load(str(prefix) + "_xyz.npy")
+            reader.check_xyz_z(xyz)
             normal_path = prefix.with_name(name + "_normals.npy")
-            normals = np.load(normal_path) if normal_path.exists() else chart_normals(xyz)
+            if normal_path.exists():
+                normals = np.load(normal_path)
+            elif cfg.get("hip_export_normals"):
+                normals = vertex_normals(xyz, valid)
+            else:
+                normals = chart_normals(xyz)
             spacing = record.get("column_spacing", 4)
             steps = cfg["expand_steps"]
             wide = cfg["scan"] == "PHerc0813" and MIN_WIDE_COLUMNS <= valid.shape[1] <= MAX_WIDE_COLUMNS
@@ -410,11 +416,13 @@ def main():
             xyz, valid, bridged = relaxer.relax_chart(
                 xyz, normals, valid, cfg, spacing=spacing, steps=steps, cache=cache,
             )
+            reader.check_xyz_z(xyz)
             resident_seconds += perf_counter() - before
             valid = trim_boundary_shear(xyz, valid, opening_radius=4 if wide else 7)
             valid &= in_bounds(xyz, cfg)
             filled_mask = valid.copy()
             filled = fill_interior_holes(xyz, filled_mask, cache, cfg, excluded=bridged)
+            reader.check_xyz_z(xyz)
             metrics = chart_metrics(xyz, filled_mask)
             if not metrics["positive_local_jacobian"] and filled["holes"]:
                 metrics = chart_metrics(xyz, valid)
@@ -451,7 +459,9 @@ def main():
         dest = out / "surfaces" / sheet["id"]
         dest.mkdir(parents=True, exist_ok=True)
         np.save(dest / "xyz.npy", xyz.astype(np.float32, copy=False))
-        np.save(dest / "normals.npy", chart_normals(xyz).astype(np.float32))
+        normals = (vertex_normals(xyz, valid) if cfg.get("hip_export_normals")
+                   else chart_normals(xyz).astype(np.float32))
+        np.save(dest / "normals.npy", normals)
         np.save(dest / "valid.npy", valid)
         tifxyz = dest / (sheet["id"] + ".tifxyz")
         tifxyz.mkdir(exist_ok=True)

@@ -18,6 +18,7 @@ MAX_WIDE_COLUMNS = 650
 
 class SeedField(ResidentCT):
     def __init__(self, reader, xy, zb):
+        self.reader = reader
         lib = library("libhip_sheet_geometry.so")
         p, i = C.c_void_p, C.c_int
         lib.sheet_seed_queries.argtypes = [p, p, i, p, p, p]
@@ -25,9 +26,11 @@ class SeedField(ResidentCT):
         x0, y0, x1, y1 = xy
         # A prediction can step beyond the trace bounds before it is rejected.
         bounds = [x0-16, y0-16, zb[0]-16, x1+16, y1+16, zb[1]+16]
+        reader.check_xyz_z(bounds[3:])
         super().__init__(lib, TileLoader(RidgeField(reader)), bounds, reader.shape[::-1])
 
     def query(self, xyz):
+        self.reader.check_xyz_z(xyz)
         xyz = np.ascontiguousarray(xyz, np.float32)
         points, normals = np.empty_like(xyz), np.empty_like(xyz)
         scores = np.empty(len(xyz), np.float32)
@@ -35,9 +38,12 @@ class SeedField(ResidentCT):
             self.loader.check(self.lib.sheet_seed_queries(
                 self.handle, ptr(xyz), len(xyz), ptr(points), ptr(normals), ptr(scores),
             ))
+        self.reader.check_xyz_z(points[scores > 0])
         return points, normals, scores
 
     def trace_anchors(self, starts, normals, low, high, center=None):
+        self.reader.check_xyz_z(starts)
+        self.reader.check_xyz_z(high)
         count = len(starts)
         bounds = np.array([*low, *high], np.float32)
         points = np.empty((count, 2048, 3), np.float32)
@@ -53,6 +59,7 @@ class SeedField(ResidentCT):
         chains = []
         for i, (left, right) in enumerate(lengths.T):
             span = slice(1023 - left, 1024 + right)
+            self.reader.check_xyz_z(points[i, span])
             chains.append(list(zip(points[i, span], directions[i, span], supported[i, span])))
         return chains
 

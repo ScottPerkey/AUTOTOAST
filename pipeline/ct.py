@@ -102,6 +102,13 @@ class NativeCT:
         return [range(int(a // c), int((b - 1) // c) + 1)
                 for a, b, c in zip(low, high, self.chunks)]
 
+    def check_xyz_z(self, xyz):
+        if self.native_z_stop is None:
+            return
+        z = np.asarray(xyz)[..., 2]
+        if not np.isfinite(z).all() or np.any(z >= self.native_z_stop):
+            raise ValueError(f"Native CT coordinate reaches forbidden Z >= {self.native_z_stop}")
+
     def check_chunk_z(self, index_z):
         if self.native_z_stop is not None and (index_z + 1) * self.chunks[0] > self.native_z_stop:
             raise ValueError(f"Native CT chunk intersects forbidden Z >= {self.native_z_stop}")

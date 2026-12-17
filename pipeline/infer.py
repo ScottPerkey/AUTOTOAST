@@ -671,10 +671,11 @@ def infer_studio_softloss(folder, model, torch, *, suffix="", claim_crop=False, 
 
     def prepare(position):
         y, x = position
-        rows = np.minimum(np.arange(y, y + STUDIO_TILE_SIZE), h - 1)
-        cols = np.minimum(np.arange(x, x + STUDIO_TILE_SIZE), w - 1)
-        tile = depth[:, rows[:, None], cols[None, :]].copy()
-        tile[:, ~valid[rows[:, None], cols[None, :]]] = 0
+        region = np.s_[y:y + STUDIO_TILE_SIZE, x:x + STUDIO_TILE_SIZE]
+        tile = np.zeros((STUDIO_DEPTH, STUDIO_TILE_SIZE, STUDIO_TILE_SIZE), depth.dtype)
+        local = valid[region]
+        th, tw = local.shape
+        tile[:, :th, :tw] = np.where(local, depth[:, region[0], region[1]], 0)
         return np.minimum(tile, 200).astype(np.float32) / 255.0
 
     def predict(batch):

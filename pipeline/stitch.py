@@ -28,7 +28,7 @@ from pipeline.common import (
 )
 from pipeline.ct import open_native_ct
 from pipeline.geometry import in_bounds, unit
-from pipeline.hip import check, library, ptr
+from pipeline.hip import check, library, ptr, vertex_normals
 from pipeline.profiles import ROOT, assembly_pitch_voxels, is_pherc0306b, native_pitch_um, resolve_profile
 
 
@@ -236,7 +236,6 @@ class StitchHIP:
         self.lib.stitch_surface_free.argtypes = [p]
         self.lib.stitch_surface_free.restype = None
         self.lib.stitch_surface_query.argtypes = [p, p, i, f, p]
-        self.lib.stitch_vertex_normals.argtypes = [p, p, i, i, p, i, p]
         self.lib.stitch_deduplicate.argtypes = [p, p, p, i, f, p]
         self.lib.stitch_grid.argtypes = [p, p, p, p, i, i, i, f, p, p, p, p]
         self.lib.stitch_clean.argtypes = [p, p, p, p, i, i, f, f, f]
@@ -280,20 +279,7 @@ class StitchHIP:
         return result
 
     def vertex_normals(self, chart, ids=None):
-        xyz = np.ascontiguousarray(chart.xyz, np.float32)
-        valid = np.ascontiguousarray(chart.valid)
-        if ids is None:
-            result = np.empty_like(xyz)
-            count = valid.size
-        else:
-            result = np.empty((len(ids), 3), np.float32)
-            count = len(ids)
-        if count:
-            check(self.lib.stitch_vertex_normals(
-                ptr(xyz), ptr(valid), *valid.shape, None if ids is None else ptr(ids),
-                count, ptr(result),
-            ))
-        return result
+        return vertex_normals(chart.xyz, chart.valid, ids, lib=self.lib)
 
     def deduplicate(self, xyz, owners, clearance):
         retained = np.empty(len(xyz), np.uint8)
@@ -784,11 +770,12 @@ def clean_weld(candidate, valid_before, cfg, cache, hip, *, min_retention=MIN_RE
     return candidate, metrics
 
 
-def direct_ridge_support(chart, normals, cache):
+def direct_ridge_support(chart, normals, cache, *, support_mask=None):
     """Recheck final vertex positions in bounded batches against native CT."""
     points = chart.xyz[chart.valid]
     references = normals[chart.valid]
     supported = 0
+    hits_by_vertex = np.empty(len(points), bool) if support_mask is not None else None
     for start in range(0, len(points), 131072):
         xyz = points[start:start + 131072]
         reference = references[start:start + 131072]
@@ -798,6 +785,10 @@ def direct_ridge_support(chart, normals, cache):
         hits = ((strength > 0) & (alignment >= 0.9)
                 & (np.linalg.norm(snapped - xyz, axis=1) <= 0.75))
         supported += int(hits.sum())
+        if hits_by_vertex is not None:
+            hits_by_vertex[start:start + len(hits)] = hits
+    if support_mask is not None:
+        support_mask[chart.valid] = hits_by_vertex
     return dict(vertices=supported, total_vertices=len(points),
                 fraction=supported / len(points), tolerance_voxels=0.75,
                 minimum_normal_alignment=0.9)
@@ -1355,18 +1346,22 @@ def main():
     if not 0 <= min_retention <= 1:
         raise ValueError("min_mask_retention must be in [0, 1]")
     if scan == "PHerc0813":
-        min_retention = max(min_retention, retention_floor)
         support_threshold = max(support_threshold, 0.15)
     target_span = cfg.get("min_sheet_span_mm", FULL_SHEET_SPAN_MM)
     target_size = cfg.get("min_sheet_size_mm", (target_span, target_span))
     voxel_mm = native_pitch_um(cfg) / 1000
     uv_pitch = assembly_pitch_voxels(cfg)
     reader = open_native_ct(cfg)
+    if reader.native_z_stop is not None:
+        for source in charts:
+            reader.check_xyz_z(np.load(source.path / "xyz.npy", mmap_mode="r"))
     relaxer = Relaxer(reader, cfg["fit_iterations"])
     reports = []
     rejected = []
     max_surface_distance = cfg["profile"]["geometry"]["max_surface_distance_voxels"]
     max_gap = MAX_GAP if scan == "PHerc0813" else 0.0
+    if cfg.get("overlap_only"):
+        max_gap = 0.0
     if scan == "PHerc0813" and max_surface_distance == 1.0:
         # Upgrade the legacy Stage 5 tolerance in cached Stage 3 run snapshots.
         max_surface_distance = resolve_profile(scan)["geometry"]["max_surface_distance_voxels"]
@@ -1461,6 +1456,7 @@ def main():
                 target_size=target_size if args.require_full_sheet else (0, 0),
                 reference_uv=reference_uv,
             )
+            reader.check_xyz_z(chart.xyz)
             timings.update(grid_timings)
             merged_samples = len(xyz)
             del xyz, cloud_normals, sources
@@ -1524,10 +1520,12 @@ def main():
             flip = chart.valid & (np.sum(normals * reference, axis=-1) < 0)
             normals[flip] *= -1
             support = None
+            support_mask = np.zeros_like(chart.valid) if cfg.get("export_source_owner") else None
+            reader.check_xyz_z(chart.xyz)
             if support_threshold:
                 with relaxer.ct_cache(cfg) as cache:
                     phase_start = perf_counter()
-                    support = direct_ridge_support(chart, normals, cache)
+                    support = direct_ridge_support(chart, normals, cache, support_mask=support_mask)
                     timings["ridge_audit"] = perf_counter() - phase_start
                 diagnostic["final_ct_ridge_support"] = support
                 print(f"Final CT ridge support: {support['vertices']}/{pixels} "
@@ -1539,7 +1537,8 @@ def main():
                     )
             print(f"Accepted geometry: {spans[0]:.6f} × {spans[1]:.6f} mm, "
                   f"{metrics['mask_retention']:.2%} post-ARAP retention", flush=True)
-            accepted_assemblies.append((chart, normals, placements, metrics, spans, target, support))
+            accepted_assemblies.append((chart, normals, placements, metrics, spans, target, support,
+                                        owner[region] if cfg.get("export_source_owner") else None, support_mask))
             diagnostic["assembly"] = f"assembly_{len(accepted_assemblies):04d}"
         except WeldedGeometryError as error:
             rejection = dict(patches=diagnostic["patches"], reason=str(error))
@@ -1552,7 +1551,7 @@ def main():
     if not charts:
         rejected.append(dict(reason="No certified CT-only charts"))
     geometry_seconds = perf_counter() - stage_start
-    for chart, normals, joins, metrics, (width_mm, height_mm), target, support in accepted_assemblies:
+    for chart, normals, joins, metrics, (width_mm, height_mm), target, support, owner, support_mask in accepted_assemblies:
         export_start = perf_counter()
         h, w = chart.valid.shape
         dest = out / "stitched" / f"assembly_{len(reports) + 1:04d}"
@@ -1561,6 +1560,9 @@ def main():
         np.save(dest / "xyz.npy", chart.xyz)
         np.save(dest / "normals.npy", normals)
         np.save(dest / "valid.npy", chart.valid)
+        if owner is not None:
+            np.save(dest / "source_owner.npy", owner)
+            np.save(dest / "direct_ridge_support.npy", support_mask)
         array_seconds = perf_counter() - export_start
         stage4 = [python_executable(), str(ROOT / "pipeline/04_infer_and_render.py"), "--assembly", str(dest)]
 

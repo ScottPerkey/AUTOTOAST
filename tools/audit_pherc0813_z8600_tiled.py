@@ -45,7 +45,7 @@ def save_section(reader, path, start, end, normal):
                 read_bounds_xyz=[low.tolist(), high.tolist()])
 
 
-def measure(folder, reader):
+def measure(folder, reader, *, write_sections=True):
     xyz, normals, valid, coverage, owner, ridge = (
         np.load(folder / f"{key}.npy", mmap_mode="r")
         for key in ("xyz", "normals", "valid", "inference_valid", "source_owner", "direct_ridge_support")
@@ -77,9 +77,9 @@ def measure(folder, reader):
         interior = anchored & ~band[a] & ~band[b] & (owner[a] == owner[b])
         report["seam_residuals"][label] = dict(seam=stats(residual[seam]),
                                                tile_interior=stats(residual[interior]))
-        locations = np.argwhere(seam)
-        if not len(locations):
+        if not write_sections or not seam.any():
             continue
+        locations = np.argwhere(seam)
         first_owner = owner[a][seam]
         second_owner = owner[b][seam]
         pairs = np.sort(np.column_stack((first_owner, second_owner)), axis=1)
@@ -144,7 +144,7 @@ def adjacent_overlap(stitch):
     return records
 
 
-def render(folder, model, torch):
+def render(folder, model, torch, *, jobs=((-1, -1), (-1, 0), (-1, 1), (1, -1), (1, 0), (1, 1))):
     valid = np.load(folder / "valid.npy") & np.load(folder / "inference_valid.npy")
     stack = tifffile.imread(folder / "surface_volume/32.tif")
     low, high = np.percentile(stack[valid], [1, 99])
@@ -152,13 +152,13 @@ def render(folder, model, torch):
     alpha = valid.astype(np.uint8) * 255
     Image.fromarray(np.stack((np.where(valid, gray, 0), alpha), axis=-1)).save(folder / "ct_d0.png")
     results = []
-    for sign, label in ((-1, "minus_n"), (1, "plus_n")):
-        for d in (-1, 0, 1):
-            result = infer_studio_softloss(folder, model, torch, suffix=f"_{label}_d{d:+d}",
-                                           polarity=sign, depth_offset=d)
-            image = np.asarray(Image.open(result["image"]))
-            Image.fromarray(np.stack((np.where(valid, image, 0), alpha), axis=-1)).save(result["image"])
-            results.append(result)
+    for sign, d in jobs:
+        label = "minus_n" if sign < 0 else "plus_n"
+        result = infer_studio_softloss(folder, model, torch, suffix=f"_{label}_d{d:+d}",
+                                       polarity=sign, depth_offset=d)
+        image = np.asarray(Image.open(result["image"]))
+        Image.fromarray(np.stack((np.where(valid, image, 0), alpha), axis=-1)).save(result["image"])
+        results.append(result)
     atomic_json(folder / "studio_dual_polarity_report.json", dict(
         shape=list(valid.shape), valid_pixels=int(valid.sum()), native_pitch_voxels=1,
         depth_offset_convention="d is along the stored +n axis for both model input orders",

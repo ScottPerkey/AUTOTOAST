@@ -1,144 +1,137 @@
 {
-  "unit_definition": "Bytes. Where displayed, GB is decimal. RSS is process-group RSS and VRAM is total RX 9070 usage.",
+  "unit_definition": "Bytes. Displayed GB is decimal. RSS is process-group RSS and VRAM is total RX 9070 usage.",
   "limits": {
     "rss_bytes": 25600000000,
     "vram_bytes": 12800000000
   },
   "completed_stage_profiles": {
-    "scout": {
+    "geometry-LB1.01": {
       "exit_status": 0,
-      "wall_seconds": 5.0209539739998945,
+      "wall_seconds": 24.137597251000443,
       "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 646619136,
-      "peak_single_process_rss_bytes": 646619136,
-      "peak_rss_bytes": 646619136,
-      "peak_system_used_sampled_bytes": 6689738752,
-      "gpu_vram_baseline_bytes": 1723736064,
-      "gpu_vram_peak_used_bytes": 1723736064,
-      "gpu_vram_peak_above_baseline_bytes": 0
+      "peak_process_group_rss_sampled_bytes": 1509183488,
+      "peak_single_process_rss_bytes": 1509183488,
+      "peak_rss_bytes": 1509183488,
+      "peak_system_used_sampled_bytes": 8144797696,
+      "gpu_vram_baseline_bytes": 1941180416,
+      "gpu_vram_peak_used_bytes": 3221397504,
+      "gpu_vram_peak_above_baseline_bytes": 1280217088
     },
-    "anchor_replay": {
+    "geometry-L02.01": {
       "exit_status": 0,
-      "wall_seconds": 59.90346588200009,
+      "wall_seconds": 51.7957181110005,
       "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 2759565312,
-      "peak_single_process_rss_bytes": 2279870464,
-      "peak_rss_bytes": 2759565312,
-      "peak_system_used_sampled_bytes": 9407066112,
-      "gpu_vram_baseline_bytes": 2808700928,
-      "gpu_vram_peak_used_bytes": 9394667520,
-      "gpu_vram_peak_above_baseline_bytes": 6585966592
+      "peak_process_group_rss_sampled_bytes": 1996308480,
+      "peak_single_process_rss_bytes": 1996308480,
+      "peak_rss_bytes": 1996308480,
+      "peak_system_used_sampled_bytes": 8576638976,
+      "gpu_vram_baseline_bytes": 1898205184,
+      "gpu_vram_peak_used_bytes": 3626213376,
+      "gpu_vram_peak_above_baseline_bytes": 1728008192
     },
-    "trace_L02": {
+    "render-LB1.01": {
       "exit_status": 0,
-      "wall_seconds": 116.20034414299994,
+      "wall_seconds": 544.1689885759997,
       "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 1410498560,
-      "peak_single_process_rss_bytes": 748384256,
-      "peak_rss_bytes": 1410498560,
-      "peak_system_used_sampled_bytes": 9989582848,
-      "gpu_vram_baseline_bytes": 6749605888,
-      "gpu_vram_peak_used_bytes": 7317426176,
-      "gpu_vram_peak_above_baseline_bytes": 567820288
+      "peak_process_group_rss_sampled_bytes": 4304019456,
+      "peak_single_process_rss_bytes": 4327612416,
+      "peak_rss_bytes": 4327612416,
+      "peak_system_used_sampled_bytes": 9049325568,
+      "gpu_vram_baseline_bytes": 7334551552,
+      "gpu_vram_peak_used_bytes": 12459999232,
+      "gpu_vram_peak_above_baseline_bytes": 5125447680
     },
-    "trace_LB1": {
+    "render-L02.01": {
       "exit_status": 0,
-      "wall_seconds": 98.87971650300005,
+      "wall_seconds": 704.5115044949998,
       "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 1503293440,
-      "peak_single_process_rss_bytes": 808181760,
-      "peak_rss_bytes": 1503293440,
-      "peak_system_used_sampled_bytes": 10035138560,
-      "gpu_vram_baseline_bytes": 2334728192,
-      "gpu_vram_peak_used_bytes": 5065302016,
-      "gpu_vram_peak_above_baseline_bytes": 2730573824
-    },
-    "initial_weld_L02": {
-      "exit_status": 0,
-      "wall_seconds": 13.95486119599991,
-      "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 1511628800,
-      "peak_single_process_rss_bytes": 767709184,
-      "peak_rss_bytes": 1511628800,
-      "peak_system_used_sampled_bytes": 9129644032,
-      "gpu_vram_baseline_bytes": 2249961472,
-      "gpu_vram_peak_used_bytes": 9200132096,
-      "gpu_vram_peak_above_baseline_bytes": 6950170624
-    },
-    "final_weld_L02": {
-      "exit_status": 0,
-      "wall_seconds": 34.74063216500008,
-      "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 1994072064,
-      "peak_single_process_rss_bytes": 2030342144,
-      "peak_rss_bytes": 2030342144,
-      "peak_system_used_sampled_bytes": 7804104704,
-      "gpu_vram_baseline_bytes": 1647296512,
-      "gpu_vram_peak_used_bytes": 5003698176,
-      "gpu_vram_peak_above_baseline_bytes": 3356401664
-    },
-    "final_weld_LB1": {
-      "exit_status": 0,
-      "wall_seconds": 35.77376573200013,
-      "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 2366664704,
-      "peak_single_process_rss_bytes": 1603280896,
-      "peak_rss_bytes": 2366664704,
-      "peak_system_used_sampled_bytes": 9407066112,
-      "gpu_vram_baseline_bytes": 5000572928,
-      "gpu_vram_peak_used_bytes": 9421996032,
-      "gpu_vram_peak_above_baseline_bytes": 4421423104
-    },
-    "studio_L02": {
-      "exit_status": 0,
-      "wall_seconds": 698.5028215779998,
-      "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 4314103808,
-      "peak_single_process_rss_bytes": 4327997440,
-      "peak_rss_bytes": 4327997440,
-      "peak_system_used_sampled_bytes": 8591392768,
-      "gpu_vram_baseline_bytes": 7065034752,
-      "gpu_vram_peak_used_bytes": 11560321024,
-      "gpu_vram_peak_above_baseline_bytes": 4495286272
-    },
-    "studio_LB1": {
-      "exit_status": 0,
-      "wall_seconds": 541.684023889,
-      "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 4263084032,
-      "peak_single_process_rss_bytes": 4331159552,
-      "peak_rss_bytes": 4331159552,
-      "peak_system_used_sampled_bytes": 8733114368,
-      "gpu_vram_baseline_bytes": 1630519296,
-      "gpu_vram_peak_used_bytes": 12241092608,
-      "gpu_vram_peak_above_baseline_bytes": 10610573312
+      "peak_process_group_rss_sampled_bytes": 4311973888,
+      "peak_single_process_rss_bytes": 4333993984,
+      "peak_rss_bytes": 4333993984,
+      "peak_system_used_sampled_bytes": 9588809728,
+      "gpu_vram_baseline_bytes": 1911824384,
+      "gpu_vram_peak_used_bytes": 12526608384,
+      "gpu_vram_peak_above_baseline_bytes": 10614784000
     },
     "audit": {
       "exit_status": 0,
-      "wall_seconds": 16.758268071999737,
+      "wall_seconds": 17.601749337,
       "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 1134039040,
-      "peak_single_process_rss_bytes": 1134039040,
-      "peak_rss_bytes": 1134039040,
-      "peak_system_used_sampled_bytes": 8591392768,
-      "gpu_vram_baseline_bytes": 9580240896,
-      "gpu_vram_peak_used_bytes": 9580240896,
-      "gpu_vram_peak_above_baseline_bytes": 0
+      "peak_process_group_rss_sampled_bytes": 1127157760,
+      "peak_single_process_rss_bytes": 1148706816,
+      "peak_rss_bytes": 1148706816,
+      "peak_system_used_sampled_bytes": 9588809728,
+      "gpu_vram_baseline_bytes": 1911824384,
+      "gpu_vram_peak_used_bytes": 12526608384,
+      "gpu_vram_peak_above_baseline_bytes": 10614784000
     },
     "pack": {
       "exit_status": 0,
-      "wall_seconds": 26.361148314000047,
+      "wall_seconds": 27.60272108800018,
       "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 488005632,
-      "peak_single_process_rss_bytes": 341004288,
-      "peak_rss_bytes": 488005632,
-      "peak_system_used_sampled_bytes": 8008794112,
-      "gpu_vram_baseline_bytes": 9581522944,
-      "gpu_vram_peak_used_bytes": 9581535232,
-      "gpu_vram_peak_above_baseline_bytes": 12288
+      "peak_process_group_rss_sampled_bytes": 484491264,
+      "peak_single_process_rss_bytes": 332562432,
+      "peak_rss_bytes": 484491264,
+      "peak_system_used_sampled_bytes": 9056968704,
+      "gpu_vram_baseline_bytes": 9862844416,
+      "gpu_vram_peak_used_bytes": 9862844416,
+      "gpu_vram_peak_above_baseline_bytes": 0
+    },
+    "textures": {
+      "exit_status": 0,
+      "wall_seconds": 11.833882474000347,
+      "sample_interval_seconds": 0.05,
+      "peak_process_group_rss_sampled_bytes": 365490176,
+      "peak_single_process_rss_bytes": 365490176,
+      "peak_rss_bytes": 365490176,
+      "peak_system_used_sampled_bytes": 6801100800,
+      "gpu_vram_baseline_bytes": 1855987712,
+      "gpu_vram_peak_used_bytes": 1856610304,
+      "gpu_vram_peak_above_baseline_bytes": 622592
+    },
+    "verify-mesh": {
+      "exit_status": 0,
+      "wall_seconds": 36.96038032400065,
+      "sample_interval_seconds": 0.05,
+      "peak_process_group_rss_sampled_bytes": 29134848,
+      "peak_single_process_rss_bytes": 19427328,
+      "peak_rss_bytes": 29134848,
+      "peak_system_used_sampled_bytes": 8512720896,
+      "gpu_vram_baseline_bytes": 9862832128,
+      "gpu_vram_peak_used_bytes": 9894293504,
+      "gpu_vram_peak_above_baseline_bytes": 31461376
+    },
+    "verify-renders": {
+      "exit_status": 0,
+      "wall_seconds": 6.791617173000304,
+      "sample_interval_seconds": 0.05,
+      "peak_process_group_rss_sampled_bytes": 421232640,
+      "peak_single_process_rss_bytes": 421359616,
+      "peak_rss_bytes": 421359616,
+      "peak_system_used_sampled_bytes": 6737846272,
+      "gpu_vram_baseline_bytes": 1831882752,
+      "gpu_vram_peak_used_bytes": 1831882752,
+      "gpu_vram_peak_above_baseline_bytes": 0
     }
   },
   "completed_peak_by_chart": {
+    "LB1.01": {
+      "rss_bytes": 4327612416,
+      "vram_bytes": 12459999232,
+      "system_used_bytes": 9049325568
+    },
+    "L02.01": {
+      "rss_bytes": 4333993984,
+      "vram_bytes": 12526608384,
+      "system_used_bytes": 9588809728
+    }
+  },
+  "completed_peak": {
+    "rss_bytes": 4333993984,
+    "vram_bytes": 12526608384,
+    "system_used_bytes": 9588809728
+  },
+  "baseline_peak_by_chart": {
     "3055e4f": {
       "rss_bytes": 2759565312,
       "vram_bytes": 9394667520,
@@ -159,42 +152,5 @@
       "vram_bytes": 12241092608,
       "system_used_bytes": 10035138560
     }
-  },
-  "aborted_concurrent_attempts": {
-    "L02_refinement": {
-      "exit_status": -9,
-      "wall_seconds": 21.243577551000044,
-      "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 1486282752,
-      "peak_single_process_rss_bytes": 1529274368,
-      "peak_rss_bytes": 1529274368,
-      "peak_system_used_sampled_bytes": 9194090496,
-      "gpu_vram_baseline_bytes": 1647296512,
-      "gpu_vram_peak_used_bytes": 12817289216,
-      "gpu_vram_peak_above_baseline_bytes": 11169992704,
-      "memory_limit_exceeded": {
-        "resource": "VRAM",
-        "bytes": 12817289216,
-        "limit_bytes": 12800000000
-      }
-    },
-    "LB1_Studio": {
-      "exit_status": -9,
-      "wall_seconds": 11.197296719000178,
-      "sample_interval_seconds": 0.05,
-      "peak_process_group_rss_sampled_bytes": 4326436864,
-      "peak_single_process_rss_bytes": 4329058304,
-      "peak_rss_bytes": 4329058304,
-      "peak_system_used_sampled_bytes": 9194536960,
-      "gpu_vram_baseline_bytes": 5003714560,
-      "gpu_vram_peak_used_bytes": 12817289216,
-      "gpu_vram_peak_above_baseline_bytes": 7813574656,
-      "memory_limit_exceeded": {
-        "resource": "VRAM",
-        "bytes": 12817289216,
-        "limit_bytes": 12800000000
-      }
-    }
-  },
-  "all_attempts_peak_vram_bytes": 12817289216
+  }
 }

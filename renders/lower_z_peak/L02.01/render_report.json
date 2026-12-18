@@ -4,34 +4,34 @@
     3276
   ],
   "native_pitch_mm": 0.009362,
-  "valid_pixels": 1757230,
+  "valid_pixels": 2228666,
   "offsets": "Along the stored +n axis for both CT plane and \u2212n Studio window center",
   "crop": {
-    "counterclockwise_rotation_degrees": 8.959071159362793,
+    "counterclockwise_rotation_degrees": 8.770770072937012,
     "crop_shape": [
-      1650,
-      1306
+      1652,
+      1361
     ],
     "crop_to_weld_uv": [
-      0.9877998232841492,
-      -0.15572889149188995,
-      1818.1427366882563,
-      0.15572889149188995,
-      0.9877998232841492,
-      147.9422778338194
+      0.9883062839508057,
+      -0.15248167514801025,
+      1671.0452219247818,
+      0.15248167514801025,
+      0.9883062839508057,
+      147.52893924713135
     ],
     "welded_centers_uv": [
       [
-        2116,
-        312
+        2155,
+        339
       ],
       [
-        1817,
-        768
+        1670,
+        783
       ],
       [
-        2775,
-        1852
+        2687,
+        1859
       ]
     ]
   },
@@ -41,36 +41,36 @@
   ],
   "display_ranges": {
     "ct_d-1.png": [
-      52.0,
-      182.0
+      47.0,
+      183.0
     ],
     "ink_studio_softloss_minus_n_d-1.png": [
-      0.1815228232741356,
-      0.7658320540189743
+      0.15155985429883004,
+      0.7447726398706438
     ],
     "ct_d0.png": [
-      51.0,
-      196.0
+      47.0,
+      195.0
     ],
     "ink_studio_softloss_minus_n_d+0.png": [
-      0.17036558732390403,
-      0.7541472911834717
+      0.1517847180366516,
+      0.728310686349869
     ],
     "ct_d+1.png": [
-      47.0,
-      181.0
+      44.0,
+      178.0
     ],
     "ink_studio_softloss_minus_n_d+1.png": [
-      0.17031892403960228,
-      0.7554893016815185
+      0.15302941873669623,
+      0.7333593428134919
     ],
     "ct_d+2.png": [
-      37.0,
-      158.0
+      35.0,
+      157.0
     ],
     "ink_studio_softloss_minus_n_d+2.png": [
-      0.16631633594632148,
-      0.7184741330146789
+      0.15020018815994263,
+      0.7039101958274842
     ]
   },
   "studio": [
@@ -101,7 +101,7 @@
       "stride": 128,
       "blending": "pixel-centered 2-D Hann weighted probability average",
       "autocast_dtype": "bfloat16",
-      "tile_count": 269,
+      "tile_count": 270,
       "crop_xyxy": [
         0,
         0,
@@ -113,8 +113,8 @@
         3276
       ],
       "display_percentiles_median_p999": [
-        0.3605744391679764,
-        0.8247284634709474
+        0.29766781628131866,
+        0.8008665347099331
       ]
     },
     {
@@ -144,7 +144,7 @@
       "stride": 128,
       "blending": "pixel-centered 2-D Hann weighted probability average",
       "autocast_dtype": "bfloat16",
-      "tile_count": 269,
+      "tile_count": 270,
       "crop_xyxy": [
         0,
         0,
@@ -156,8 +156,8 @@
         3276
       ],
       "display_percentiles_median_p999": [
-        0.30917195975780487,
-        0.8228890945911408
+        0.26460981369018555,
+        0.7962246280908671
       ]
     },
     {
@@ -187,7 +187,7 @@
       "stride": 128,
       "blending": "pixel-centered 2-D Hann weighted probability average",
       "autocast_dtype": "bfloat16",
-      "tile_count": 269,
+      "tile_count": 270,
       "crop_xyxy": [
         0,
         0,
@@ -199,8 +199,8 @@
         3276
       ],
       "display_percentiles_median_p999": [
-        0.2970186322927475,
-        0.8230101305246422
+        0.2671148329973221,
+        0.802895201146606
       ]
     },
     {
@@ -230,7 +230,7 @@
       "stride": 128,
       "blending": "pixel-centered 2-D Hann weighted probability average",
       "autocast_dtype": "bfloat16",
-      "tile_count": 269,
+      "tile_count": 270,
       "crop_xyxy": [
         0,
         0,
@@ -242,8 +242,8 @@
         3276
       ],
       "display_percentiles_median_p999": [
-        0.27830758690834045,
-        0.7989404888749128
+        0.2520850747823715,
+        0.7733630192279829
       ]
     }
   ]

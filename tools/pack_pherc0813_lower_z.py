@@ -29,6 +29,7 @@ from tools.trace_pherc0813_lower_z import (
 ANCHOR = "3055e4f"
 MESH = BASE / ASSEMBLIES / "surface.obj.zst"
 RENDERS = ROOT / "renders/lower_z_peak"
+SOURCE_COMMIT = "ecae02c0ab6dcd467f70f1d104566a0baf38652a"
 PAD = 20
 OFFSETS = (-1, 0, 1, 2)
 
@@ -169,11 +170,11 @@ def rectangle_layout(folders):
     return extent, boxes, (h, w)
 
 
-def audit(out):
+def audit(out, source_commit=SOURCE_COMMIT):
     folders = chart_folders(out)
     anchor_verification = recover_anchor(folders[ANCHOR], out / "anchor" / ASSEMBLIES)
     shape, boxes, anchor_shape = rectangle_layout(folders)
-    report = dict(source_commit="ecae02c0ab6dcd467f70f1d104566a0baf38652a",
+    report = dict(source_commit=source_commit,
                   atlas_shape_yx=shape, chart_boxes_xyxy=boxes, chart_padding_pixels=PAD,
                   atlas_border_pixels=PAD,
                   uv_reference_shape_yx=anchor_shape, native_pitch_mm=PITCH_MM,
@@ -201,6 +202,9 @@ def audit(out):
                           chart_width_mm=details["chart_width_mm"],
                           chart_height_mm=details["chart_height_mm"],
                           source_tiles=len(details["placements"]))
+            repair_report = folder / "repair_report.json"
+            if repair_report.is_file():
+                result["repair"] = load_json(repair_report)
         values, edge = residuals(folder)
         result.update(max_adjacent_uv_spacing_voxels=edge,
                       chart_components=ndi.label(shared_quads(arrays(folder)[2]))[1])
@@ -380,10 +384,11 @@ def main():
     parser.add_argument("--output", type=Path, default=OUT)
     parser.add_argument("--renders", type=Path, default=RENDERS)
     parser.add_argument("--chart", choices=NAMES)
+    parser.add_argument("--source-commit", default=SOURCE_COMMIT, help="Source commit to record in the audit")
     args = parser.parse_args()
     output, renders = args.output.resolve(), args.renders.resolve()
     if args.mode == "audit":
-        audit(output)
+        audit(output, args.source_commit)
     elif args.mode == "render":
         if not args.chart:
             parser.error("--chart is required for render")

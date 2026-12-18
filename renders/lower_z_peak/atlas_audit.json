@@ -1,5 +1,5 @@
 {
-  "source_commit": "ecae02c0ab6dcd467f70f1d104566a0baf38652a",
+  "source_commit": "a62ab2781caa21c2fe777d1e5312ab9648efd6a4",
   "atlas_shape_yx": [
     5018,
     5771
@@ -166,81 +166,169 @@
       "mask_retention": 0.9031397430895292,
       "net_added_support_pixels": 28509,
       "rejection_reasons": [],
-      "chart_components": 1,
-      "peak_memory": {
-        "rss_bytes": 2759565312,
-        "vram_bytes": 9394667520,
-        "system_used_bytes": 9407066112
-      }
+      "chart_components": 1
     },
     "L02.01": {
       "native_z_range": [
         5004.2177734375,
-        7187.99658203125
+        7188.0
       ],
-      "welded_valid_pixels": 1757230,
-      "sampled_valid_pixels": 1757230,
-      "support_pixels": 1361421,
-      "supported_uv_cm2": 1.1932452628952401,
-      "supported_mesh_cm2": 1.0860699073789533,
-      "sampled_mesh_cm2": 1.5857868100431618,
+      "welded_valid_pixels": 2228666,
+      "sampled_valid_pixels": 2228666,
+      "support_pixels": 1616419,
+      "supported_uv_cm2": 1.4167434721543601,
+      "supported_mesh_cm2": 1.2908198170767258,
+      "sampled_mesh_cm2": 2.077649691247707,
       "support_definition": "Certified weld vertices with full CT stack and Stage 5 direct CT ridge hit",
       "residual_units": "native voxels",
       "seam_residuals": {
         "horizontal_du_dot_n": {
           "seam": {
-            "edges": 3913,
-            "median": 0.00663343071937561,
-            "p95": 0.051830823719501325,
-            "p99": 0.20045182764530198,
-            "maximum": 0.8116159439086914,
-            "rms": 0.04622633010149002
+            "edges": 37862,
+            "median": 0.007321582408621907,
+            "p95": 0.05081921387463805,
+            "p99": 0.08236954979598521,
+            "maximum": 0.33643022179603577,
+            "rms": 0.023556407541036606
           },
           "tile_interior": {
-            "edges": 1600356,
-            "median": 0.007039383985102177,
-            "p95": 0.0611950783059001,
-            "p99": 0.216061387956142,
-            "maximum": 1.337873101234436,
-            "rms": 0.05257132649421692
+            "edges": 1223533,
+            "median": 0.002819407731294632,
+            "p95": 0.019368297979235623,
+            "p99": 0.06337424546480176,
+            "maximum": 0.6878050565719604,
+            "rms": 0.02136983536183834
           }
         },
         "vertical_dv_dot_n": {
           "seam": {
-            "edges": 3664,
-            "median": 0.007204953581094742,
-            "p95": 0.05085336510092018,
-            "p99": 0.1785679721832275,
-            "maximum": 0.9596179723739624,
-            "rms": 0.04661207273602486
+            "edges": 45186,
+            "median": 0.005963806062936783,
+            "p95": 0.04751167446374893,
+            "p99": 0.0767977222800256,
+            "maximum": 0.3358175754547119,
+            "rms": 0.022288717329502106
           },
           "tile_interior": {
-            "edges": 1593250,
-            "median": 0.006924755871295929,
-            "p95": 0.058894777297973544,
-            "p99": 0.2052734343707563,
-            "maximum": 1.3717551231384277,
-            "rms": 0.05144255980849266
+            "edges": 1215884,
+            "median": 0.002985641360282898,
+            "p95": 0.021256568469107135,
+            "p99": 0.06711139142513256,
+            "maximum": 0.737950325012207,
+            "rms": 0.020947759971022606
           }
         }
       },
       "native_sections": [],
       "mask_retention": 0.821909414705903,
-      "uv_fill_fraction": 0.24548969972310933,
-      "chart_width_mm": 9.025742331501004,
-      "chart_height_mm": 6.182594853883007,
+      "uv_fill_fraction": 0.3113505614649779,
+      "chart_width_mm": 17.51843351216706,
+      "chart_height_mm": 11.567884235271977,
       "source_tiles": 42,
-      "max_adjacent_uv_spacing_voxels": 1.8499592542648315,
+      "repair": {
+        "fiber_gradient_rms_raw_ct_before": 5.866314273356507,
+        "fiber_gradient_rms_raw_ct_after": 7.1147149902443605,
+        "common_coverage_pixels": 1757230,
+        "fiber_gradient_rms_common_before": 5.866314273356507,
+        "fiber_gradient_rms_common_after": 5.974093789597845,
+        "baseline_uv_holes": 2970,
+        "final_uv_holes": 0,
+        "added_pixels": 471436,
+        "added_pixels_with_ridge": 257977,
+        "uncovered_pixels": 0,
+        "search_radius_voxels": 3.0,
+        "search_step_voxels": 0.25,
+        "max_abs_normal_shift_voxels": 3.7499964237213135,
+        "max_adjacent_uv_spacing_voxels": 1.8492367267608643,
+        "seam_residuals": {
+          "horizontal_du_dot_n": {
+            "seam": {
+              "edges": 37862,
+              "median": 0.007321582408621907,
+              "p95": 0.05081921387463805,
+              "p99": 0.08236954979598521,
+              "maximum": 0.33643022179603577,
+              "rms": 0.023556407541036606
+            },
+            "tile_interior": {
+              "edges": 1223533,
+              "median": 0.002819407731294632,
+              "p95": 0.019368297979235623,
+              "p99": 0.06337424546480176,
+              "maximum": 0.6878050565719604,
+              "rms": 0.02136983536183834
+            }
+          },
+          "vertical_dv_dot_n": {
+            "seam": {
+              "edges": 45186,
+              "median": 0.005963806062936783,
+              "p95": 0.04751167446374893,
+              "p99": 0.0767977222800256,
+              "maximum": 0.3358175754547119,
+              "rms": 0.022288717329502106
+            },
+            "tile_interior": {
+              "edges": 1215884,
+              "median": 0.002985641360282898,
+              "p95": 0.021256568469107135,
+              "p99": 0.06711139142513256,
+              "maximum": 0.737950325012207,
+              "rms": 0.020947759971022606
+            }
+          }
+        },
+        "interpolated_edge_residuals": {
+          "horizontal_du_dot_n": {
+            "join": {
+              "edges": 33949,
+              "median": 0.008321559987962246,
+              "p95": 0.052291022241115565,
+              "p99": 0.08363675415515891,
+              "maximum": 0.21793726086616516,
+              "rms": 0.024333909153938293
+            },
+            "interpolated_interior": {
+              "edges": 451908,
+              "median": 0.004353826865553856,
+              "p95": 0.04354874696582555,
+              "p99": 0.0825611829012632,
+              "maximum": 0.5039659738540649,
+              "rms": 0.019988106563687325
+            }
+          },
+          "vertical_dv_dot_n": {
+            "join": {
+              "edges": 41522,
+              "median": 0.006387442350387573,
+              "p95": 0.04856255948543546,
+              "p99": 0.07738147556781773,
+              "maximum": 0.3358175754547119,
+              "rms": 0.022793028503656387
+            },
+            "interpolated_interior": {
+              "edges": 446661,
+              "median": 0.005815476179122925,
+              "p95": 0.05229631066322327,
+              "p99": 0.09645539075136213,
+              "maximum": 0.41275840997695923,
+              "rms": 0.02363392896950245
+            }
+          }
+        },
+        "retained_baseline_pixels": 1757230
+      },
+      "max_adjacent_uv_spacing_voxels": 1.8492367267608643,
       "chart_components": 1,
       "scout_seed_xyz": [
         4119.846,
         6483.664,
         5075.934
       ],
-      "distance_from_scout_seed_voxels": 0.6634193185541525,
+      "distance_from_scout_seed_voxels": 0.6796016676233129,
       "retained_polar_angle_range_degrees": [
-        36.00047139336785,
-        100.99466189928151
+        36.00606716564777,
+        100.98358370980472
       ],
       "scout_angle_range_degrees": [
         36,
@@ -251,79 +339,216 @@
         7188
       ],
       "peak_memory": {
-        "rss_bytes": 4327997440,
-        "vram_bytes": 11560321024,
-        "system_used_bytes": 9989582848
+        "rss_bytes": 4333993984,
+        "vram_bytes": 12526608384,
+        "system_used_bytes": 9588809728
+      },
+      "baseline": {
+        "native_z_range": [
+          5004.2177734375,
+          7187.99658203125
+        ],
+        "welded_valid_pixels": 1757230,
+        "sampled_valid_pixels": 1757230,
+        "support_pixels": 1361421,
+        "supported_uv_cm2": 1.1932452628952401,
+        "supported_mesh_cm2": 1.0860699073789533,
+        "sampled_mesh_cm2": 1.5857868100431618,
+        "support_definition": "Certified weld vertices with full CT stack and Stage 5 direct CT ridge hit",
+        "residual_units": "native voxels",
+        "seam_residuals": {
+          "horizontal_du_dot_n": {
+            "seam": {
+              "edges": 3913,
+              "median": 0.00663343071937561,
+              "p95": 0.051830823719501325,
+              "p99": 0.20045182764530198,
+              "maximum": 0.8116159439086914,
+              "rms": 0.04622633010149002
+            },
+            "tile_interior": {
+              "edges": 1600356,
+              "median": 0.007039383985102177,
+              "p95": 0.0611950783059001,
+              "p99": 0.216061387956142,
+              "maximum": 1.337873101234436,
+              "rms": 0.05257132649421692
+            }
+          },
+          "vertical_dv_dot_n": {
+            "seam": {
+              "edges": 3664,
+              "median": 0.007204953581094742,
+              "p95": 0.05085336510092018,
+              "p99": 0.1785679721832275,
+              "maximum": 0.9596179723739624,
+              "rms": 0.04661207273602486
+            },
+            "tile_interior": {
+              "edges": 1593250,
+              "median": 0.006924755871295929,
+              "p95": 0.058894777297973544,
+              "p99": 0.2052734343707563,
+              "maximum": 1.3717551231384277,
+              "rms": 0.05144255980849266
+            }
+          }
+        },
+        "native_sections": [],
+        "mask_retention": 0.821909414705903,
+        "uv_fill_fraction": 0.24548969972310933,
+        "chart_width_mm": 9.025742331501004,
+        "chart_height_mm": 6.182594853883007,
+        "source_tiles": 42,
+        "max_adjacent_uv_spacing_voxels": 1.8499592542648315,
+        "chart_components": 1,
+        "scout_seed_xyz": [
+          4119.846,
+          6483.664,
+          5075.934
+        ],
+        "distance_from_scout_seed_voxels": 0.6634193185541525,
+        "retained_polar_angle_range_degrees": [
+          36.00047139336785,
+          100.99466189928151
+        ],
+        "scout_angle_range_degrees": [
+          36,
+          123
+        ],
+        "scout_z_range": [
+          5004,
+          7188
+        ],
+        "peak_memory": {
+          "rss_bytes": 4327997440,
+          "vram_bytes": 11560321024,
+          "system_used_bytes": 9989582848
+        }
       }
     },
     "LB1.01": {
       "native_z_range": [
-        5100.5546875,
-        7186.80078125
+        5100.4775390625,
+        7186.83056640625
       ],
       "welded_valid_pixels": 1950631,
       "sampled_valid_pixels": 1950631,
-      "support_pixels": 1858786,
-      "supported_uv_cm2": 1.62917098328584,
-      "supported_mesh_cm2": 1.6456799934871418,
-      "sampled_mesh_cm2": 1.7335312404292758,
+      "support_pixels": 1887825,
+      "supported_uv_cm2": 1.6546228083930001,
+      "supported_mesh_cm2": 1.64237149711781,
+      "sampled_mesh_cm2": 1.7361696633154209,
       "support_definition": "Certified weld vertices with full CT stack and Stage 5 direct CT ridge hit",
       "residual_units": "native voxels",
       "seam_residuals": {
         "horizontal_du_dot_n": {
           "seam": {
             "edges": 129889,
-            "median": 0.0015796534717082977,
-            "p95": 0.0439791202545166,
-            "p99": 0.32696304082870453,
-            "maximum": 0.9907897710800171,
-            "rms": 0.05886009708046913
+            "median": 0.001957021653652191,
+            "p95": 0.038751196861266816,
+            "p99": 0.3079174590110776,
+            "maximum": 0.9292140603065491,
+            "rms": 0.056250106543302536
           },
           "tile_interior": {
             "edges": 904185,
-            "median": 0.0024793818593025208,
-            "p95": 0.008143569529056548,
-            "p99": 0.012771863937377982,
-            "maximum": 0.9682849049568176,
-            "rms": 0.011080118827521801
+            "median": 0.0021417737007141113,
+            "p95": 0.006970255821943272,
+            "p99": 0.011073624417185788,
+            "maximum": 0.9274308085441589,
+            "rms": 0.01024606078863144
           }
         },
         "vertical_dv_dot_n": {
           "seam": {
             "edges": 120476,
-            "median": 0.0017391685396432877,
-            "p95": 0.04286126419901848,
-            "p99": 0.33125463128089905,
-            "maximum": 1.1269774436950684,
-            "rms": 0.05946158245205879
+            "median": 0.0021526459604501724,
+            "p95": 0.040086742490530014,
+            "p99": 0.31653788685798645,
+            "maximum": 1.0377967357635498,
+            "rms": 0.05727824196219444
           },
           "tile_interior": {
             "edges": 904366,
-            "median": 0.0025841277092695236,
-            "p95": 0.008477709023281932,
-            "p99": 0.013282435014843934,
-            "maximum": 0.7603994607925415,
-            "rms": 0.010595164261758327
+            "median": 0.002281337045133114,
+            "p95": 0.007421920308843255,
+            "p99": 0.011622320860624308,
+            "maximum": 0.7114126086235046,
+            "rms": 0.009817668236792088
           }
         }
       },
       "native_sections": [],
       "mask_retention": 0.9908581001590956,
       "uv_fill_fraction": 0.3612927949478342,
-      "chart_width_mm": 13.243757369368348,
-      "chart_height_mm": 24.986687942425615,
+      "chart_width_mm": 13.271088385771098,
+      "chart_height_mm": 24.995297177153976,
       "source_tiles": 23,
-      "max_adjacent_uv_spacing_voxels": 1.8361127376556396,
+      "repair": {
+        "fiber_gradient_rms_raw_ct_before": 2.318822117997738,
+        "fiber_gradient_rms_raw_ct_after": 2.4466761167860587,
+        "common_coverage_pixels": 1950631,
+        "fiber_gradient_rms_common_before": 2.318822117997738,
+        "fiber_gradient_rms_common_after": 2.4466761167860587,
+        "baseline_uv_holes": 49,
+        "final_uv_holes": 49,
+        "added_pixels": 0,
+        "added_pixels_with_ridge": 0,
+        "uncovered_pixels": 0,
+        "search_radius_voxels": 3.0,
+        "search_step_voxels": 0.25,
+        "max_abs_normal_shift_voxels": 2.840559720993042,
+        "max_adjacent_uv_spacing_voxels": 1.8441516160964966,
+        "seam_residuals": {
+          "horizontal_du_dot_n": {
+            "seam": {
+              "edges": 129889,
+              "median": 0.001957021653652191,
+              "p95": 0.038751196861266816,
+              "p99": 0.3079174590110776,
+              "maximum": 0.9292140603065491,
+              "rms": 0.056250106543302536
+            },
+            "tile_interior": {
+              "edges": 904185,
+              "median": 0.0021417737007141113,
+              "p95": 0.006970255821943272,
+              "p99": 0.011073624417185788,
+              "maximum": 0.9274308085441589,
+              "rms": 0.01024606078863144
+            }
+          },
+          "vertical_dv_dot_n": {
+            "seam": {
+              "edges": 120476,
+              "median": 0.0021526459604501724,
+              "p95": 0.040086742490530014,
+              "p99": 0.31653788685798645,
+              "maximum": 1.0377967357635498,
+              "rms": 0.05727824196219444
+            },
+            "tile_interior": {
+              "edges": 904366,
+              "median": 0.002281337045133114,
+              "p95": 0.007421920308843255,
+              "p99": 0.011622320860624308,
+              "maximum": 0.7114126086235046,
+              "rms": 0.009817668236792088
+            }
+          }
+        }
+      },
+      "max_adjacent_uv_spacing_voxels": 1.8441516160964966,
       "chart_components": 1,
       "scout_seed_xyz": [
         4265.304,
         6614.892,
         5604.045
       ],
-      "distance_from_scout_seed_voxels": 2.5356994837767224,
+      "distance_from_scout_seed_voxels": 0.9188014250812688,
       "retained_polar_angle_range_degrees": [
-        50.01968794178661,
-        100.14782946687335
+        50.019676523672544,
+        100.14919652928687
       ],
       "scout_angle_range_degrees": [
         51,
@@ -334,17 +559,100 @@
         7188
       ],
       "peak_memory": {
-        "rss_bytes": 4331159552,
-        "vram_bytes": 12241092608,
-        "system_used_bytes": 10035138560
+        "rss_bytes": 4327612416,
+        "vram_bytes": 12459999232,
+        "system_used_bytes": 9049325568
+      },
+      "baseline": {
+        "native_z_range": [
+          5100.5546875,
+          7186.80078125
+        ],
+        "welded_valid_pixels": 1950631,
+        "sampled_valid_pixels": 1950631,
+        "support_pixels": 1858786,
+        "supported_uv_cm2": 1.62917098328584,
+        "supported_mesh_cm2": 1.6456799934871418,
+        "sampled_mesh_cm2": 1.7335312404292758,
+        "support_definition": "Certified weld vertices with full CT stack and Stage 5 direct CT ridge hit",
+        "residual_units": "native voxels",
+        "seam_residuals": {
+          "horizontal_du_dot_n": {
+            "seam": {
+              "edges": 129889,
+              "median": 0.0015796534717082977,
+              "p95": 0.0439791202545166,
+              "p99": 0.32696304082870453,
+              "maximum": 0.9907897710800171,
+              "rms": 0.05886009708046913
+            },
+            "tile_interior": {
+              "edges": 904185,
+              "median": 0.0024793818593025208,
+              "p95": 0.008143569529056548,
+              "p99": 0.012771863937377982,
+              "maximum": 0.9682849049568176,
+              "rms": 0.011080118827521801
+            }
+          },
+          "vertical_dv_dot_n": {
+            "seam": {
+              "edges": 120476,
+              "median": 0.0017391685396432877,
+              "p95": 0.04286126419901848,
+              "p99": 0.33125463128089905,
+              "maximum": 1.1269774436950684,
+              "rms": 0.05946158245205879
+            },
+            "tile_interior": {
+              "edges": 904366,
+              "median": 0.0025841277092695236,
+              "p95": 0.008477709023281932,
+              "p99": 0.013282435014843934,
+              "maximum": 0.7603994607925415,
+              "rms": 0.010595164261758327
+            }
+          }
+        },
+        "native_sections": [],
+        "mask_retention": 0.9908581001590956,
+        "uv_fill_fraction": 0.3612927949478342,
+        "chart_width_mm": 13.243757369368348,
+        "chart_height_mm": 24.986687942425615,
+        "source_tiles": 23,
+        "max_adjacent_uv_spacing_voxels": 1.8361127376556396,
+        "chart_components": 1,
+        "scout_seed_xyz": [
+          4265.304,
+          6614.892,
+          5604.045
+        ],
+        "distance_from_scout_seed_voxels": 2.5356994837767224,
+        "retained_polar_angle_range_degrees": [
+          50.01968794178661,
+          100.14782946687335
+        ],
+        "scout_angle_range_degrees": [
+          51,
+          99
+        ],
+        "scout_z_range": [
+          5100,
+          7188
+        ],
+        "peak_memory": {
+          "rss_bytes": 4331159552,
+          "vram_bytes": 12241092608,
+          "system_used_bytes": 10035138560
+        }
       }
     }
   },
-  "lower_chart_vertex_separation_voxels": 6.45483423831301,
+  "lower_chart_vertex_separation_voxels": 5.047524826684048,
   "combined": {
-    "support_pixels": 5326256,
-    "welded_valid_pixels": 7923021,
-    "uv_fill_fraction": 0.27359557922099054,
+    "support_pixels": 5610293,
+    "welded_valid_pixels": 8394457,
+    "uv_fill_fraction": 0.2898750773424302,
     "chart_width_mm": 54.028102000000004,
     "chart_height_mm": 46.978516000000006,
     "chart_width_height_definition": "Atlas raster extent at native pitch, including padding",
@@ -352,51 +660,51 @@
     "seam_residuals": {
       "horizontal_du_dot_n": {
         "seam": {
-          "edges": 1597087,
-          "median": 0.006631337106227875,
-          "p95": 0.26696549355983723,
-          "p99": 0.5309537422656989,
+          "edges": 1631036,
+          "median": 0.006645906716585159,
+          "p95": 0.263249970972538,
+          "p99": 0.5276806503534298,
           "maximum": 1.814234733581543,
-          "rms": 0.11292903125286102
+          "rms": 0.1116751953959465
         },
         "tile_interior": {
-          "edges": 3244875,
-          "median": 0.005131092853844166,
-          "p95": 0.07618453875184023,
-          "p99": 0.3495231473445891,
+          "edges": 2868052,
+          "median": 0.003154071979224682,
+          "p95": 0.05009833127260192,
+          "p99": 0.32769221156835304,
           "maximum": 1.5762035846710205,
-          "rms": 0.06542065739631653
+          "rms": 0.059069760143756866
         }
       },
       "vertical_dv_dot_n": {
         "seam": {
-          "edges": 1298165,
-          "median": 0.005562402307987213,
-          "p95": 0.25209748744964616,
-          "p99": 0.5256178569793705,
+          "edges": 1339687,
+          "median": 0.005572259426116943,
+          "p95": 0.24691812396049484,
+          "p99": 0.5210185658931709,
           "maximum": 1.7166746854782104,
-          "rms": 0.10885414481163025
+          "rms": 0.10709745436906815
         },
         "tile_interior": {
-          "edges": 3242520,
-          "median": 0.005011558532714844,
-          "p95": 0.07215177789330461,
-          "p99": 0.33810839742422116,
+          "edges": 2865154,
+          "median": 0.0032452642917633057,
+          "p95": 0.04863518252968798,
+          "p99": 0.3146421849727633,
           "maximum": 1.6322933435440063,
-          "rms": 0.06363039463758469
+          "rms": 0.05737360566854477
         }
       }
     },
     "peak_memory": {
-      "rss_bytes": 4331159552,
-      "vram_bytes": 12241092608,
-      "system_used_bytes": 10035138560
+      "rss_bytes": 4333993984,
+      "vram_bytes": 12526608384,
+      "system_used_bytes": 9588809728
     }
   },
   "archive": {
     "path": "renders/lower_z_peak/atlas.obj.zst",
-    "size_bytes": 316451628,
-    "sha256": "d96369ed8f0c20bd4b1ad28da22716748fea9ddf64a24bb7b0e1673d7514ec46",
+    "size_bytes": 335187710,
+    "sha256": "186d5c249a072732ddd77d04fe9697b820c194da6a402e5c9840f1b57bb7694b",
     "mesh_structure": {
       "3055e4f": {
         "vertices": 4215160,
@@ -405,10 +713,10 @@
         "faces": 8287114
       },
       "L02.01": {
-        "vertices": 1757230,
-        "uv_coordinates": 1757230,
-        "normals": 1757230,
-        "faces": 3412168
+        "vertices": 2228666,
+        "uv_coordinates": 2228666,
+        "normals": 2228666,
+        "faces": 4421962
       },
       "LB1.01": {
         "vertices": 1950631,
@@ -424,46 +732,46 @@
     "atlas_texture_pngs": 8,
     "verified_pixels": "Aligned native CT/probability TIFFs, common crop transforms, atlas placements and clear padding",
     "sha256": {
-      "L02.01/ct_d-1.png": "f9f915659bd00a2c7db56862a9ea8948e8261e867dad07551f4bc8be3588e3cf",
-      "L02.01/lower_z_peak_ct_d-1.png": "6b9ee8dd884404f8468b2597cd172c0874dae6d40b001228773d1934262b0bac",
-      "L02.01/ink_studio_softloss_minus_n_d-1.png": "39400260bc1a20174f0c1e7e4ec28e0fcc8efa37919f4981e93293e7499ebc28",
-      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d-1.png": "22a21b77ecb6889607e99fd84012182cbad6a01ed72a97e9307e9c14846dd5ac",
-      "L02.01/ct_d0.png": "65f9a5dc4452292434ab1b3e2a0b96b9720135827bcb577c1371d154fa84eb20",
-      "L02.01/lower_z_peak_ct_d0.png": "c94bbaa25f7c33f034e65ae026cd495488e42a3ba47779d73e000dabeec4258a",
-      "L02.01/ink_studio_softloss_minus_n_d+0.png": "84794aedd45f910b3b85d79c1fa04580800179050917772f93cbba6510aa8af3",
-      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+0.png": "43f77f559184ca5048a655169b374ee4a074d53105d86396f6537cfddd29623d",
-      "L02.01/ct_d+1.png": "8d5248541d7df181ca42a54a95a20efbd823839e7a0a47618ef960d41e13c718",
-      "L02.01/lower_z_peak_ct_d+1.png": "d5d187e6b146701553382a314d4902869aa0e414204522c317fb8611f74192f5",
-      "L02.01/ink_studio_softloss_minus_n_d+1.png": "d194955e0fe0a4f95e18031e7e8108807c91461a526b630dd8571b664a081dda",
-      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+1.png": "beaca4156e01afaae1243816e679f86e0275907a5799c4cfa1dda3ab4a9ecfe8",
-      "L02.01/ct_d+2.png": "ccf527c29a08d1841f793246fce3dab89d9b3bb3111542082785e18fbec09dee",
-      "L02.01/lower_z_peak_ct_d+2.png": "426b0172da65c33e8a9a7dabb89f4b0c5c4b15a45487b7dadd830a985a4102e8",
-      "L02.01/ink_studio_softloss_minus_n_d+2.png": "a8dd84b0ed13fb1628ba00860c1927738d8f09652eaa659a87d846e35c891496",
-      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+2.png": "e35e659b1944eeaa788ad5b547d8b19fd74172cfa3d88c45c6847bf77aff12ca",
-      "LB1.01/ct_d-1.png": "7d6c35b110939b7e7dfab6946da43cba7a8533b2470ebd3a9509d446b304fdb2",
-      "LB1.01/lower_z_peak_ct_d-1.png": "601d8279e48020452696b1a0c54f63759b4ecf5bfc2a9dd1bc466dd2ed4647b1",
-      "LB1.01/ink_studio_softloss_minus_n_d-1.png": "80851fbf4b305ba7c1702322045766b79d6043d33bb5f514e1cc8f6295869592",
-      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d-1.png": "aef4147f486d96bdded36f04ee72300ab7d8a55e40a3202544c3bf2a7ed6ac5d",
-      "LB1.01/ct_d0.png": "a8f35b436df65bf9f15a6e059ca2436c546c38ec600e62444dbcb37b14fe46e7",
-      "LB1.01/lower_z_peak_ct_d0.png": "9ced66383b69fce6920f6ccd37671ba2d6b08ab2927b137ba02f4b50b9985e60",
-      "LB1.01/ink_studio_softloss_minus_n_d+0.png": "71b82519f83346fbeaf37e718759cc0742286bf95af29b2373250f95cd7dec19",
-      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+0.png": "5c3fadae72dd9fdd7c840fddc31c684a82b37d599760b6389afce0237b37e89c",
-      "LB1.01/ct_d+1.png": "b7ed456000acce1b351b0bcf9ef12986cf7c310c01d8acebe115e71a27ce647a",
-      "LB1.01/lower_z_peak_ct_d+1.png": "dd9a7cda9349a9c29fdb8a9e8dfba904eaf6cf6437fd73419110af66960bac64",
-      "LB1.01/ink_studio_softloss_minus_n_d+1.png": "ffae4fa9f7adcf42e8fba4ee49beb2d3cb988e2ba9e83f07c031dbc53d719ee2",
-      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+1.png": "d7641e079ef60d878f37b7f4e1f517cf3bb20e88cfdf80f8b1027b6c65ab06e1",
-      "LB1.01/ct_d+2.png": "ac8b1f8d61b2fb4acff6c47c61d84ce036565f80c0383211b49e52d2bbdd12e3",
-      "LB1.01/lower_z_peak_ct_d+2.png": "38ea36df823e50b91e10eb9ec60f3b9ce9ff98ff4f0964e94119b5c2e262e0c8",
-      "LB1.01/ink_studio_softloss_minus_n_d+2.png": "6b4d96fd1fa142adf406179696b0ff940ada2b8526d33f8cb3a9a5270e50614a",
-      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+2.png": "0897d7ce03eb2c2bcc8532518c098a9785a301d0e313c30d013eff3f48f1515f",
-      "atlas_textures/ct_d-1.png": "137bbb4a4012c1eb06cb78701106d1a4bafc50d321c92512274212b5e9c748be",
-      "atlas_textures/ink_studio_softloss_minus_n_d-1.png": "e9c6b000b2b837be4cc00344c76be3bfd1abb046ae63eb8b19f6db88171f9cb9",
-      "atlas_textures/ct_d0.png": "6d555ce4ba7bf28ffddaad271a59b8b2faffd1b1b3c208200769236e1c3b7b74",
-      "atlas_textures/ink_studio_softloss_minus_n_d+0.png": "e4d03f9b6f69e62fee57517bc5853630c31fa00ba8209900ebb158eaa3a233fe",
-      "atlas_textures/ct_d+1.png": "7cad8a7604a08c178dcd7b62645ec28460c9f64bbc7318c9cc1e9d8e49f387ec",
-      "atlas_textures/ink_studio_softloss_minus_n_d+1.png": "921803df372404020a2bc3950bd70c10da626a67aaeda176f5d3638d3506822a",
-      "atlas_textures/ct_d+2.png": "853243a6358749d7ae25c2d0a91d265fa86be549acb29f8aed0ad8e767017719",
-      "atlas_textures/ink_studio_softloss_minus_n_d+2.png": "0bb972ffad9a788d1ead650f8ad1856dbf98330e948deae24271460ecb77e115"
+      "L02.01/ct_d-1.png": "a752f0aa7a50467dc4a8ba720da3f64c1ba38c40df52537c18614c920b112f9a",
+      "L02.01/lower_z_peak_ct_d-1.png": "03f22b8737de25f67af23715346686f4feee4b44d82741ac14ffb7e9b49ee809",
+      "L02.01/ink_studio_softloss_minus_n_d-1.png": "0fd4258367a6c38138b50ec0ea57886a42b725e1f8ad66d2cfe078227f12eb97",
+      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d-1.png": "c3612e8dd94dbcc475a4ddd0e8b1363a6d86c5bba4bf0b531ce02067265d1821",
+      "L02.01/ct_d0.png": "c5dfd22a3b62b5c1aac169c12d2d063137994806376429b180b53c0c1a2325fc",
+      "L02.01/lower_z_peak_ct_d0.png": "52e27622f58deb93bd25b0e17336268381fd35e5519840dd7be1268141545f30",
+      "L02.01/ink_studio_softloss_minus_n_d+0.png": "756098e6fb30deaafd6422f247de65273b6c7066e5c2219dc164e70410bd5187",
+      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+0.png": "1117f1c702c2f5a5d0b446344b3dd6935dd6a967d7a8e86f895ab0daffb07f2c",
+      "L02.01/ct_d+1.png": "c9ad4e192b5fbf233a62ad7ea3d32d8521e67b245cb64533c21512de0f6e08af",
+      "L02.01/lower_z_peak_ct_d+1.png": "8115e07ef1f6d8370d2887fe8ae4e9ba712379b8b321144c521ac49f9bbb0e3c",
+      "L02.01/ink_studio_softloss_minus_n_d+1.png": "fa7cc4ccc668d28cc3e48f8ecd59f82a11cbac99fc6295fc47a58ce999e06786",
+      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+1.png": "d4217591ef347dd87155747ab30cce55162a22542c1e970fdb8248722db5c786",
+      "L02.01/ct_d+2.png": "172404b31181329fc59082e4cab1a70724f44ba1ea1b14478524b32e02fcf044",
+      "L02.01/lower_z_peak_ct_d+2.png": "c9e82dae0d398fac691e25f63e36dbae36889307cc01924a297948280931ba84",
+      "L02.01/ink_studio_softloss_minus_n_d+2.png": "3f44c7a2b3e3267c09c84e023fe21ee21f49b50943782e3aa6670248dfd7a6dc",
+      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+2.png": "2d70e057ebd12cd53edca3ad9221766f4bd9957395ba369f14b18cf4b33c0044",
+      "LB1.01/ct_d-1.png": "4a09710a7f3f0d19132ee8b211654ae8087617111b8d66bf9b1e0d05107af9f9",
+      "LB1.01/lower_z_peak_ct_d-1.png": "26c08ba5eb18ecd1a8293c111093fbd963a552d8aab572db3f92402fd46c0836",
+      "LB1.01/ink_studio_softloss_minus_n_d-1.png": "4108846f24c0c88e77be40e6e4bf99f0aa4b6200e7d46397c4ac9517678fc4f0",
+      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d-1.png": "c8adb812f3176125f253ca9f7233188b77e786c6ca566970f4704996bde3e8e7",
+      "LB1.01/ct_d0.png": "178c76c92480ca0b2fbf867c7526c6db0f2241ca9650278b14982ab4ed0d7d13",
+      "LB1.01/lower_z_peak_ct_d0.png": "8ad6414877e111686d8319620b727a959d51134a4f2aae7f0989c6d1719764fe",
+      "LB1.01/ink_studio_softloss_minus_n_d+0.png": "69268fecd1517730ed2512a48b7e502e89d1f4eddd4d2fce6d8a2fff22a1914a",
+      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+0.png": "ba1d3659f20f609ac6e162092b27d68d11f2ec9c04dc76c56f8a8338a98bd2ba",
+      "LB1.01/ct_d+1.png": "fa9ed76979c8b255bf16250cc6f974037ec3723c0888f92620685b4934985c0d",
+      "LB1.01/lower_z_peak_ct_d+1.png": "3a0f3103ce0f3d923823dd9081e941a43c99dfcb1b3e9130ee4c5c15bedb7b56",
+      "LB1.01/ink_studio_softloss_minus_n_d+1.png": "d47453db47bcdd28a2b422d97fd86c664eed008404838fcb43273651afe47921",
+      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+1.png": "369b6dbe7b9bbb57442e1523ad75bddf067662abf5eda420ff19895e7df815d3",
+      "LB1.01/ct_d+2.png": "e696edb23cd452f510798fca6aae70d57af55904a76601168c326b982fdc6981",
+      "LB1.01/lower_z_peak_ct_d+2.png": "8b92704295b88060cbd77aba87acf2f9ef603b82746d0b9a3d55352e38cab4cb",
+      "LB1.01/ink_studio_softloss_minus_n_d+2.png": "37767bbff90751f0d246c3cde0671df1571fadb883d7e462e6e1d541b4b5f7e9",
+      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+2.png": "e8a961c5c391dbf3e2f2e33835b139b1b89cdc4fd60e690eebda600d13e45d65",
+      "atlas_textures/ct_d-1.png": "cbe1a1915a7045acb6ec33cfe265683da50b49e29dcc56dfd2e711b98bba1ef6",
+      "atlas_textures/ink_studio_softloss_minus_n_d-1.png": "e454edf7a365b69cac5a58cf7a823a6586983cf41ea9661eab002463757a7175",
+      "atlas_textures/ct_d0.png": "b8e966e9f7ed5b2ad2f282bee2c54d4fe52c73ed29fd81a307e40ca611662120",
+      "atlas_textures/ink_studio_softloss_minus_n_d+0.png": "2d452ab659c4fb16f641cd2036e48d4d97d38b9d46eaa1110b3e036fa3ef92a8",
+      "atlas_textures/ct_d+1.png": "7ffb9d57566ca38ebfe5e4725f52863e23382908d56f6774c12964f87974e358",
+      "atlas_textures/ink_studio_softloss_minus_n_d+1.png": "3f3ea4ce1a29db3e9843827504d15ae735a68a006bd8e813bdc0af06a836c1bc",
+      "atlas_textures/ct_d+2.png": "6d152a14ea64561ac205a69c7f2e18593378f09389c6556c0bbf32b342437f96",
+      "atlas_textures/ink_studio_softloss_minus_n_d+2.png": "0f1d91b61f4ca73bd11764da7eebf1827fb3f8f21cca34b7bfdb6c48e573dced"
     }
   }
 }

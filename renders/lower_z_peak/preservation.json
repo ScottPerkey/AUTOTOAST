@@ -1,14 +1,9 @@
 {
-  "source_commit": "ecae02c0ab6dcd467f70f1d104566a0baf38652a",
-  "previous_png_manifest_entries": 843,
-  "pre_run_pngs_verified": 846,
-  "protected_files_verified": 849,
+  "source_commit": "a62ab2781caa21c2fe777d1e5312ab9648efd6a4",
+  "protected_files_verified": 855,
   "cache_manifest_sha256": "aab1d9febc1ae3d5d463a1d12edec94e7793670cef6d3e61f08f2ff9029c1f1a",
   "downloaded_ct_chunks": 0,
-  "checksum_verified_native_chunks_logged": {
-    "lower": 1403,
-    "anchor_replay": 1180
-  },
+  "anchor_obj_payload_sha256": "e8007ed3b230ab4d3bf8f6eb25db3d184631e6d6f6ac1b019d1d7484742678bf",
   "sha256": {
     "README.md": "f8f638c64120b424665873f22678111f0abb4a57dfce772aed844212bd5b5863",
     "assets/ct_only_5mm_three_panel.png": "99f39091128389ed65bed08f4837614982d2f9ca263d8dbffea506955f3f57ba",
@@ -854,10 +849,16 @@
     "outputs/stitch_post_arap_smoke.R9X9c4/stitched/assembly_0001/three_panel.png": "0090dc08c12e786adbf8efb54b014517694744a6c1f5ce154605d433bce1aa06",
     "outputs/stitch_resident_final.pUWSoc/stitched/assembly_0001/three_panel.png": "2d41c3bf5792540ff649f70a747689ca66dac1effc93355785c0ede5b2547298",
     "renders/scout_60mm/cumulative_area.png": "f1fedcc46d1c96d86de004f4ccf45310864b6c90f6bd76c5b88b09f3648405e1",
+    "renders/scout_60mm/memory_profile.json": "47bef49d7ce68a8d5474dac72136a97d20762c7f4cf6e8c8bcd548c1be273f6f",
     "renders/scout_60mm/native_coverage.png": "41bbb4660c3fd408363ef1d818d8a60f25fbd344361ff080196ca89d13a8698d",
+    "renders/scout_60mm/native_survey/REPORT.md": "8de97906a99c4b9193cc8133d12cff7d5363a1f8000a67fb683af32bdb818e30",
     "renders/scout_60mm/native_survey/cumulative_area.png": "1dd5dc940ea4dc0cb20416d68711e6e80809700a668c7cb051db033f17594f55",
+    "renders/scout_60mm/native_survey/memory_profile.json": "918d1043f5bfaecbd10d4b824cd34638310f4c5ab5cb100df5a7849dbf5b2a0b",
     "renders/scout_60mm/native_survey/native_coverage.png": "acfc784883ec723a1035d8b956fcfbbbd49d1b84faedb7e55dc55279f189fbe1",
+    "renders/scout_60mm/native_survey/preservation.json": "7803df0bd9679ccf573e6ba027aa6e626f563b16c9613e8cc81e3fbc67ca9ff5",
     "renders/scout_60mm/native_survey/radial_profile.png": "020c3f90736536be7595c38ede7aa745f04aed56baa84b5ea359ea52356b4d53",
-    "renders/scout_60mm/radial_profile.png": "a44ce67668ba1ba881cf05f7a3f8ac4e3dfe45658180cb26c5c5715688146eda"
+    "renders/scout_60mm/native_survey/survey.json": "a2e39a0944445f52c1bdad5d13ec0fefa358c0e88ba83ad30fb1256144acb7dd",
+    "renders/scout_60mm/radial_profile.png": "a44ce67668ba1ba881cf05f7a3f8ac4e3dfe45658180cb26c5c5715688146eda",
+    "renders/scout_60mm/survey.json": "f5a3d1da9218fdab62711956d37e6b71ff271749e3eb67b11a85697f1ccb6eec"
   }
 }

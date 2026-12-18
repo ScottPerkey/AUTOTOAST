@@ -108,7 +108,7 @@ def slab_plan(xyz, radial):
     return (low[::-1], high[::-1]), (centers - low, lines - low, normal)
 
 
-def probe(ct, centers, lines, normal, *, bright_only=False):
+def probe(ct, centers, lines, normal, *, bright_only=False, center_tolerance=24):
     """Match the center ridge's local tangent prediction on nearby profiles."""
     ct = ct.astype(np.float32)
     tracks = []
@@ -144,6 +144,8 @@ def probe(ct, centers, lines, normal, *, bright_only=False):
     for loc, coherence, gap, direction in zip(
         center_positions, center_coherence, center_gaps, center_normals
     ):
+        if abs(loc) > center_tolerance:
+            continue
         matches = [(coherence, gap)]
         for center, (positions, coherences, gaps, normals) in zip(centers[1:], tracks[1:]):
             if len(positions):
@@ -292,4 +294,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if sys.argv[1:2] == ["pherc0813"]:
+        from tools.scout_pherc0813 import main as scout_0813
+
+        scout_0813(sys.argv[2:])
+    else:
+        main()

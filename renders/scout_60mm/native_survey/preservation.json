@@ -1,0 +1,14 @@
+{
+  "requested_png_count": 887,
+  "png_count_present_and_verified": 843,
+  "png_manifest_sha256": "859935b1777d950087116652a6f022b3a144b9db640f40089e9903b969ba7ce5",
+  "png_manifest_encoding": "UTF-8 compact JSON object of workspace-relative paths to SHA-256, sorted by path",
+  "existing_files_verified": 848,
+  "named_protected_sha256": {
+    "README.md": "f8f638c64120b424665873f22678111f0abb4a57dfce772aed844212bd5b5863",
+    "assets/high_quality/banana.jpg": "15a5cc0031ca381f62d375c69932ec594be458da60cb8970a81c160e6e6638c3",
+    "assets/high_quality/result_composite.png": "fe777a45fa751e6ab99b8325203f886c9103f7d0b867784aa1ea3e5d748c86f5",
+    "assets/high_quality/result_ct_detail.png": "e37d2a6b2223a7d425c0c8cb0698517d0c542a4d933bb3f8efb5f018f700fc36",
+    "outputs/pherc0813_lateral/band_10/stitched/assembly_0001/surface.obj.zst": "97e2a33979dc8f56d5cb0249248b07b5b905f60998e4020b07d6d607faa62b0a"
+  }
+}

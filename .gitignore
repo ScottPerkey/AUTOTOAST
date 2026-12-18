@@ -15,3 +15,4 @@ __pycache__/
 /datasets/ink3d_reviewed_v7/
 
 /datasets/ink3d_v12_sharp/
+*.obj.zst

@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import time
 
@@ -24,11 +25,12 @@ def group_rss_bytes(group, page_size):
     return rss
 
 
-def profile(command, vram_used):
+def profile(command, vram_used, *, max_rss_bytes=None, max_vram_bytes=None):
     page_size = os.sysconf("SC_PAGE_SIZE")
     vram_baseline = int(vram_used.read_text())
     peak_vram = vram_baseline
     peak_group_rss = 0
+    exceeded = None
     start = time.monotonic()
     with subprocess.Popen(command, start_new_session=True) as process:
         while True:
@@ -38,8 +40,19 @@ def profile(command, vram_used):
             if pid:
                 process.returncode = os.waitstatus_to_exitcode(status)
                 break
+            if exceeded is None:
+                limits = (("RSS", peak_group_rss, max_rss_bytes),
+                          ("VRAM", peak_vram, max_vram_bytes))
+                exceeded = next((dict(resource=name, bytes=actual, limit_bytes=limit)
+                                 for name, actual, limit in limits
+                                 if limit is not None and actual > limit), None)
+                if exceeded is not None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             time.sleep(SAMPLE_SECONDS)
-    return dict(
+    report = dict(
         exit_status=process.returncode, wall_seconds=time.monotonic() - start,
         sample_interval_seconds=SAMPLE_SECONDS,
         peak_process_group_rss_sampled_bytes=peak_group_rss,
@@ -49,18 +62,30 @@ def profile(command, vram_used):
         gpu_vram_peak_used_bytes=peak_vram,
         gpu_vram_peak_above_baseline_bytes=peak_vram - vram_baseline,
     )
+    for name, key, limit in (("RSS", "peak_rss_bytes", max_rss_bytes),
+                             ("VRAM", "gpu_vram_peak_used_bytes", max_vram_bytes)):
+        if exceeded is None and limit is not None and report[key] > limit:
+            exceeded = dict(resource=name, bytes=report[key], limit_bytes=limit)
+    if exceeded is not None:
+        report["memory_limit_exceeded"] = exceeded
+        if report["exit_status"] == 0:
+            report["exit_status"] = 1
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vram-used", type=Path, required=True, help="AMD DRM mem_info_vram_used")
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--max-rss-bytes", type=int)
+    parser.add_argument("--max-vram-bytes", type=int)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a command is required")
-    report = profile(command, args.vram_used)
+    report = profile(command, args.vram_used, max_rss_bytes=args.max_rss_bytes,
+                     max_vram_bytes=args.max_vram_bytes)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     raise SystemExit(report["exit_status"])
 

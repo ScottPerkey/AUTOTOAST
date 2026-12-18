@@ -27,7 +27,7 @@ from pipeline.common import (
     environment, python_executable,
 )
 from pipeline.ct import open_native_ct
-from pipeline.geometry import in_bounds, unit
+from pipeline.geometry import in_bounds as in_scan_bounds, unit
 from pipeline.hip import check, library, ptr, vertex_normals
 from pipeline.profiles import ROOT, assembly_pitch_voxels, is_pherc0306b, native_pitch_um, resolve_profile
 
@@ -427,6 +427,14 @@ def crop_region(valid):
     rows = np.flatnonzero(valid.any(axis=1))
     cols = np.flatnonzero(valid.any(axis=0))
     return np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+
+
+def in_bounds(xyz, cfg):
+    mask = in_scan_bounds(xyz, cfg)
+    if "mesh_z_bounds" in cfg:
+        low, high = cfg["mesh_z_bounds"]
+        mask &= (xyz[..., 2] >= low) & (xyz[..., 2] <= high)
+    return mask
 
 
 def snap_composite(chart, normals, cfg, cache, hip, *, radius=None, seam_band=None):

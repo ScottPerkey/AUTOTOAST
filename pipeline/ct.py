@@ -1,5 +1,6 @@
 """Native Zarr I/O with bounded ROI reads and a persistent chunk cache."""
 
+import atexit
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -31,6 +32,13 @@ def open_native_ct(cfg):
     return NativeCT(offline=cfg["offline"], cache=ROOT / profile["cache_dir"],
                     source=profile["source"], metadata=profile["metadata"],
                     native_z_stop=cfg.get("native_z_stop"))
+
+
+def log_accessed_chunks(path, chunks):
+    if chunks:
+        with open(path, "a") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            log.writelines(f"{z},{y},{x}\n" for z, y, x in sorted(chunks))
 
 
 class NativeCT:
@@ -83,6 +91,10 @@ class NativeCT:
         self.dirty = False
         self.downloaded = 0
         self.roi_bytes_read = 0
+        chunk_log = os.environ.get("AUTOTOAST_CT_CHUNK_LOG")
+        self.accessed_chunks = set() if chunk_log else None
+        if chunk_log:
+            atexit.register(log_accessed_chunks, chunk_log, self.accessed_chunks)
 
     def request(self, suffix):
         with self.session.get(f"{self.url}/{suffix}", timeout=(10, 60),
@@ -221,6 +233,8 @@ class NativeCT:
         self.check_chunk_z(index[0])
         key = ",".join(map(str, index))
         with self.lock:
+            if self.accessed_chunks is not None:
+                self.accessed_chunks.add(index)
             if key in self.memory:
                 self.memory.move_to_end(key)
                 return self.memory[key]

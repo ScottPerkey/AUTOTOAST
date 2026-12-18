@@ -70,9 +70,14 @@ def geometry():
                   baseline_tile_report=str(BASE / "tile_report.json"), tiles=[])
     if report_path.exists():
         report = upper.read_json(report_path)
+    trace_flank(cfg, OUT, folder, "bottom_left", report, registered, refs, uv,
+                lambda depth: flank_centers(xyz, valid, registered, depth))
+
+
+def trace_flank(cfg, out, source, direction, report, registered, refs, uv, centers):
     paths = [Path(path) for path in report["weld_inputs"]]
     with closing(open_native_ct(cfg)) as reader:
-        for _, phase, center in flank_centers(xyz, valid, registered, reader.chunks[0]):
+        for _, phase, center in centers(reader.chunks[0]):
             if any(np.linalg.norm(center - tile["center_xyz"]) < upper.MIN_CENTER_SEPARATION
                    for tile in report["tiles"]):
                 continue
@@ -88,10 +93,10 @@ def geometry():
                 midpoint = points[len(points) // 2]
                 if any(np.linalg.norm(midpoint - previous) < 48 for previous in used):
                     continue
-                path = OUT / "trials" / f"tile_{len(report['tiles']):03d}_{len(used):02d}"
+                path = out / "trials" / f"tile_{len(report['tiles']):03d}_{len(used):02d}"
                 used.append(midpoint)
                 entry = native.fit_neighbor(
-                    reader, cfg, paths, path, folder, "bottom_left", low, high, points, normals_out,
+                    reader, cfg, paths, path, source, direction, low, high, points, normals_out,
                     float(np.median(np.linalg.norm(points - anchor_xyz, axis=1))),
                     anchor_uv=anchor_uv.tolist(), registered_anchor_xyz=anchor_xyz.tolist())
                 tile["attempts"].append(entry)
@@ -103,7 +108,7 @@ def geometry():
                     break
             report["tiles"].append(tile)
             report["weld_inputs"] = [str(path) for path in paths]
-            atomic_json(report_path, report)
+            atomic_json(out / "tile_report.json", report)
 
 
 def audit(folder, row):
@@ -143,7 +148,18 @@ def audit(folder, row):
     supported_gain = int(np.count_nonzero(gained_pixels & np.load(folder / "support.npy")))
     if components != 1 or not supported_gain:
         raise ValueError("Expected a single weld with newly supported bottom-left coverage")
-    # Use the largest connected gain to place the rotated detail consistently.
+    box = gain_crop(folder, valid, gained_pixels)
+    atomic_json(OUT / "weld_audit.json", dict(
+        **{key: row[key] for key in ("uv_fill_fraction", "chart_width_mm", "chart_height_mm")},
+        welded_components=components, charts=len(row["placements"]), bottom_left_box=box,
+        candidate_tile_centers=len(centers), min_candidate_center_distance_voxels=separation,
+        bottom_left_new_valid_pixels=int(gain.sum()), bottom_left_new_support_pixels=supported_gain,
+        max_permitted_backing_chunk_z=backing_max,
+        native_z_stop_exclusive=upper.Z_STOP, **measurement))
+
+
+def gain_crop(folder, valid, gained_pixels):
+    """Place the rotated detail over the largest connected gain."""
     labels, _ = ndi.label(gained_pixels)
     largest = np.bincount(labels.ravel())[1:].argmax() + 1
     detail = np.argwhere(labels == largest)
@@ -155,31 +171,31 @@ def audit(folder, row):
         landmarks.append(strip[np.argmin(np.linalg.norm(strip - center, axis=1))][::-1])
     _, _, box = upper.fiber_crop(folder, valid, np.asarray(landmarks))
     box["welded_centers_uv"] = np.asarray(landmarks).tolist()
-    atomic_json(OUT / "weld_audit.json", dict(
-        **{key: row[key] for key in ("uv_fill_fraction", "chart_width_mm", "chart_height_mm")},
-        welded_components=components, charts=len(row["placements"]), bottom_left_box=box,
-        candidate_tile_centers=len(centers), min_candidate_center_distance_voxels=separation,
-        bottom_left_new_valid_pixels=int(gain.sum()), bottom_left_new_support_pixels=supported_gain,
-        max_permitted_backing_chunk_z=backing_max,
-        native_z_stop_exclusive=upper.Z_STOP, **measurement))
+    return box
 
 
 def studio(folder):
-    import torch
-    from pipeline.infer import infer_studio_softloss, load_studio_model
-
     prior = upper.read_json(BASE / "weld_audit.json")
     source_centers = np.asarray(prior["upper_row_box"]["welded_cluster_centers_uv"])
     _, _, reference = upper.registered_crop(folder, BASE / ASSEMBLY, source_centers)
     previous_polarity = -1 if min(prior["upper_row_box"]["baseline_normal_dot"]) > 0 else 1
     polarity = previous_polarity if min(reference["baseline_normal_dot"]) > 0 else -previous_polarity
     box = upper.read_json(OUT / "weld_audit.json")["bottom_left_box"]
+    render_flank(folder, OUT, "bottom_left", box, polarity, "8f8a319")
+
+
+def render_flank(folder, out, flank_name, box, polarity, source_commit, *, memory_report=None):
+    import torch
+    from pipeline.infer import infer_studio_softloss, load_studio_model
+
+    if memory_report is not None:
+        torch.cuda.reset_peak_memory_stats()
     size = tuple(box["crop_shape"][::-1])
     transform = box["crop_to_weld_uv"]
     torch.set_num_threads(2)
     _, model = load_studio_model(torch)
     valid = np.load(folder / "valid.npy") & np.load(folder / "inference_valid.npy")
-    destination = OUT / "renders"
+    destination = out / "renders"
     destination.mkdir(exist_ok=True)
     results, stretches = [], {}
     for d in OFFSETS:
@@ -196,11 +212,18 @@ def studio(folder):
             image, stretches[name] = upper.aligned_image(tifffile.imread(path), valid, invert)
             image.save(destination / name)
             upper.cropped(image, size, transform, Image.Resampling.BICUBIC).save(
-                destination / f"bottom_left_{name}")
-    atomic_json(folder / "studio_bottom_left_report.json", dict(
+                destination / f"{flank_name}_{name}")
+    report = dict(
         shape=list(valid.shape), native_pitch_voxels=1, valid_pixels=int(valid.sum()),
-        sign_and_offset_reference="Same -n orientation and offsets as 8f8a319",
-        display_percentiles=[1, 99], display_ranges=stretches, bottom_left_box=box, results=results))
+        sign_and_offset_reference=f"Same -n orientation and offsets as {source_commit}",
+        display_percentiles=[1, 99], display_ranges=stretches, results=results)
+    report[f"{flank_name}_box"] = box
+    atomic_json(folder / f"studio_{flank_name}_report.json", report)
+    if memory_report is not None:
+        atomic_json(memory_report, dict(
+            device=torch.cuda.get_device_name(),
+            peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+            peak_reserved_bytes=torch.cuda.max_memory_reserved()))
 
 
 def main():

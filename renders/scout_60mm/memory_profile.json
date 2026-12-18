@@ -1,0 +1,12 @@
+{
+  "exit_status": 0,
+  "wall_seconds": 62.26257793599507,
+  "sample_interval_seconds": 0.05,
+  "peak_process_group_rss_sampled_bytes": 1624707072,
+  "peak_single_process_rss_bytes": 1624858624,
+  "peak_rss_bytes": 1624858624,
+  "peak_system_used_sampled_bytes": 14388031488,
+  "gpu_vram_baseline_bytes": 1989148672,
+  "gpu_vram_peak_used_bytes": 2205040640,
+  "gpu_vram_peak_above_baseline_bytes": 215891968
+}

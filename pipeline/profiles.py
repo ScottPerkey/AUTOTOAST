@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE_DIR = ROOT / "profiles"
+PROFILE_DIR = Path(__file__).resolve().with_name("scan_profiles")
 DEFAULT_SCAN = "PHerc1667"
 GEOMETRY_KEYS = (
     "clearance_voxels", "max_surface_distance_voxels",

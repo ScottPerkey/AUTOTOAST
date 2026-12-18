@@ -9,7 +9,7 @@ The [session context](CONTEXT.md) describes benchmark provenance. The
 and launches stages as separate processes. It can run overlapping CT windows,
 reuse completed Stage 3 patches, and feed certified charts to Stage 5.
 [`ct.py`](../pipeline/ct.py) reads the pinned level-0 OME-Zarr sources from
-[`profiles/`](../profiles), verifies cached chunks by SHA-256, and supplies
+[`pipeline/scan_profiles/`](../pipeline/scan_profiles), verifies cached chunks by SHA-256, and supplies
 bounded ROIs. Offline mode fails on a cache miss. Native CT is indexed ZYX.
 Public half-open bounds and surface coordinates use world XYZ in native
 voxels. Apply the selected profile's spacing to convert to physical units.

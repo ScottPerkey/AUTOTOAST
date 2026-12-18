@@ -24,7 +24,7 @@ dependencies = [
 benchmarks = ["zarr"]
 
 [tool.setuptools]
-packages = ["pipeline", "profiles", "tools", "benchmarks"]
+packages = ["pipeline", "tools", "benchmarks"]
 
 [tool.setuptools.package-data]
-profiles = ["PHerc*.json"]
+pipeline = ["scan_profiles/PHerc*.json"]

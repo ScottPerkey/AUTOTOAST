@@ -1,18 +1,51 @@
-ct_cache/
-checkpoints/
-outputs/
-build/
-*.so
+# Track project source, context, and selected audit artifacts.
+*
+!*/
+!*.py
+!*.hip
+!*.inc
+!*.h
+!*.hpp
+!*.c
+!*.cpp
+!*.sh
+!*.md
+!*.txt
+!/Makefile
+!/pyproject.toml
+!/.gitignore
+!/.gitattributes
+!/src/**/*.json
+!/include/**/*.json
+!/pipeline/**/*.json
+!/tools/**/*.json
+
+# Generated trees and local caches may contain copies of otherwise allowed files.
+/profiles/
+/build/
+/checkpoints/
+/ct_cache/
+/datasets/
+/models/
+/outputs/
 __pycache__/
-*.pyc
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-/datasets/ink3d_distilled/
-/datasets/ink3d_distilled_v2/
-/datasets/ink3d_distilled_v3/
-
-/datasets/ink3d_reviewed_v5/
-/datasets/ink3d_reviewed_v6/
-/datasets/ink3d_reviewed_v7/
-
-/datasets/ink3d_v12_sharp/
+# Keep render reports and JSON audits. Render images and mesh artifacts stay local.
+/renders/**
+!/renders/**/
+!/renders/**/REPORT.md
+!/renders/**/*.json
 *.obj.zst
+
+# Curated showcase figures.
+/assets/**
+!/assets/**/
+!/assets/ct_only_5mm_three_panel.png
+!/assets/reference_anchor_baseline_three_panel.png
+!/assets/high_quality/banana.jpg
+!/assets/high_quality/result_composite.png
+!/assets/high_quality/result_ct_detail.png

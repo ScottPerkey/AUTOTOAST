@@ -167,3 +167,16 @@ with the scan and bounds, runs each numbered stage in its own process, and can
 resume selected stages from that configuration. Bounds are half-open and in
 native XYZ voxels. The CT array order is ZYX. `--offline` requires a populated
 cache. See [architecture](docs/ARCHITECTURE.md) for outputs and stage boundaries.
+
+
+## Highest-quality visual results
+
+The supplied overview, CT detail, and highest-resolution rendered image are
+included as visual references. Display contrast is for inspection;
+quantitative claims remain tied to the audited reports.
+
+![Highest-quality overview composite](assets/high_quality/result_composite.png)
+
+![CT surface detail](assets/high_quality/result_ct_detail.png)
+
+![Highest-resolution rendered result](assets/high_quality/banana.jpg)

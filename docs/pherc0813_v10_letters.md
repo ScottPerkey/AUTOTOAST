@@ -106,7 +106,7 @@ python tools/search_pherc0813_v10.py
 python -m py_compile tools/*.py
 ```
 
-The run writes to `outputs/pherc0813_v10_letters/`. The [JSON snapshot](pherc0813_v10_letters_report.json)
+The run writes to `outputs/pherc0813_v10_letters/`. The [JSON snapshot](../renders/pherc0813_v10_letters/render_report.json)
 records native crop and mesh bounds, ranking, pixel counts, checkpoint
 provenance, and probability quantiles. PNGs, model weights, cached CT and
 intermediate arrays are local ignored outputs.

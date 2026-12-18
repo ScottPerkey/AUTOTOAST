@@ -64,7 +64,7 @@ single 4 cm² region. [Prize rules](https://scrollprize.org/prizes)
 - `/home/arch/.conda/envs/vesuvius-rocm/bin/python pipeline/run_pipeline.py --help`
   shows scan selection and stage execution. `tools/smoke_offline.py` exercises
   cached PHerc. 0813 clearance and normal sampling.
-- `profiles/` pins each native source, spacing, and scan-specific options.
+- `pipeline/scan_profiles/` pins each native source, spacing, and scan-specific options.
   `ct_cache/`, `checkpoints/`, and `outputs/` contain local artifacts.
   `models/` holds the local A-hn and Studio model assets.
 - The documents under `archive/docs/` preserve earlier designs and runs.

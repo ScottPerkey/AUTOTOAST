@@ -20,8 +20,8 @@ from pipeline.profiles import ROOT
 from pipeline.run_pipeline import run_stage
 from pipeline.seed import SeedField
 from pipeline.stitch import load_charts, registration_graph
-from tools.audit_pherc0813_z8600_tiled import measure, render
-from tools.reconstruct_pherc0813_z8600 import (
+from pipeline.audit_pherc0813_z8600_tiled import measure, render
+from pipeline.reconstruct_pherc0813_z8600 import (
     HALO, OUT as BASE, SCOUT, WIDTH, Z_STOP, chart, check_z, read_json, tile_guide,
 )
 
@@ -367,7 +367,7 @@ def render_organizer(assemblies):
     import torch
 
     from pipeline.infer import load_surface_volume
-    from tools.infer_3d_autonomous_splat import SurfaceDetector
+    from pipeline.surface_detector import SurfaceDetector
 
     torch.set_num_threads(2)
     detector = SurfaceDetector("ink_9um")

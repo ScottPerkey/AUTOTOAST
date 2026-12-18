@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pipeline.common import atomic_json, configuration, ensure_environment
 from pipeline.ct import open_native_ct
-from tools import fill_pherc0813_upper_row as upper
+from pipeline import fill_pherc0813_upper_row as upper
 
 
 native = upper.native

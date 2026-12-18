@@ -18,8 +18,8 @@ from pipeline.ct import open_native_ct
 from pipeline.hip import ResidentCT
 from pipeline.seed import SeedField
 from pipeline.stitch import shared_quads
-from tools import expand_pherc0813_clean_right as native
-from tools.reconstruct_pherc0813_z8600 import HALO, WIDTH, Z_STOP, check_z, read_json
+from pipeline import expand_pherc0813_clean_right as native
+from pipeline.reconstruct_pherc0813_z8600 import HALO, WIDTH, Z_STOP, check_z, read_json
 
 BASE = native.OUT
 OUT = BASE.with_name("pherc0813_z8600_upper_row_filled")

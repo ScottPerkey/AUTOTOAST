@@ -33,6 +33,28 @@ The main HIP build produces four libraries from
 resident CT tile and chart operations. The Python boundary is in
 [`hip.py`](../pipeline/hip.py) and [`geometry.py`](../pipeline/geometry.py).
 
+## PHerc0813 lateral checkpoint
+
+[`expand_pherc0813_lateral.py`](../tools/expand_pherc0813_lateral.py) drives
+the lateral geometry, weld, audit, and rendering steps. Its shared geometry
+and rendering code lives in `pipeline/`.
+
+The verified mesh from `3055e4f` is stored locally at
+`outputs/pherc0813_lateral/band_10/stitched/assembly_0001/surface.obj.zst`.
+The archive, decompressed OBJ, and 16 render hashes are recorded in
+[`lateral_peak_verification.json`](../outputs/pherc0813_lateral/band_10/renders/lateral_peak_verification.json).
+Decompress the archive with `zstd -d` when an OBJ is needed.
+
+To recreate the lateral weld inputs on this workstation, restore the
+checksum-verified chart arrays from their local archives before running
+another weld.
+
+```bash
+python tools/store_pherc0813_lateral_trials.py restore \
+  outputs/trials/pherc0813_z8600_lateral/band_{01..10} \
+  --scratch /tmp/pherc0813-lateral/compact_trials
+```
+
 ## Geometry and measurement scope
 
 A weighted 3D structure tensor estimates local orientation from CT gradients.
@@ -78,8 +100,9 @@ uses linear 16-bit probability PNGs for its probability panels.
 
 Versions 1–3 rasterize aligned surface teacher maps into training volumes.
 Versions 4–8 develop reviewed voxel supervision, physics-informed channels,
-calibration, and sign-invariant structure-tensor profiles. The v9/v10
-[hybrid decoder](../tools/train_dinovol_st_3d_ink.py) joins eight upsampled
+calibration, and sign-invariant structure-tensor profiles. The historical
+experiment commands in these reports use the scripts at commit `3055e4f`.
+The v9/v10 hybrid decoder in `tools/train_dinovol_st_3d_ink.py` joins eight upsampled
 DINOVOL context channels with an 18-channel full-resolution profile computed
 from a 3×3 structure tensor and 16 normal samples. A dense 3D head predicts one
 voxel logit. The checkpoint stores the final DINOVOL block and norm, head

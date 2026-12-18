@@ -15,7 +15,7 @@ from pipeline.common import atomic_json, configuration, ensure_environment
 from pipeline.ct import open_native_ct
 from pipeline.geometry import triangles, unit
 from pipeline.infer import infer_studio_softloss, load_studio_model
-from tools.reconstruct_pherc0813_z8600 import OUT, check_z, read_json
+from pipeline.reconstruct_pherc0813_z8600 import OUT, check_z, read_json
 
 
 def stats(values):

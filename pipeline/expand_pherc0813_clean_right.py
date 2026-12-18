@@ -21,9 +21,9 @@ from pipeline.profiles import ROOT
 from pipeline.run_pipeline import run_stage
 from pipeline.seed import SeedField
 from pipeline.stitch import MIN_NORMAL_ALIGNMENT, load_charts, registration_graph, shared_quads
-from tools.audit_pherc0813_z8600_tiled import measure, render
-from tools.reconstruct_pherc0813_z8600 import HALO, STRIDE, WIDTH, Z_STOP, check_z, read_json
-from tools.widen_pherc0813_z8600 import MIN_NOVELTY, OUT as WIDE, RECIPE, render_organizer
+from pipeline.audit_pherc0813_z8600_tiled import measure, render
+from pipeline.reconstruct_pherc0813_z8600 import HALO, STRIDE, WIDTH, Z_STOP, check_z, read_json
+from pipeline.widen_pherc0813_z8600 import MIN_NOVELTY, OUT as WIDE, RECIPE, render_organizer
 
 OUT = WIDE.with_name("pherc0813_z8600_native_cert_tiled")
 ANCHOR = WIDE / "patches/plus_u_inner_v00"

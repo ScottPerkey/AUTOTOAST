@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pipeline.common import atomic_json, configuration, ensure_environment
 from pipeline.ct import open_native_ct
 from pipeline.geometry import unit
-from tools import expand_pherc0813_bottom_right as right
+from pipeline import expand_pherc0813_bottom_right as right
 
 
 left, upper, native = right.left, right.upper, right.native

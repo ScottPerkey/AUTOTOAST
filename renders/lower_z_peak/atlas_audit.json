@@ -1,0 +1,469 @@
+{
+  "source_commit": "ecae02c0ab6dcd467f70f1d104566a0baf38652a",
+  "atlas_shape_yx": [
+    5018,
+    5771
+  ],
+  "chart_boxes_xyxy": {
+    "3055e4f": [
+      20,
+      20,
+      2455,
+      3732
+    ],
+    "L02.01": [
+      2475,
+      20,
+      5751,
+      2205
+    ],
+    "LB1.01": [
+      2475,
+      2225,
+      4422,
+      4998
+    ]
+  },
+  "chart_padding_pixels": 20,
+  "atlas_border_pixels": 20,
+  "uv_reference_shape_yx": [
+    3712,
+    2435
+  ],
+  "native_pitch_mm": 0.009362,
+  "uv_to_top_left_atlas_pixels": {
+    "scale": [
+      2435,
+      -3712
+    ],
+    "offset": [
+      20,
+      3732
+    ]
+  },
+  "normalized_atlas_uv_from_obj_uv": {
+    "scale": [
+      0.4219372725697453,
+      0.739736946990833
+    ],
+    "offset": [
+      0.0034656038814763475,
+      0.25627740135512156
+    ]
+  },
+  "anchor_verification": {
+    "obj_sha256": "e8007ed3b230ab4d3bf8f6eb25db3d184631e6d6f6ac1b019d1d7484742678bf",
+    "archive_sha256": "97e2a33979dc8f56d5cb0249248b07b5b905f60998e4020b07d6d607faa62b0a",
+    "anchor_area_baseline_mm2": 406.3,
+    "owner_labels_same_uv": 4182278,
+    "owner_labels_nearest_xyz": 15981,
+    "owner_labels_missing": 16901,
+    "owner_labels_source": "Replay of the committed source registration; original per-pixel owner array unavailable",
+    "replayed_owner_residuals": {
+      "horizontal_du_dot_n": {
+        "seam": {
+          "edges": 1463285,
+          "median": 0.007631920278072357,
+          "p95": 0.27775821685791036,
+          "p99": 0.5382961034774778,
+          "maximum": 1.814234733581543,
+          "rms": 0.11664411425590515
+        },
+        "tile_interior": {
+          "edges": 740334,
+          "median": 0.009370606392621994,
+          "p95": 0.26052360832691146,
+          "p99": 0.5425833946466454,
+          "maximum": 1.5762035846710205,
+          "rms": 0.11240261048078537
+        }
+      },
+      "vertical_dv_dot_n": {
+        "seam": {
+          "edges": 1174025,
+          "median": 0.0064160823822021484,
+          "p95": 0.26404210925102234,
+          "p99": 0.5341337776184082,
+          "maximum": 1.7166746854782104,
+          "rms": 0.11283857375383377
+        },
+        "tile_interior": {
+          "edges": 744904,
+          "median": 0.007919616997241974,
+          "p95": 0.24625285938382144,
+          "p99": 0.5347467589378356,
+          "maximum": 1.6322933435440063,
+          "rms": 0.10875587910413742
+        }
+      }
+    }
+  },
+  "charts": {
+    "3055e4f": {
+      "native_z_range": [
+        7349.748046875,
+        10399.99609375
+      ],
+      "welded_valid_pixels": 4215160,
+      "sampled_valid_pixels": 4215160,
+      "support_pixels": 2106049,
+      "supported_uv_cm2": 1.84588969369156,
+      "supported_mesh_cm2": 1.6062057158461904,
+      "sampled_mesh_cm2": 4.120195525428354,
+      "support_definition": "Certified weld vertices with full CT stack and Stage 5 direct CT ridge hit",
+      "residual_units": "native voxels",
+      "seam_residuals": {
+        "horizontal_du_dot_n": {
+          "seam": {
+            "edges": 1471191,
+            "median": 0.007645806297659874,
+            "p95": 0.27764154970645905,
+            "p99": 0.5382554292678834,
+            "maximum": 1.8142348527908325,
+            "rms": 0.11662625521421432
+          },
+          "tile_interior": {
+            "edges": 744671,
+            "median": 0.009406477212905884,
+            "p95": 0.26165497303009033,
+            "p99": 0.5425666332244875,
+            "maximum": 1.5762035846710205,
+            "rms": 0.11260366439819336
+          }
+        },
+        "vertical_dv_dot_n": {
+          "seam": {
+            "edges": 1179971,
+            "median": 0.0064157843589782715,
+            "p95": 0.26392631232738495,
+            "p99": 0.5339484333992015,
+            "maximum": 1.7166744470596313,
+            "rms": 0.11278098076581955
+          },
+          "tile_interior": {
+            "edges": 749302,
+            "median": 0.007948271930217743,
+            "p95": 0.2473574347794055,
+            "p99": 0.535044247508049,
+            "maximum": 1.632293462753296,
+            "rms": 0.10902602970600128
+          }
+        }
+      },
+      "native_sections": [],
+      "uv_fill_fraction": 0.466344792182964,
+      "chart_width_mm": 14.303635415929906,
+      "chart_height_mm": 28.405655695126175,
+      "welded_components": 1,
+      "charts": 297,
+      "added_charts": 22,
+      "direction": "both",
+      "added_charts_by_direction": {
+        "-u": 10,
+        "+u": 12
+      },
+      "max_adjacent_uv_spacing_voxels": 1.8499754667282104,
+      "mask_retention": 0.9031397430895292,
+      "net_added_support_pixels": 28509,
+      "rejection_reasons": [],
+      "chart_components": 1,
+      "peak_memory": {
+        "rss_bytes": 2759565312,
+        "vram_bytes": 9394667520,
+        "system_used_bytes": 9407066112
+      }
+    },
+    "L02.01": {
+      "native_z_range": [
+        5004.2177734375,
+        7187.99658203125
+      ],
+      "welded_valid_pixels": 1757230,
+      "sampled_valid_pixels": 1757230,
+      "support_pixels": 1361421,
+      "supported_uv_cm2": 1.1932452628952401,
+      "supported_mesh_cm2": 1.0860699073789533,
+      "sampled_mesh_cm2": 1.5857868100431618,
+      "support_definition": "Certified weld vertices with full CT stack and Stage 5 direct CT ridge hit",
+      "residual_units": "native voxels",
+      "seam_residuals": {
+        "horizontal_du_dot_n": {
+          "seam": {
+            "edges": 3913,
+            "median": 0.00663343071937561,
+            "p95": 0.051830823719501325,
+            "p99": 0.20045182764530198,
+            "maximum": 0.8116159439086914,
+            "rms": 0.04622633010149002
+          },
+          "tile_interior": {
+            "edges": 1600356,
+            "median": 0.007039383985102177,
+            "p95": 0.0611950783059001,
+            "p99": 0.216061387956142,
+            "maximum": 1.337873101234436,
+            "rms": 0.05257132649421692
+          }
+        },
+        "vertical_dv_dot_n": {
+          "seam": {
+            "edges": 3664,
+            "median": 0.007204953581094742,
+            "p95": 0.05085336510092018,
+            "p99": 0.1785679721832275,
+            "maximum": 0.9596179723739624,
+            "rms": 0.04661207273602486
+          },
+          "tile_interior": {
+            "edges": 1593250,
+            "median": 0.006924755871295929,
+            "p95": 0.058894777297973544,
+            "p99": 0.2052734343707563,
+            "maximum": 1.3717551231384277,
+            "rms": 0.05144255980849266
+          }
+        }
+      },
+      "native_sections": [],
+      "mask_retention": 0.821909414705903,
+      "uv_fill_fraction": 0.24548969972310933,
+      "chart_width_mm": 9.025742331501004,
+      "chart_height_mm": 6.182594853883007,
+      "source_tiles": 42,
+      "max_adjacent_uv_spacing_voxels": 1.8499592542648315,
+      "chart_components": 1,
+      "scout_seed_xyz": [
+        4119.846,
+        6483.664,
+        5075.934
+      ],
+      "distance_from_scout_seed_voxels": 0.6634193185541525,
+      "retained_polar_angle_range_degrees": [
+        36.00047139336785,
+        100.99466189928151
+      ],
+      "scout_angle_range_degrees": [
+        36,
+        123
+      ],
+      "scout_z_range": [
+        5004,
+        7188
+      ],
+      "peak_memory": {
+        "rss_bytes": 4327997440,
+        "vram_bytes": 11560321024,
+        "system_used_bytes": 9989582848
+      }
+    },
+    "LB1.01": {
+      "native_z_range": [
+        5100.5546875,
+        7186.80078125
+      ],
+      "welded_valid_pixels": 1950631,
+      "sampled_valid_pixels": 1950631,
+      "support_pixels": 1858786,
+      "supported_uv_cm2": 1.62917098328584,
+      "supported_mesh_cm2": 1.6456799934871418,
+      "sampled_mesh_cm2": 1.7335312404292758,
+      "support_definition": "Certified weld vertices with full CT stack and Stage 5 direct CT ridge hit",
+      "residual_units": "native voxels",
+      "seam_residuals": {
+        "horizontal_du_dot_n": {
+          "seam": {
+            "edges": 129889,
+            "median": 0.0015796534717082977,
+            "p95": 0.0439791202545166,
+            "p99": 0.32696304082870453,
+            "maximum": 0.9907897710800171,
+            "rms": 0.05886009708046913
+          },
+          "tile_interior": {
+            "edges": 904185,
+            "median": 0.0024793818593025208,
+            "p95": 0.008143569529056548,
+            "p99": 0.012771863937377982,
+            "maximum": 0.9682849049568176,
+            "rms": 0.011080118827521801
+          }
+        },
+        "vertical_dv_dot_n": {
+          "seam": {
+            "edges": 120476,
+            "median": 0.0017391685396432877,
+            "p95": 0.04286126419901848,
+            "p99": 0.33125463128089905,
+            "maximum": 1.1269774436950684,
+            "rms": 0.05946158245205879
+          },
+          "tile_interior": {
+            "edges": 904366,
+            "median": 0.0025841277092695236,
+            "p95": 0.008477709023281932,
+            "p99": 0.013282435014843934,
+            "maximum": 0.7603994607925415,
+            "rms": 0.010595164261758327
+          }
+        }
+      },
+      "native_sections": [],
+      "mask_retention": 0.9908581001590956,
+      "uv_fill_fraction": 0.3612927949478342,
+      "chart_width_mm": 13.243757369368348,
+      "chart_height_mm": 24.986687942425615,
+      "source_tiles": 23,
+      "max_adjacent_uv_spacing_voxels": 1.8361127376556396,
+      "chart_components": 1,
+      "scout_seed_xyz": [
+        4265.304,
+        6614.892,
+        5604.045
+      ],
+      "distance_from_scout_seed_voxels": 2.5356994837767224,
+      "retained_polar_angle_range_degrees": [
+        50.01968794178661,
+        100.14782946687335
+      ],
+      "scout_angle_range_degrees": [
+        51,
+        99
+      ],
+      "scout_z_range": [
+        5100,
+        7188
+      ],
+      "peak_memory": {
+        "rss_bytes": 4331159552,
+        "vram_bytes": 12241092608,
+        "system_used_bytes": 10035138560
+      }
+    }
+  },
+  "lower_chart_vertex_separation_voxels": 6.45483423831301,
+  "combined": {
+    "support_pixels": 5326256,
+    "welded_valid_pixels": 7923021,
+    "uv_fill_fraction": 0.27359557922099054,
+    "chart_width_mm": 54.028102000000004,
+    "chart_height_mm": 46.978516000000006,
+    "chart_width_height_definition": "Atlas raster extent at native pitch, including padding",
+    "seam_owner_source": "Lower chart owner maps and replayed anchor seam labels on the exact anchor geometry",
+    "seam_residuals": {
+      "horizontal_du_dot_n": {
+        "seam": {
+          "edges": 1597087,
+          "median": 0.006631337106227875,
+          "p95": 0.26696549355983723,
+          "p99": 0.5309537422656989,
+          "maximum": 1.814234733581543,
+          "rms": 0.11292903125286102
+        },
+        "tile_interior": {
+          "edges": 3244875,
+          "median": 0.005131092853844166,
+          "p95": 0.07618453875184023,
+          "p99": 0.3495231473445891,
+          "maximum": 1.5762035846710205,
+          "rms": 0.06542065739631653
+        }
+      },
+      "vertical_dv_dot_n": {
+        "seam": {
+          "edges": 1298165,
+          "median": 0.005562402307987213,
+          "p95": 0.25209748744964616,
+          "p99": 0.5256178569793705,
+          "maximum": 1.7166746854782104,
+          "rms": 0.10885414481163025
+        },
+        "tile_interior": {
+          "edges": 3242520,
+          "median": 0.005011558532714844,
+          "p95": 0.07215177789330461,
+          "p99": 0.33810839742422116,
+          "maximum": 1.6322933435440063,
+          "rms": 0.06363039463758469
+        }
+      }
+    },
+    "peak_memory": {
+      "rss_bytes": 4331159552,
+      "vram_bytes": 12241092608,
+      "system_used_bytes": 10035138560
+    }
+  },
+  "archive": {
+    "path": "renders/lower_z_peak/atlas.obj.zst",
+    "size_bytes": 316451628,
+    "sha256": "d96369ed8f0c20bd4b1ad28da22716748fea9ddf64a24bb7b0e1673d7514ec46",
+    "mesh_structure": {
+      "3055e4f": {
+        "vertices": 4215160,
+        "uv_coordinates": 4215160,
+        "normals": 4215160,
+        "faces": 8287114
+      },
+      "L02.01": {
+        "vertices": 1757230,
+        "uv_coordinates": 1757230,
+        "normals": 1757230,
+        "faces": 3412168
+      },
+      "LB1.01": {
+        "vertices": 1950631,
+        "uv_coordinates": 1950631,
+        "normals": 1950631,
+        "faces": 3882232
+      }
+    }
+  },
+  "render_verification": {
+    "full_chart_pngs": 16,
+    "rotated_crop_pngs": 16,
+    "atlas_texture_pngs": 8,
+    "verified_pixels": "Aligned native CT/probability TIFFs, common crop transforms, atlas placements and clear padding",
+    "sha256": {
+      "L02.01/ct_d-1.png": "f9f915659bd00a2c7db56862a9ea8948e8261e867dad07551f4bc8be3588e3cf",
+      "L02.01/lower_z_peak_ct_d-1.png": "6b9ee8dd884404f8468b2597cd172c0874dae6d40b001228773d1934262b0bac",
+      "L02.01/ink_studio_softloss_minus_n_d-1.png": "39400260bc1a20174f0c1e7e4ec28e0fcc8efa37919f4981e93293e7499ebc28",
+      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d-1.png": "22a21b77ecb6889607e99fd84012182cbad6a01ed72a97e9307e9c14846dd5ac",
+      "L02.01/ct_d0.png": "65f9a5dc4452292434ab1b3e2a0b96b9720135827bcb577c1371d154fa84eb20",
+      "L02.01/lower_z_peak_ct_d0.png": "c94bbaa25f7c33f034e65ae026cd495488e42a3ba47779d73e000dabeec4258a",
+      "L02.01/ink_studio_softloss_minus_n_d+0.png": "84794aedd45f910b3b85d79c1fa04580800179050917772f93cbba6510aa8af3",
+      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+0.png": "43f77f559184ca5048a655169b374ee4a074d53105d86396f6537cfddd29623d",
+      "L02.01/ct_d+1.png": "8d5248541d7df181ca42a54a95a20efbd823839e7a0a47618ef960d41e13c718",
+      "L02.01/lower_z_peak_ct_d+1.png": "d5d187e6b146701553382a314d4902869aa0e414204522c317fb8611f74192f5",
+      "L02.01/ink_studio_softloss_minus_n_d+1.png": "d194955e0fe0a4f95e18031e7e8108807c91461a526b630dd8571b664a081dda",
+      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+1.png": "beaca4156e01afaae1243816e679f86e0275907a5799c4cfa1dda3ab4a9ecfe8",
+      "L02.01/ct_d+2.png": "ccf527c29a08d1841f793246fce3dab89d9b3bb3111542082785e18fbec09dee",
+      "L02.01/lower_z_peak_ct_d+2.png": "426b0172da65c33e8a9a7dabb89f4b0c5c4b15a45487b7dadd830a985a4102e8",
+      "L02.01/ink_studio_softloss_minus_n_d+2.png": "a8dd84b0ed13fb1628ba00860c1927738d8f09652eaa659a87d846e35c891496",
+      "L02.01/lower_z_peak_ink_studio_softloss_minus_n_d+2.png": "e35e659b1944eeaa788ad5b547d8b19fd74172cfa3d88c45c6847bf77aff12ca",
+      "LB1.01/ct_d-1.png": "7d6c35b110939b7e7dfab6946da43cba7a8533b2470ebd3a9509d446b304fdb2",
+      "LB1.01/lower_z_peak_ct_d-1.png": "601d8279e48020452696b1a0c54f63759b4ecf5bfc2a9dd1bc466dd2ed4647b1",
+      "LB1.01/ink_studio_softloss_minus_n_d-1.png": "80851fbf4b305ba7c1702322045766b79d6043d33bb5f514e1cc8f6295869592",
+      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d-1.png": "aef4147f486d96bdded36f04ee72300ab7d8a55e40a3202544c3bf2a7ed6ac5d",
+      "LB1.01/ct_d0.png": "a8f35b436df65bf9f15a6e059ca2436c546c38ec600e62444dbcb37b14fe46e7",
+      "LB1.01/lower_z_peak_ct_d0.png": "9ced66383b69fce6920f6ccd37671ba2d6b08ab2927b137ba02f4b50b9985e60",
+      "LB1.01/ink_studio_softloss_minus_n_d+0.png": "71b82519f83346fbeaf37e718759cc0742286bf95af29b2373250f95cd7dec19",
+      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+0.png": "5c3fadae72dd9fdd7c840fddc31c684a82b37d599760b6389afce0237b37e89c",
+      "LB1.01/ct_d+1.png": "b7ed456000acce1b351b0bcf9ef12986cf7c310c01d8acebe115e71a27ce647a",
+      "LB1.01/lower_z_peak_ct_d+1.png": "dd9a7cda9349a9c29fdb8a9e8dfba904eaf6cf6437fd73419110af66960bac64",
+      "LB1.01/ink_studio_softloss_minus_n_d+1.png": "ffae4fa9f7adcf42e8fba4ee49beb2d3cb988e2ba9e83f07c031dbc53d719ee2",
+      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+1.png": "d7641e079ef60d878f37b7f4e1f517cf3bb20e88cfdf80f8b1027b6c65ab06e1",
+      "LB1.01/ct_d+2.png": "ac8b1f8d61b2fb4acff6c47c61d84ce036565f80c0383211b49e52d2bbdd12e3",
+      "LB1.01/lower_z_peak_ct_d+2.png": "38ea36df823e50b91e10eb9ec60f3b9ce9ff98ff4f0964e94119b5c2e262e0c8",
+      "LB1.01/ink_studio_softloss_minus_n_d+2.png": "6b4d96fd1fa142adf406179696b0ff940ada2b8526d33f8cb3a9a5270e50614a",
+      "LB1.01/lower_z_peak_ink_studio_softloss_minus_n_d+2.png": "0897d7ce03eb2c2bcc8532518c098a9785a301d0e313c30d013eff3f48f1515f",
+      "atlas_textures/ct_d-1.png": "137bbb4a4012c1eb06cb78701106d1a4bafc50d321c92512274212b5e9c748be",
+      "atlas_textures/ink_studio_softloss_minus_n_d-1.png": "e9c6b000b2b837be4cc00344c76be3bfd1abb046ae63eb8b19f6db88171f9cb9",
+      "atlas_textures/ct_d0.png": "6d555ce4ba7bf28ffddaad271a59b8b2faffd1b1b3c208200769236e1c3b7b74",
+      "atlas_textures/ink_studio_softloss_minus_n_d+0.png": "e4d03f9b6f69e62fee57517bc5853630c31fa00ba8209900ebb158eaa3a233fe",
+      "atlas_textures/ct_d+1.png": "7cad8a7604a08c178dcd7b62645ec28460c9f64bbc7318c9cc1e9d8e49f387ec",
+      "atlas_textures/ink_studio_softloss_minus_n_d+1.png": "921803df372404020a2bc3950bd70c10da626a67aaeda176f5d3638d3506822a",
+      "atlas_textures/ct_d+2.png": "853243a6358749d7ae25c2d0a91d265fa86be549acb29f8aed0ad8e767017719",
+      "atlas_textures/ink_studio_softloss_minus_n_d+2.png": "0bb972ffad9a788d1ead650f8ad1856dbf98330e948deae24271460ecb77e115"
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "anchor_obj_payload_sha256": "e8007ed3b230ab4d3bf8f6eb25db3d184631e6d6f6ac1b019d1d7484742678bf",
+  "groups": {
+    "3055e4f": {
+      "vertices": 4215160,
+      "uv_coordinates": 4215160,
+      "normals": 4215160,
+      "faces": 8287114
+    },
+    "L02.01": {
+      "vertices": 1757230,
+      "uv_coordinates": 1757230,
+      "normals": 1757230,
+      "faces": 3412168
+    },
+    "LB1.01": {
+      "vertices": 1950631,
+      "uv_coordinates": 1950631,
+      "normals": 1950631,
+      "faces": 3882232
+    }
+  },
+  "validated_uv_boxes_xyxy": {
+    "3055e4f": [
+      20,
+      20,
+      2455,
+      3732
+    ],
+    "L02.01": [
+      2475,
+      20,
+      5751,
+      2205
+    ],
+    "LB1.01": [
+      2475,
+      2225,
+      4422,
+      4998
+    ]
+  },
+  "each_face_confined_to_its_chart": true,
+  "original_anchor_payload_byte_identical": true
+}

@@ -1,0 +1,250 @@
+{
+  "shape_yx": [
+    2185,
+    3276
+  ],
+  "native_pitch_mm": 0.009362,
+  "valid_pixels": 1757230,
+  "offsets": "Along the stored +n axis for both CT plane and \u2212n Studio window center",
+  "crop": {
+    "counterclockwise_rotation_degrees": 8.959071159362793,
+    "crop_shape": [
+      1650,
+      1306
+    ],
+    "crop_to_weld_uv": [
+      0.9877998232841492,
+      -0.15572889149188995,
+      1818.1427366882563,
+      0.15572889149188995,
+      0.9877998232841492,
+      147.9422778338194
+    ],
+    "welded_centers_uv": [
+      [
+        2116,
+        312
+      ],
+      [
+        1817,
+        768
+      ],
+      [
+        2775,
+        1852
+      ]
+    ]
+  },
+  "display_percentiles": [
+    1,
+    99
+  ],
+  "display_ranges": {
+    "ct_d-1.png": [
+      52.0,
+      182.0
+    ],
+    "ink_studio_softloss_minus_n_d-1.png": [
+      0.1815228232741356,
+      0.7658320540189743
+    ],
+    "ct_d0.png": [
+      51.0,
+      196.0
+    ],
+    "ink_studio_softloss_minus_n_d+0.png": [
+      0.17036558732390403,
+      0.7541472911834717
+    ],
+    "ct_d+1.png": [
+      47.0,
+      181.0
+    ],
+    "ink_studio_softloss_minus_n_d+1.png": [
+      0.17031892403960228,
+      0.7554893016815185
+    ],
+    "ct_d+2.png": [
+      37.0,
+      158.0
+    ],
+    "ink_studio_softloss_minus_n_d+2.png": [
+      0.16631633594632148,
+      0.7184741330146789
+    ]
+  },
+  "studio": [
+    {
+      "checkpoint_sha256": "96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90",
+      "polarity": -1,
+      "depth_offset": -1,
+      "depth_indices": [
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39
+      ],
+      "input_normalization": "clip uint8 at 200, divide by 255",
+      "tile_size": 256,
+      "stride": 128,
+      "blending": "pixel-centered 2-D Hann weighted probability average",
+      "autocast_dtype": "bfloat16",
+      "tile_count": 269,
+      "crop_xyxy": [
+        0,
+        0,
+        3276,
+        2185
+      ],
+      "crop_shape": [
+        2185,
+        3276
+      ],
+      "display_percentiles_median_p999": [
+        0.3605744391679764,
+        0.8247284634709474
+      ]
+    },
+    {
+      "checkpoint_sha256": "96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90",
+      "polarity": -1,
+      "depth_offset": 0,
+      "depth_indices": [
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40
+      ],
+      "input_normalization": "clip uint8 at 200, divide by 255",
+      "tile_size": 256,
+      "stride": 128,
+      "blending": "pixel-centered 2-D Hann weighted probability average",
+      "autocast_dtype": "bfloat16",
+      "tile_count": 269,
+      "crop_xyxy": [
+        0,
+        0,
+        3276,
+        2185
+      ],
+      "crop_shape": [
+        2185,
+        3276
+      ],
+      "display_percentiles_median_p999": [
+        0.30917195975780487,
+        0.8228890945911408
+      ]
+    },
+    {
+      "checkpoint_sha256": "96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90",
+      "polarity": -1,
+      "depth_offset": 1,
+      "depth_indices": [
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "input_normalization": "clip uint8 at 200, divide by 255",
+      "tile_size": 256,
+      "stride": 128,
+      "blending": "pixel-centered 2-D Hann weighted probability average",
+      "autocast_dtype": "bfloat16",
+      "tile_count": 269,
+      "crop_xyxy": [
+        0,
+        0,
+        3276,
+        2185
+      ],
+      "crop_shape": [
+        2185,
+        3276
+      ],
+      "display_percentiles_median_p999": [
+        0.2970186322927475,
+        0.8230101305246422
+      ]
+    },
+    {
+      "checkpoint_sha256": "96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90",
+      "polarity": -1,
+      "depth_offset": 2,
+      "depth_indices": [
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42
+      ],
+      "input_normalization": "clip uint8 at 200, divide by 255",
+      "tile_size": 256,
+      "stride": 128,
+      "blending": "pixel-centered 2-D Hann weighted probability average",
+      "autocast_dtype": "bfloat16",
+      "tile_count": 269,
+      "crop_xyxy": [
+        0,
+        0,
+        3276,
+        2185
+      ],
+      "crop_shape": [
+        2185,
+        3276
+      ],
+      "display_percentiles_median_p999": [
+        0.27830758690834045,
+        0.7989404888749128
+      ]
+    }
+  ]
+}

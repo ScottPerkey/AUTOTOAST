@@ -1320,6 +1320,8 @@ def main():
                         help="Reverse the reference's display rows while preserving normal polarity")
     parser.add_argument("--skip-ink-inference", "--skip-inference", action="store_true",
                         help="Export the mesh and sampled stack for a separate Stage 4 run")
+    parser.add_argument("--skip-obj", action="store_true",
+                        help="Keep the chart arrays and sampled stack for a separate mesh export")
     args = parser.parse_args()
     ensure_environment()
     out = args.output_dir.resolve()
@@ -1580,7 +1582,7 @@ def main():
             return perf_counter() - start
 
         with ThreadPoolExecutor(max_workers=1) as workers:
-            mesh = workers.submit(write_mesh)
+            mesh = None if args.skip_obj else workers.submit(write_mesh)
             phase_start = perf_counter()
             subprocess.run([*stage4, "--output-dir", str(out), "--sample-only", dest.name],
                            check=True, env=environment())
@@ -1598,7 +1600,7 @@ def main():
                     inference_report = dest / "04_report.json"
                 subprocess.run([*stage4, *inference_args], check=True, env=environment())
                 inference_seconds = perf_counter() - phase_start
-            mesh_seconds = mesh.result()
+            mesh_seconds = mesh.result() if mesh is not None else 0.0
         report = dict(
             id=dest.name, placements=joins, geometry=metrics, valid_pixels=int(chart.valid.sum()),
             uv_width=w, uv_height=h, uv_fill_fraction=float(chart.valid.mean()),

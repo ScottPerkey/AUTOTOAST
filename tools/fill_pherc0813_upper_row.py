@@ -159,10 +159,15 @@ def geometry(phase, seed_v_stop):
 def cluster_geometry(folder):
     """Locate the three baseline clusters by XYZ rather than output UV offset."""
     source = BASE / "stitched/assembly_0001"
+    return registered_crop(folder, source, CLUSTER_UV)
+
+
+def registered_crop(folder, source, source_centers):
+    """Register crop anchors and align the crop to the local CT fiber axes."""
     old_xyz, old_normals, old_valid = native.arrays(source)
     xyz, normals, valid = native.arrays(folder)
     old_uv = np.argwhere(old_valid)[:, ::-1]
-    _, nearest = cKDTree(old_uv).query(CLUSTER_UV)
+    _, nearest = cKDTree(old_uv).query(source_centers)
     u, v = old_uv[nearest].T
     valid_vu = np.argwhere(valid)
     distance, nearest = cKDTree(xyz[valid]).query(old_xyz[v, u])
@@ -174,6 +179,14 @@ def cluster_geometry(folder):
     if not (np.all(signed_alignment > 0) or np.all(signed_alignment < 0)):
         raise ValueError("The cluster centers disagree on the baseline normal polarity")
 
+    size, transform, details = fiber_crop(folder, valid, centers)
+    return size, transform, dict(
+        baseline_cluster_centers_uv=source_centers.tolist(), welded_cluster_centers_uv=centers.tolist(),
+        center_match_distance_voxels=distance.tolist(), baseline_normal_dot=signed_alignment.tolist(),
+        **details)
+
+
+def fiber_crop(folder, valid, centers):
     ct = tifffile.imread(folder / "surface_volume/32.tif")
     x0, y0 = np.maximum(centers.min(axis=0) - 85, 0)
     x1, y1 = centers.max(axis=0) + 86
@@ -197,8 +210,6 @@ def cluster_geometry(folder):
     origin = basis @ low
     transform = (cosine, -sine, origin[0], sine, cosine, origin[1])
     details = dict(
-        baseline_cluster_centers_uv=CLUSTER_UV.tolist(), welded_cluster_centers_uv=centers.tolist(),
-        center_match_distance_voxels=distance.tolist(), baseline_normal_dot=signed_alignment.tolist(),
         counterclockwise_rotation_degrees=float(np.degrees(angle)),
         crop_shape=[height, width], crop_to_weld_uv=list(transform))
     return (width, height), transform, details
@@ -206,6 +217,16 @@ def cluster_geometry(folder):
 
 def cropped(image, size, transform, resample):
     return image.transform(size, Image.Transform.AFFINE, transform, resample=resample)
+
+
+def aligned_image(values, valid, invert):
+    low, high = np.percentile(values[valid], [1, 99])
+    gray = np.rint(255 * np.clip((values.astype(np.float32) - low)
+                                 / max(float(high - low), 1e-12), 0, 1)).astype(np.uint8)
+    if invert:
+        gray = 255 - gray
+    image = Image.fromarray(np.stack((np.where(valid, gray, 0), valid.astype(np.uint8) * 255), axis=-1))
+    return image, [float(low), float(high)]
 
 
 def previous_ridge_fractions(previous):
@@ -336,15 +357,9 @@ def studio(folder):
         results.append(result)
     stretches = {}
     for name, values, invert in planes:
-        low, high = np.percentile(values[valid], [1, 99])
-        gray = np.rint(255 * np.clip((values.astype(np.float32) - low)
-                                     / max(float(high - low), 1e-12), 0, 1)).astype(np.uint8)
-        if invert:
-            gray = 255 - gray
-        image = Image.fromarray(np.stack((np.where(valid, gray, 0), valid.astype(np.uint8) * 255), axis=-1))
+        image, stretches[name] = aligned_image(values, valid, invert)
         image.save(destination / name)
         cropped(image, size, transform, Image.Resampling.BICUBIC).save(destination / f"upper_row_{name}")
-        stretches[name] = [float(low), float(high)]
     atomic_json(folder / "studio_upper_row_report.json", dict(
         shape=list(valid.shape), native_pitch_voxels=1, valid_pixels=int(valid.sum()),
         sign_and_offset_reference="af8d7e2 assembly_0001 stored normals",
